@@ -127,6 +127,37 @@ def _open_llm_connection_dialog(message: str = "") -> None:
             ui.button("OK", on_click=dlg.close).props("no-caps unelevated color=primary")
     dlg.open()
 
+
+async def _confirm_vpn(action: str, *, vpn_on: bool = False, details: str = "") -> bool:
+    """Ask the user to confirm the VPN state for this run."""
+    state = "on" if vpn_on else "off"
+    instruction = "Connect to your VPN" if vpn_on else "Disconnect from your VPN"
+    title = f"Turn VPN {state}"
+    with ui.dialog().props(f'aria-label="{title}"') as dialog, ui.card().classes(
+        "w-full max-w-md gap-4 rounded-xl p-6"
+    ):
+        with ui.row().classes("items-center gap-3"):
+            ui.icon("vpn_lock" if vpn_on else "cloud_off").classes(
+                "text-2xl text-blue-600"
+            ).props("aria-hidden=true")
+            ui.label(title).classes("text-lg font-bold").style("color:var(--text-primary)")
+        with ui.column().classes("gap-2"):
+            ui.label(f"{instruction} before you {action}.").classes("text-sm").style(
+                "color:var(--text-body)"
+            )
+            if details:
+                ui.label(details).classes("text-sm").style("color:var(--text-muted)")
+        with ui.row().classes("w-full justify-end gap-2 pt-2"):
+            ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps")
+            ui.button(f"VPN is {state}", on_click=lambda: dialog.submit(True)).props(
+                "no-caps unelevated color=primary"
+            ).classes("action-btn")
+    try:
+        return (await dialog) is True
+    finally:
+        dialog.delete()
+
+
 def _read_version() -> str:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     try:
@@ -278,11 +309,12 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _start_auto_match():
+async def _start_auto_match():
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
     unscanned = [r for r in svc.get_receipts() if not r.analyzed]
     if not unscanned:
-        _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
+        if await _confirm_vpn("match receipts with OpenAI"):
+            _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
         return
 
     count = len(unscanned)
@@ -305,12 +337,15 @@ def _start_auto_match():
             """
         )
         with ui.row().classes("items-center justify-end gap-2 w-full mt-4"):
-            def _skip():
+            async def _skip():
                 dlg.close()
-                _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
+                if await _confirm_vpn("match receipts with OpenAI"):
+                    _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
 
-            def _scan_first():
+            async def _scan_first():
                 dlg.close()
+                if not await _confirm_vpn("scan and match receipts with OpenAI"):
+                    return
 
                 def _do_scan(on_status):
                     svc.analyze_receipts(on_status=on_status)
@@ -332,44 +367,11 @@ def _start_auto_match():
     dlg.open()
 
 
-def _open_oracle_manual_login_dialog(on_continue: Callable[[], None]) -> None:
-    """Skip the manual-login notice when saved sign-in is available."""
-    if svc.get_settings()["oracle_login_saved"]:
-        on_continue()
-        return
-    with ui.dialog() as dlg, ui.card().style(
-        "min-width:420px;max-width:520px;border-radius:16px;padding:28px"
-    ):
-        ui.label("Oracle sign-in").classes("text-lg font-bold text-slate-800 mb-2")
-        ui.html(
-            """
-            <div style="font-size:0.9rem;line-height:1.55;color:#475569">
-              <p style="margin:0 0 12px 0">
-                No Oracle sign-in is saved. You can optionally save it in <b>Settings</b>
-                using your system keychain.
-                Chromium will open to your portal URL.
-              </p>
-              <p style="margin:0 0 12px 0">
-                Sign in in the browser window (including 2FA if your organization requires it).
-                When the app detects that you are logged in, automation <b>continues automatically</b>.
-              </p>
-              <p style="margin:0">
-                Keep the browser window open until the run finishes.
-              </p>
-            </div>
-            """
-        )
-        with ui.row().classes("items-center justify-end gap-2 w-full mt-4"):
-            ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-
-            def _go() -> None:
-                dlg.close()
-                on_continue()
-
-            ui.button("Continue", icon="arrow_forward", on_click=_go).props(
-                "no-caps unelevated color=primary"
-            ).classes("action-btn")
-    dlg.open()
+async def _confirm_oracle_vpn(action: str) -> bool:
+    details = "Keep the Oracle browser window open while automation runs."
+    if not svc.get_settings()["oracle_login_saved"]:
+        details = "Sign in to Oracle in the browser window, including any two-factor prompt. " + details
+    return await _confirm_vpn(action, vpn_on=True, details=details)
 
 
 _keychain_notice_clients: set[str] = set()
@@ -2950,41 +2952,23 @@ def page_documents(request: Request):
                     ).props("color=negative no-caps unelevated").classes("action-btn")
             dlg.open()
 
-        def _confirm_rescan_selected():
+        async def _confirm_rescan_selected():
             paths = list(state["selected"])
             n = len(paths)
             if not n:
                 return
-            with ui.dialog() as dlg, ui.card().style(
-                "min-width:400px;border-radius:16px;padding:28px"
+            if not await _confirm_vpn(
+                f"rescan {n} receipt{'s' if n != 1 else ''} with OpenAI",
+                details="Rescanning replaces any existing analysis for the selected files.",
             ):
-                ui.label("Rescan Documents").classes(
-                    "text-lg font-bold text-slate-800 mb-2"
-                )
-                ui.label(
-                    f"Re-analyze {n} receipt{'s' if n != 1 else ''} with the LLM? "
-                    "This will replace any existing analysis for these files."
-                ).classes("text-sm text-slate-600 mb-6")
-                with ui.row().classes("items-center justify-end gap-3"):
-                    ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-
-                    def _do_rescan():
-                        state["selected"] = set()
-                        dlg.close()
-                        ui.notify(f"Rescanning {n} receipt{'s' if n != 1 else ''}...", type="info")
-                        _run_background(
-                            "Receipt Rescan",
-                            lambda on_status: svc.rescan_receipts(paths, on_status=on_status),
-                            f"Finished rescanning {n} receipt{'s' if n != 1 else ''}",
-                            on_done=lambda _: _render_documents(),
-                        )
-
-                    ui.button(
-                        f"Rescan {n}", icon="refresh", on_click=_do_rescan,
-                    ).props("no-caps unelevated").classes("action-btn").style(
-                        "background:#7c3aed !important;color:white !important"
-                    )
-            dlg.open()
+                return
+            state["selected"] = set()
+            _run_background(
+                "Receipt Rescan",
+                lambda on_status: svc.rescan_receipts(paths, on_status=on_status),
+                f"Finished rescanning {n} receipt{'s' if n != 1 else ''}",
+                on_done=lambda _: _render_documents(),
+            )
 
         def _on_search(e):
             state["search"] = e.args or ""
@@ -3001,8 +2985,9 @@ def page_documents(request: Request):
             return _do
 
         def _make_rescan_single(path):
-            def _do():
-                ui.notify("Rescanning receipt...", type="info")
+            async def _do():
+                if not await _confirm_vpn("rescan this receipt with OpenAI"):
+                    return
                 _run_background(
                     "Receipt Rescan",
                     lambda on_status: svc.rescan_receipts([path], on_status=on_status),
@@ -3125,10 +3110,12 @@ def page_documents(request: Request):
                                 on_click=lambda: _confirm_remove_used(used_count),
                             ).props("color=negative no-caps unelevated").classes("action-btn")
 
-                        def _start_review():
+                        async def _start_review():
                             cnt = sum(1 for r in svc.get_receipts() if not r.analyzed)
                             if not cnt:
                                 ui.notify("All receipts already reviewed", type="info")
+                                return
+                            if not await _confirm_vpn("scan unreviewed receipts with OpenAI"):
                                 return
                             ui.notify(f"Starting LLM review of {cnt} receipt(s)...", type="info")
                             # Activate page-level refresh timer
@@ -3608,8 +3595,9 @@ def page_documents(request: Request):
                             on_click=lambda d=doc: _open_receipt_viewer(d),
                         ).props("no-caps outline size=sm").classes("action-btn")
 
-                        def _rescan_this(sf=doc.source_file):
-                            ui.notify("Rescanning...", type="info")
+                        async def _rescan_this(sf=doc.source_file):
+                            if not await _confirm_vpn("rescan this receipt with OpenAI"):
+                                return
                             _run_background(
                                 "Receipt Rescan",
                                 lambda on_status: svc.rescan_receipts([sf], on_status=on_status),
@@ -3725,9 +3713,13 @@ def _receipt_row(
                     on_click=lambda: (ctx_menu.close(), on_remove()),
                 ).props("dense").style("color:#dc2626")
             if on_rescan:
+                async def _rescan_from_menu():
+                    ctx_menu.close()
+                    await on_rescan()
+
                 ui.menu_item(
                     "Rescan with LLM",
-                    on_click=lambda: (ctx_menu.close(), on_rescan()),
+                    on_click=_rescan_from_menu,
                 ).props("dense")
         # Thumbnail
         if r.is_image and Path(r.source_file).is_file():
@@ -4177,7 +4169,7 @@ def page_transactions(request: Request):
                         "Scraped from Oracle expense portal — organize into expense reports</div>"
                     )
             with ui.element("div").classes("page-hero-actions column-end is-stack"):
-                def _start_scrape():
+                async def _start_scrape():
                     def _run_after_notice():
                         def _do_scrape(on_status):
                             return svc.run_scrape(on_status=on_status)
@@ -4236,7 +4228,8 @@ def page_transactions(request: Request):
                             on_done=_on_scrape_done,
                         )
 
-                    _open_oracle_manual_login_dialog(_run_after_notice)
+                    if await _confirm_oracle_vpn("scrape transactions from Oracle"):
+                        _run_after_notice()
 
                 ui.button(
                     "Scrape Transactions",
@@ -5194,10 +5187,12 @@ def page_matching(request: Request):
             _refresh_queue()
             _render_all()
 
-        def _do_rescan_selected():
+        async def _do_rescan_selected():
             sel = list(state["selected_lids"])
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
+                return
+            if not await _confirm_vpn("match the selected transactions with OpenAI"):
                 return
             _run_background(
                 "Matching",
@@ -5683,7 +5678,9 @@ def page_matching(request: Request):
                             _render_all()
                         _open_manual_pick_dialog(lid, all_receipts, _on_picked)
 
-                    def _rescan_single(lid=lid):
+                    async def _rescan_single(lid=lid):
+                        if not await _confirm_vpn("match this transaction with OpenAI"):
+                            return
                         _run_background(
                             "Matching",
                             lambda on_status, _lid=lid: svc.rescan_lines_for_match([_lid], on_status=on_status),
@@ -5948,8 +5945,16 @@ def page_classification():
                     pending.discard(merchant_key)
                     _build_table()
 
+        async def _confirm_ai_pick(merchant_key: str):
+            if await _confirm_vpn(f"pick an expense type for {merchant_key} with OpenAI"):
+                await _choose_with_ai(merchant_key)
+
         async def _choose_all_with_ai():
             nonlocal bulk_running
+            if bulk_running or pending:
+                return
+            if not await _confirm_vpn("pick expense types for all merchants with OpenAI"):
+                return
             if bulk_running or pending:
                 return
             targets = svc.get_vendor_classifications()
@@ -6038,7 +6043,7 @@ def page_classification():
                                 ).props("dense outlined hide-bottom-space").style("flex:1;min-width:0")
                                 button = ui.button(
                                     "AI pick", icon="auto_awesome",
-                                    on_click=lambda key=mk: _choose_with_ai(key),
+                                    on_click=lambda key=mk: _confirm_ai_pick(key),
                                 ).props("dense flat no-caps").style("flex-shrink:0")
                                 button.tooltip(
                                     "Send this merchant name and dropdown options to OpenAI, "
@@ -6367,7 +6372,7 @@ def page_submit(request: Request):
                     "and permanently deleted after 5 days."
                 ).classes("text-xs text-slate-400").style("max-width:340px")
 
-        def _do_submit(
+        async def _do_submit(
             report_id: str, report_name: str, *, manual_acknowledged: bool = False,
             include_cash: bool = False, include_mileage: bool = False,
         ):
@@ -6389,13 +6394,13 @@ def page_submit(request: Request):
                         cash_option = ui.checkbox("Include cash expenses", value=False)
                         mileage_option = ui.checkbox("Include mileage expenses", value=False)
 
-                        def _credit_cards_only():
+                        async def _credit_cards_only():
                             dlg.close()
-                            _do_submit(report_id, report_name, manual_acknowledged=True)
+                            await _do_submit(report_id, report_name, manual_acknowledged=True)
 
-                        def _include_selected():
+                        async def _include_selected():
                             dlg.close()
-                            _do_submit(
+                            await _do_submit(
                                 report_id, report_name, manual_acknowledged=True,
                                 include_cash=cash_option.value, include_mileage=mileage_option.value,
                             )
@@ -6410,6 +6415,8 @@ def page_submit(request: Request):
                             )
                     dlg.open()
                     return
+            if not await _confirm_oracle_vpn("create the expense report in Oracle"):
+                return
             result = svc.prepare_report_for_submission(report_id)
             if "error" in result:
                 ui.notify(result["error"], type="negative")
@@ -6420,24 +6427,21 @@ def page_submit(request: Request):
             ready_n = int(result.get("ready_total", approved_n + missing_n) or 0)
             total_n = int(result.get("total", ready_n) or 0)
 
-            def _continue_submit() -> None:
-                detail_bits = [f"{approved_n} receipt(s) approved"]
-                if missing_n:
-                    detail_bits.append(f"{missing_n} marked receipt missing")
-                if skipped_n:
-                    detail_bits.append(f"{skipped_n} left out")
-                ui.notify(
-                    f"Report '{report_name}' prepared — {ready_n}/{total_n} ready "
-                    f"({', '.join(detail_bits)}). "
-                    "Launching browser automation\u2026",
-                    type="positive",
-                    timeout=6000,
-                )
-                _trigger_submission_automation(
-                    report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
-                )
-
-            _open_oracle_manual_login_dialog(_continue_submit)
+            detail_bits = [f"{approved_n} receipt(s) approved"]
+            if missing_n:
+                detail_bits.append(f"{missing_n} marked receipt missing")
+            if skipped_n:
+                detail_bits.append(f"{skipped_n} left out")
+            ui.notify(
+                f"Report '{report_name}' prepared — {ready_n}/{total_n} ready "
+                f"({', '.join(detail_bits)}). "
+                "Launching browser automation\u2026",
+                type="positive",
+                timeout=6000,
+            )
+            _trigger_submission_automation(
+                report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
+            )
 
         def _trigger_submission_automation(
             report_id: str, report_name: str, *, include_cash: bool = False,

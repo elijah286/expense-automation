@@ -57,6 +57,12 @@ module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
 
+def _confirm_vpn_off(page):
+    dialog = page.get_by_role("dialog", name="Turn VPN off")
+    dialog.get_by_role("button", name="VPN is off", exact=True).click()
+    expect(dialog).to_be_hidden()
+
+
 class VendorClassificationBrowserTests(unittest.TestCase):
     def test_pick_loading_persistence_manual_override_and_errors(self):
         root = Path(__file__).resolve().parents[1]
@@ -95,6 +101,14 @@ class VendorClassificationBrowserTests(unittest.TestCase):
                         row = page.locator(".classify-row").filter(has_text="airport parking")
                         expect(row).to_contain_text("Meals")
                         row.get_by_role("button", name="AI pick", exact=True).click()
+                        dialog = page.get_by_role("dialog", name="Turn VPN off")
+                        expect(dialog).to_contain_text("airport parking")
+                        dialog.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(dialog).to_be_hidden()
+                        expect(row).to_contain_text("Meals")
+                        expect(row.get_by_role("button", name="AI pick", exact=True)).to_be_enabled()
+                        row.get_by_role("button", name="AI pick", exact=True).click()
+                        _confirm_vpn_off(page)
                         expect(row.get_by_role("button", name="AI pick", exact=True)).to_be_disabled()
                         expect(page.get_by_role("button", name="AI pick all", exact=True)).to_be_disabled()
                         expect(row.locator(".q-select")).to_have_class(re.compile(".*q-field--disabled.*"))
@@ -117,6 +131,7 @@ class VendorClassificationBrowserTests(unittest.TestCase):
                         expect(page.locator(".classify-row")).to_have_count(1)
                         broken = page.locator(".classify-row").filter(has_text="broken vendor")
                         broken.get_by_role("button", name="AI pick", exact=True).click()
+                        _confirm_vpn_off(page)
                         expect(broken.get_by_role("button", name="AI pick", exact=True)).to_be_disabled()
                         expect(page.locator(".q-notification__message").filter(
                             has_text="Synthetic AI failure",
@@ -126,6 +141,7 @@ class VendorClassificationBrowserTests(unittest.TestCase):
                         search.fill("invalid vendor")
                         invalid = page.locator(".classify-row").filter(has_text="invalid vendor")
                         invalid.get_by_role("button", name="AI pick", exact=True).click()
+                        _confirm_vpn_off(page)
                         expect(page.locator(".q-notification__message").filter(
                             has_text="AI did not return an available expense type.",
                         )).to_be_visible()
@@ -142,6 +158,7 @@ class VendorClassificationBrowserTests(unittest.TestCase):
                         cafe = page.locator(".classify-row").filter(has_text="cafe sample")
                         bulk = page.get_by_role("button", name="AI pick all", exact=True)
                         bulk.click()
+                        _confirm_vpn_off(page)
                         expect(bulk).to_be_disabled()
                         expect(cafe.get_by_role("button", name="AI pick", exact=True)).to_be_disabled()
                         expect(cafe.locator(".q-select")).to_have_class(re.compile(".*q-field--disabled.*"))
@@ -161,6 +178,7 @@ class VendorClassificationBrowserTests(unittest.TestCase):
                         expect(cafe).to_contain_text("Parking")
                         (Path(temp) / "ai_recovered").touch()
                         bulk.click()
+                        _confirm_vpn_off(page)
                         expect(page.locator(".page-container").get_by_text(
                             "AI pick all: 4/4 processed; 4 updated, 0 failed.", exact=True,
                         )).to_be_visible(timeout=15000)

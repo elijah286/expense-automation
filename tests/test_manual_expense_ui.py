@@ -40,13 +40,16 @@ def fake_submission(rid, **kwargs):
     )
     return {"manual_expenses": {"entered": [], "warnings": []}}
 module.svc.run_submission = fake_submission
-def fake_login(callback):
-    module.ui.notify("Credit-card path reached")
-    callback()
-module._open_oracle_manual_login_dialog = fake_login
+module.svc.get_settings = lambda: {"oracle_login_saved": True}
 module._run_background = lambda name, fn, msg, **kwargs: fn(on_status=lambda msg: None)
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
+
+
+def _confirm_vpn_on(page):
+    dialog = page.get_by_role("dialog", name="Turn VPN on")
+    dialog.get_by_role("button", name="VPN is on", exact=True).click()
+    expect(dialog).to_be_hidden()
 
 
 class ManualExpenseBrowserTests(unittest.TestCase):
@@ -87,7 +90,14 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         page.on("pageerror", lambda exc: errors.append(str(exc)))
                         page.goto(base + "/submit")
                         page.get_by_role("button", name="Submit Report", exact=True).click()
-                        expect(page.get_by_text("Credit-card path reached", exact=True)).to_be_visible()
+                        vpn_dialog = page.get_by_role("dialog", name="Turn VPN on")
+                        expect(vpn_dialog).to_be_visible()
+                        vpn_dialog.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(vpn_dialog).to_be_hidden()
+                        expect(page.get_by_text("Submission options:", exact=False)).to_have_count(0)
+                        page.get_by_role("button", name="Submit Report", exact=True).click()
+                        _confirm_vpn_on(page)
+                        expect(page.get_by_text("Submission options: cash=False, mileage=False", exact=True)).to_be_visible()
                         expect(page.get_by_text("Include cash or mileage?", exact=True)).to_have_count(0)
 
                         page.goto(base + "/cash")
@@ -142,7 +152,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         dialog.get_by_role("button", name="Cancel", exact=True).click()
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
-                        expect(page.get_by_text("Credit-card path reached", exact=True)).to_be_visible()
+                        _confirm_vpn_on(page)
                         expect(page.get_by_text("Submission options: cash=False, mileage=False", exact=True)).to_be_visible()
 
                         for cash, mileage in ((True, False), (False, True), (True, True)):
@@ -156,6 +166,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                                 else:
                                     expect(checkbox).not_to_be_checked()
                             dialog.get_by_role("button", name="Include selected expenses", exact=True).click()
+                            _confirm_vpn_on(page)
                             expect(page.get_by_text(
                                 f"Submission options: cash={cash}, mileage={mileage}", exact=True,
                             )).to_be_visible()
