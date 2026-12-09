@@ -13,14 +13,27 @@ Set EXPENSE_AUTOMATOR_USE_BROWSER=1 to force opening in the default browser inst
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable
 
 _SERVER_RUN_PATCHED = False
 _POOL_PATCHED = False
+_STARTUP_TIMEOUT = 30.0
+
+_STARTUP_PAGE = """<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="color-scheme" content="light dark">
+<title>Expense Automator</title>
+<style>
+  body {{ font: 16px -apple-system, sans-serif; margin: 3rem; }}
+  h1 {{ font-size: 1.4rem; }}
+</style>
+<h1>Expense Automator</h1><p role="status">{message}</p></html>
+"""
 
 
 def _is_frozen() -> bool:
@@ -81,7 +94,9 @@ def use_embedded_webview() -> bool:
     )
 
 
-def patch_nicegui_server_run() -> None:
+def patch_nicegui_server_run(
+    log_startup_error: Callable[[str], None] = logging.getLogger(__name__).error,
+) -> None:
     global _SERVER_RUN_PATCHED
     if sys.platform != "darwin" or _SERVER_RUN_PATCHED:
         return
@@ -94,55 +109,63 @@ def patch_nicegui_server_run() -> None:
         if not use_embedded_webview():
             return _original(self, sockets)
 
-        def _run_all() -> None:
-            _original(self, sockets)
-
-        thread = threading.Thread(target=_run_all, name="nicegui-uvicorn", daemon=False)
-        thread.start()
+        import webview
 
         host = os.environ.get("NICEGUI_HOST", "127.0.0.1")
         port = int(os.environ.get("NICEGUI_PORT", "8587"))
         protocol = os.environ.get("NICEGUI_PROTOCOL", "http")
         connect_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-        base_url = f"{protocol}://{connect_host}:{port}"
-
-        # Wait for the server to respond with HTTP 200, not just open port
-        import urllib.request
-        import urllib.error
-
-        deadline = time.time() + 120.0
-        while time.time() < deadline:
-            try:
-                resp = urllib.request.urlopen(f"{base_url}/", timeout=2)
-                if resp.status == 200:
-                    break
-            except Exception:
-                pass
-            time.sleep(0.1)
-        else:
-            self.should_exit = True
-            thread.join(timeout=5)
-            raise RuntimeError("NiceGUI server did not respond on the expected port.")
-
-        import webview
-
-        # On Windows, use persistent storage in user data dir to avoid temp dir issues
-        wv_kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            from web.env_paths import user_data_dir
-            storage = user_data_dir() / "webview_data"
-            storage.mkdir(parents=True, exist_ok=True)
-            wv_kwargs["storage_path"] = str(storage)
-
-        webview.create_window(
+        url = f"{protocol}://{connect_host}:{port}/"
+        window = webview.create_window(
             title="Expense Automator",
-            url=f"{base_url}/",
+            html=_STARTUP_PAGE.format(message="Starting Expense Automator…"),
             width=1280,
             height=800,
         )
-        webview.start(private_mode=False, **wv_kwargs)
-        self.should_exit = True
-        thread.join(timeout=60)
+
+        def run_server() -> None:
+            try:
+                _original(self, sockets)
+            except (Exception, SystemExit):
+                log_startup_error("Local server stopped with an error:\n" + traceback.format_exc())
+
+        # A stalled server must not keep the process alive after the window closes.
+        server_thread = threading.Thread(target=run_server, name="nicegui-uvicorn", daemon=True)
+        closing = threading.Event()
+
+        def load_when_ready() -> None:
+            # Uvicorn sets started after application startup and binding the socket.
+            # Keep the native event loop responsive and let WebKit load the dashboard once.
+            deadline = time.monotonic() + _STARTUP_TIMEOUT
+            while not closing.is_set():
+                if not server_thread.is_alive():
+                    reason = "Local server stopped before the app window could connect."
+                    break
+                if self.started:
+                    window.load_url(url)
+                    return
+                if time.monotonic() >= deadline:
+                    reason = f"Local server did not start within {_STARTUP_TIMEOUT:g} seconds."
+                    break
+                closing.wait(0.1)
+            else:
+                return
+
+            self.should_exit = True
+            log_startup_error(reason)
+            if not closing.is_set():
+                window.load_html(_STARTUP_PAGE.format(
+                    message="Expense Automator couldn’t start. Quit and reopen the app to try again. "
+                    "See ~/.expense-automator/crash.log for details.",
+                ))
+
+        server_thread.start()
+        try:
+            webview.start(load_when_ready, private_mode=False)
+        finally:
+            closing.set()
+            self.should_exit = True
+            server_thread.join(timeout=5)
 
     ng_server.Server.run = _patched  # type: ignore[method-assign]
     _SERVER_RUN_PATCHED = True

@@ -227,7 +227,7 @@ if __name__ == "__main__":
     )
 
     patch_nicegui_skip_process_pool_on_frozen_macos()
-    patch_nicegui_server_run()
+    patch_nicegui_server_run(_crash_write)
 
     _crash_write("Step: importing nicegui")
     from nicegui import ui  # noqa: E402
