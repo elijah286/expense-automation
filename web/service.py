@@ -41,6 +41,7 @@ from expense_lines_cache import (
     soft_delete_report,
 )
 import keychain_credentials
+from browser.reliability import OracleOperationCancelled, OracleRecovery
 from classification.service import choose_expense_type_with_ai, classify_transactions
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
@@ -212,6 +213,7 @@ class ExpenseService:
     def __init__(self, app_dir: Path | None = None):
         self.app_dir = app_dir or APP_DIR
         self._state_lock = threading.Lock()
+        self._settings_lock = threading.Lock()
         self.history = ReportHistoryStore(self.app_dir)
 
     def _update_state_json(self, updater: Callable[[dict], None]) -> None:
@@ -1716,7 +1718,10 @@ class ExpenseService:
     # Transaction scraping (Playwright / Oracle)
     # ------------------------------------------------------------------
 
-    def run_scrape(self, *, on_status: Callable[[str], None] | None = None) -> dict[str, int]:
+    def run_scrape(
+        self, *, on_status: Callable[[str], None] | None = None,
+        on_recovery: OracleRecovery | None = None,
+    ) -> dict[str, int]:
         """Launch Chromium, scrape Oracle credit-card transactions, persist to cache.
 
         Returns dict with keys: scraped, before, after, new.
@@ -1739,7 +1744,10 @@ class ExpenseService:
         before, _ = load_expense_lines_cache(self.app_dir)
         before_count = len(before)
 
-        scraper = TransactionScraper(on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""))
+        scraper = TransactionScraper(
+            on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
+            on_recovery=on_recovery, get_approver=self._get_oracle_approver,
+        )
         rows = scraper.scrape(portal_url, approver)
         scraped = len(rows)
 
@@ -1802,6 +1810,7 @@ class ExpenseService:
         report_id: str,
         *,
         on_status: Callable[[str], None] | None = None,
+        on_recovery: OracleRecovery | None = None,
         include_cash: bool = False,
         include_mileage: bool = False,
     ) -> dict[str, Any]:
@@ -1915,7 +1924,10 @@ class ExpenseService:
         pending = self.get_pending_submission(report_id)
         resume_cdp_url = pending.get("cdp_url") if pending else None
 
-        submitter = ReportSubmitter(on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""))
+        submitter = ReportSubmitter(
+            on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
+            on_recovery=on_recovery, get_approver=self._get_oracle_approver,
+        )
         try:
             result = submitter.submit(
                 portal_url,
@@ -1931,6 +1943,9 @@ class ExpenseService:
                 "result": result,
             })
             return result
+        except OracleOperationCancelled:
+            self.discard_pending_submission(report_id)
+            raise
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
             if cdp_url:
@@ -1974,15 +1989,13 @@ class ExpenseService:
             cleaned.append(s)
         if len(cleaned) < 2:
             return False
-        raw = self._load_settings_raw()
-        if raw.get("portal_expense_types") == cleaned:
-            return False
-        raw["portal_expense_types"] = cleaned
-        self._settings_path().parent.mkdir(parents=True, exist_ok=True)
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        return True
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            if raw.get("portal_expense_types") == cleaned:
+                return False
+            raw["portal_expense_types"] = cleaned
+            atomic_write_json(self._settings_path(), raw)
+            return True
 
     # ------------------------------------------------------------------
     # Settings
@@ -1990,6 +2003,9 @@ class ExpenseService:
 
     def _settings_path(self) -> Path:
         return self.app_dir / "settings.json"
+
+    def _get_oracle_approver(self) -> str:
+        return str(self._load_settings_raw().get("approver") or "").strip()
 
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
@@ -2047,11 +2063,10 @@ class ExpenseService:
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
         warnings: list[str] = []
-        raw = self._load_settings_raw()
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
                 error = keychain_credentials.save_oracle_credentials(
-                    oracle_url if oracle_url is not None else raw.get("legacy_url", ""),
+                    oracle_url if oracle_url is not None else self._load_settings_raw().get("legacy_url", ""),
                     oracle_username, oracle_password,
                 )
                 if error:
@@ -2059,21 +2074,19 @@ class ExpenseService:
             except (ValueError, RuntimeError) as exc:
                 warnings.append(str(exc))
 
-        if oracle_url is not None:
-            raw["legacy_url"] = oracle_url.strip()
-        if approver is not None:
-            raw["approver"] = approver.strip()
-        if openai_model is not None:
-            raw["openai_model"] = openai_model.strip()
-        if nav_menu_label is not None:
-            raw["nav_menu_label"] = nav_menu_label.strip()
-        raw.pop("expense_username", None)
-        raw.pop("expense_portal_password", None)
-
-        self._settings_path().parent.mkdir(parents=True, exist_ok=True)
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            if oracle_url is not None:
+                raw["legacy_url"] = oracle_url.strip()
+            if approver is not None:
+                raw["approver"] = approver.strip()
+            if openai_model is not None:
+                raw["openai_model"] = openai_model.strip()
+            if nav_menu_label is not None:
+                raw["nav_menu_label"] = nav_menu_label.strip()
+            raw.pop("expense_username", None)
+            raw.pop("expense_portal_password", None)
+            atomic_write_json(self._settings_path(), raw)
 
         if openai_key is not None and openai_key.strip():
             w = self._set_openai_key(openai_key.strip())
@@ -2108,15 +2121,13 @@ class ExpenseService:
         return os.environ.get("OPENAI_API_KEY", "") or ""
 
     def _set_openai_key(self, key: str) -> str | None:
-        stripped = key.strip()
         err = keychain_credentials.set_keychain_openai_key(key)
         if err is None:
             return None
-        raw = self._load_settings_raw()
-        raw["openai_api_key"] = key
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            raw["openai_api_key"] = key
+            atomic_write_json(self._settings_path(), raw)
         return f"Saved to settings file (keychain unavailable: {err})"
 
     # ------------------------------------------------------------------

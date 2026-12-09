@@ -386,7 +386,7 @@ class SubmissionServiceTests(unittest.TestCase):
 
 class WizardIsolationTests(unittest.TestCase):
     def submitter(self):
-        submitter = ReportSubmitter.__new__(ReportSubmitter)
+        submitter = ReportSubmitter()
         submitter.browser_page = Mock()
         submitter.set_status = Mock()
         submitter._wait_for_oracle_page_stable = Mock()
@@ -396,6 +396,24 @@ class WizardIsolationTests(unittest.TestCase):
         submitter._attach_receipts_step6 = Mock(return_value=1)
         submitter._oracle_validation_errors = Mock(return_value=[])
         return submitter
+
+    def test_retry_uses_current_oracle_step_without_reopening_report(self):
+        submitter = self.submitter()
+        submitter._on_recovery = Mock(return_value=True)
+        submitter._reconnect_to_cdp = Mock(return_value=True)
+        submitter._detach_playwright = Mock()
+        submitter.open_browser = Mock()
+        submitter._detect_wizard_step.side_effect = [2, 3]
+        submitter._execute_wizard_steps = Mock(side_effect=[RuntimeError("Oracle blocked Next"), None])
+
+        submitter.submit(
+            "https://oracle.example.test", SubmissionPayload("Travel", "Manager"),
+            resume_cdp_url="http://127.0.0.1:12345",
+        )
+
+        self.assertEqual([call.args[0] for call in submitter._execute_wizard_steps.call_args_list], [2, 3])
+        submitter._on_recovery.assert_called_once()
+        submitter.open_browser.assert_not_called()
 
     def test_no_optional_lines_bypasses_entry_entirely(self):
         submitter = self.submitter()

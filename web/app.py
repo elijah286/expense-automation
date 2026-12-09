@@ -7,6 +7,7 @@ macOS `.app`: embedded pywebview window (see `web/macos_single_process_webview.p
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import time
 import threading
 import urllib.parse
 import webbrowser
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +24,7 @@ from typing import Any, Callable
 from nicegui import app, run, ui
 
 import keychain_credentials
+from browser.reliability import OracleOperationCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from web.env_paths import user_data_dir
 
@@ -200,6 +203,7 @@ def _ensure_update_check() -> None:
 # Background task tracking
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
+_oracle_pause: tuple[str, str, Future[bool]] | None = None
 
 
 _STALE_TASK_TIMEOUT_S = 90
@@ -212,9 +216,17 @@ def _is_task_running(task_name: str) -> bool:
         return bool(t and t.get("running"))
 
 
-def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | None = None):
+def _run_background(
+    task_name: str, fn, on_done_msg: str, on_done: Callable | None = None, *, oracle: bool = False,
+):
     """Run fn in a background thread, tracking status."""
     with _task_lock:
+        if any(
+            task.get("running") and (oracle or task.get("oracle"))
+            for task in _running_tasks.values()
+        ):
+            ui.notify("Finish or cancel the current automation before starting another.", type="warning")
+            return
         existing = _running_tasks.get(task_name)
         if existing and existing.get("running"):
             last_activity = existing.get("last_activity", 0)
@@ -227,6 +239,8 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
             )
 
     status_lines: list[str] = []
+    client = ui.context.client if oracle and on_done else None
+    loop = asyncio.get_running_loop() if client is not None else None
     started_at = time.time()
     log_dir = user_data_dir() / "automation-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -264,15 +278,35 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
             if task:
                 task["last_activity"] = time.time()
 
-    def _worker():
+    def _on_recovery(step: str, exc: Exception) -> bool:
+        global _oracle_pause
+        message = f"{task_name} paused — {step}: {exc}"
+        status_lines.append(message)
+        activity_log.emit("error", message)
+        decision: Future[bool] = Future()
         with _task_lock:
-            _running_tasks[task_name] = {
-                "running": True,
-                "status": status_lines,
-                "last_activity": time.time(),
-            }
+            _oracle_pause = (task_name, step, decision)
         try:
-            result = fn(on_status=_on_status)
+            while not activity_log.is_cancel_requested():
+                try:
+                    retry = decision.result(timeout=0.25)
+                except FutureTimeout:
+                    continue
+                if retry and not activity_log.is_cancel_requested():
+                    _on_status(f"Retry requested: {step}")
+                    return True
+                break
+            return False
+        finally:
+            with _task_lock:
+                _oracle_pause = None
+
+    def _worker():
+        try:
+            if oracle:
+                result = fn(on_status=_on_status, on_recovery=_on_recovery)
+            else:
+                result = fn(on_status=_on_status)
             if activity_log.is_cancel_requested():
                 status_lines.append("Stopped by user")
                 activity_log.emit("info", f"{task_name} stopped by user")
@@ -283,12 +317,25 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
                 activity_log.emit("success", f"{task_name} complete")
                 _write_run_log("complete", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
-            if on_done:
+            if on_done and client is not None and loop is not None:
+                def complete_in_client() -> None:
+                    if client.has_socket_connection:
+                        with client:
+                            on_done(result)
+
+                if not activity_log.is_cancel_requested():
+                    loop.call_soon_threadsafe(complete_in_client)
+            elif on_done and not activity_log.is_cancel_requested():
                 # Schedule UI callback on the main event loop, not from this thread
                 try:
                     ui.timer(0.1, lambda: on_done(result), once=True)
                 except Exception:
                     pass
+        except OracleOperationCancelled:
+            status_lines.append("Stopped by user")
+            activity_log.emit("info", f"{task_name} cancelled")
+            _write_run_log("stopped")
+            activity_log.emit("info", f"Saved run log: {log_path}")
         except Exception as exc:
             status_lines.append(f"Error: {exc}")
             activity_log.emit("error", f"{task_name} failed: {exc}")
@@ -300,11 +347,15 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
                 except Exception:
                     pass
         finally:
-            with _task_lock:
-                _running_tasks[task_name] = {"running": False, "status": status_lines}
             activity_log.clear_cancel()
             activity_log.clear_active_task()
+            with _task_lock:
+                _running_tasks[task_name] = {"running": False, "status": status_lines}
 
+    with _task_lock:
+        _running_tasks[task_name] = {
+            "running": True, "oracle": oracle, "status": status_lines, "last_activity": time.time(),
+        }
     ui.notify(f"Started {task_name}...", type="info")
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -550,13 +601,20 @@ _TERMINAL_JS = """\
     if(jump)jump.classList.toggle('terminal-jump-visible',!window.__termState.stick);
   }
 
-  // Collapse / expand on header click.
-  hdr.addEventListener('click',function(){
-    wrap.classList.toggle('terminal-collapsed');
+  function setCollapsed(collapsed){
+    wrap.classList.toggle('terminal-collapsed',collapsed);
     updateClearance();
-    if(!wrap.classList.contains('terminal-collapsed')&&window.__termState.stick){
+    if(!collapsed&&window.__termState.stick){
       content.scrollTop=content.scrollHeight;
     }
+  }
+  window.__termExpand=function(){
+    window.__termState.stick=true;
+    syncJump();
+    setCollapsed(false);
+  };
+  hdr.addEventListener('click',function(){
+    setCollapsed(!wrap.classList.contains('terminal-collapsed'));
   });
 
   // Pause auto-scroll when the user scrolls up; resume when back at the bottom.
@@ -659,11 +717,25 @@ def _build_terminal():
         )
 
     seen = [count]
+    shown_pause: Future[bool] | None = None
+    recovery_dialog = None
 
     def _poll():
+        nonlocal shown_pause, recovery_dialog
         new_entries, new_count = activity_log.get_entries_since(seen[0])
         state = activity_log.get_state()
         js: list[str] = []
+        with _task_lock:
+            pause = _oracle_pause
+        decision = pause[2] if pause and not pause[2].done() else None
+        if decision is not shown_pause:
+            if recovery_dialog is not None:
+                recovery_dialog.delete()
+                recovery_dialog = None
+            shown_pause = decision
+            if pause and decision is not None:
+                js.append("if(window.__termExpand)window.__termExpand();")
+                recovery_dialog = _show_oracle_recovery(*pause)
 
         if new_entries:
             for entry in new_entries:
@@ -734,6 +806,27 @@ def _build_terminal():
             ui.run_javascript("\n".join(js))
 
     ui.timer(0.5, _poll)
+
+
+def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
+    def respond(retry: bool) -> None:
+        if not decision.done():
+            decision.set_result(retry)
+        dialog.close()
+
+    with ui.dialog().props('persistent seamless position=top aria-label="Oracle automation paused"') as dialog:
+        with ui.card().classes("w-full max-w-lg gap-3"):
+            ui.label("Oracle automation paused").classes("text-lg font-bold")
+            ui.label(f"{task_name} — {step}").classes("font-semibold")
+            ui.label(
+                "Review the error in the Terminal below. Correct it in Chromium or Settings, "
+                "then choose Try Again to resume, or Cancel Operation to stop."
+            )
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel Operation", on_click=lambda: respond(False)).props("flat no-caps")
+                ui.button("Try Again", on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
+    dialog.open()
+    return dialog
 
 
 def _format_terminal_entries(entries) -> str:
@@ -4171,9 +4264,6 @@ def page_transactions(request: Request):
             with ui.element("div").classes("page-hero-actions column-end is-stack"):
                 async def _start_scrape():
                     def _run_after_notice():
-                        def _do_scrape(on_status):
-                            return svc.run_scrape(on_status=on_status)
-
                         def _on_scrape_done(result):
                             if isinstance(result, dict):
                                 scraped = result.get("scraped", 0)
@@ -4223,9 +4313,10 @@ def page_transactions(request: Request):
 
                         _run_background(
                             "Scrape Transactions",
-                            _do_scrape,
+                            svc.run_scrape,
                             "Transaction scrape complete.",
                             on_done=_on_scrape_done,
+                            oracle=True,
                         )
 
                     if await _confirm_oracle_vpn("scrape transactions from Oracle"):
@@ -6455,9 +6546,9 @@ def page_submit(request: Request):
                 timeout=8000,
             )
 
-            def _do_submission(on_status):
+            def _do_submission(on_status, on_recovery):
                 result = svc.run_submission(
-                    report_id, on_status=on_status,
+                    report_id, on_status=on_status, on_recovery=on_recovery,
                     include_cash=include_cash, include_mileage=include_mileage,
                 )
                 manual = result.get("manual_expenses", {})
@@ -6479,6 +6570,7 @@ def page_submit(request: Request):
                 _do_submission,
                 f"Report '{report_name}' prepared in Oracle. Review and submit it there.",
                 on_done=_submission_done,
+                oracle=True,
             )
 
         def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
@@ -6730,7 +6822,7 @@ def page_settings():
         def _save():
             warnings = svc.save_settings(
                 oracle_url=oracle_url_input.value,
-                approver=approver_input.value,
+                approver=approver_input.value or "",
                 openai_key=openai_key_input.value or None,
                 openai_model=openai_model_input.value,
                 nav_menu_label=nav_label_input.value,

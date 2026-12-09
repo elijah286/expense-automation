@@ -26,6 +26,7 @@ import web.env_paths
 web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import web.app as module
 import keychain_credentials as credentials
+from browser.scraper import TransactionScraper
 from web.service import ExpenseService
 module.svc = ExpenseService(Path(sys.argv[1]))
 module.svc.save_settings(oracle_url="https://oracle.example.test/login", approver="Manager")
@@ -41,6 +42,20 @@ def state():
     saved = credentials.get_oracle_credentials()
     return {"username": saved.get("username"), "rotated": saved.get("password") == "rotated-test",
             "saved": bool(saved.get("password")), "rejected": saved.get("rejected") == "true"}
+@module.ui.page("/test/recovery")
+def recovery_page():
+    def launch():
+        def scrape(on_status, on_recovery):
+            scraper = TransactionScraper(
+                on_status=on_status, on_recovery=on_recovery,
+                get_approver=module.svc._get_oracle_approver,
+            )
+            scraper.fill_approver_in_any_frame = lambda approver, **kwargs: approver == "Correct, Manager"
+            scraper._set_oracle_approver("Stale, Manager")
+            on_status("Resumed in the same Oracle operation")
+        module._run_background("Test Scrape", scrape, "", oracle=True)
+    module.ui.button("Start test scrape", on_click=launch)
+    module._build_terminal()
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -125,6 +140,33 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         settings = (Path(temp) / "settings.json").read_text()
                         for secret in ("first-test", "rotated-test", "employee"):
                             self.assertNotIn(secret, settings)
+
+                        page.goto(base + "/test/recovery")
+                        page.get_by_role("button", name="Start test scrape").click()
+                        expect(page.get_by_text("Oracle automation paused", exact=True)).to_be_visible()
+                        expect(page.locator("#terminal-wrapper")).not_to_have_class("terminal-wrapper terminal-collapsed")
+                        expect(page.locator("#terminal-content")).to_contain_text("Oracle approver 'Manager' could not be verified")
+
+                        page.goto(base + "/settings")
+                        approver = page.get_by_label("Approver (display name in Oracle)", exact=True)
+                        approver.fill("Correct, Manager")
+                        page.get_by_role("button", name="Save Settings", exact=True).click()
+                        expect(page.get_by_text("Settings saved", exact=True)).to_be_visible()
+                        page.goto(base + "/test/recovery")
+                        page.get_by_role("button", name="Try Again").click()
+                        expect(page.locator("#terminal-content")).to_contain_text("Resumed in the same Oracle operation")
+                        expect(page.locator("#terminal-content")).to_contain_text("Test Scrape complete")
+
+                        page.goto(base + "/settings")
+                        approver.fill("Wrong, Manager")
+                        page.get_by_role("button", name="Save Settings", exact=True).click()
+                        expect(page.get_by_text("Settings saved", exact=True)).to_be_visible()
+                        page.goto(base + "/test/recovery")
+                        page.get_by_role("button", name="Start test scrape").click()
+                        page.get_by_role("button", name="Cancel Operation").click()
+                        expect(page.locator("#terminal-content")).to_contain_text("Test Scrape cancelled")
+                        expect(page.get_by_text("Oracle automation paused", exact=True)).to_have_count(0)
+                        self.assertEqual(page.locator("#terminal-content").get_by_text("Test Scrape complete").count(), 1)
                         self.assertEqual(errors, [])
                         browser.close()
                 finally:

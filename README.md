@@ -177,6 +177,8 @@ When you run from source (`python -m web`), the UI opens in your **default brows
 
 Saved sign-in is tried **once per browser launch**, only on the saved HTTPS portal origin. Redirected SSO on a different origin, unsupported login forms, and MFA still require you to sign in in Chromium; automation continues once the Oracle session is detected. No stored sign-in is required to use the workflow.
 
+If transaction scraping or report preparation hits an Oracle error, Expense Automator opens its **Terminal** panel and pauses. Review the error, make the correction in Chromium, and choose **Try Again** to continue in the same browser or **Cancel Operation** to stop. If the approver name is wrong, select the correct approver in Chromium or save the exact Oracle display name in **Settings** before retrying. A cancelled report is not submitted; any Oracle draft changes already saved remain in Oracle.
+
 If Oracle rejects the saved login, reports an expired password, or locks the account, the app notifies you and pauses automatic sign-in across launches to avoid repeated bad-password attempts. You can finish signing in manually for the current run. After corporate password rotation, enter the current password in **Settings** and save to re-enable automatic login. A blank password keeps the existing one for the same account and portal; changing either requires a new password. **Forget saved sign-in** removes the Oracle credentials without affecting your API key. Factory reset removes both.
 
 > **Every time you come back later**, open a terminal, `cd` into the project folder, activate the environment, and run `python -m web`:

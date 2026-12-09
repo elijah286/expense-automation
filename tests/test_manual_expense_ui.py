@@ -41,7 +41,9 @@ def fake_submission(rid, **kwargs):
     return {"manual_expenses": {"entered": [], "warnings": []}}
 module.svc.run_submission = fake_submission
 module.svc.get_settings = lambda: {"oracle_login_saved": True}
-module._run_background = lambda name, fn, msg, **kwargs: fn(on_status=lambda msg: None)
+module._run_background = lambda name, fn, msg, **kwargs: fn(
+    on_status=lambda msg: None, on_recovery=lambda step, error: False,
+)
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 import random
 import time
 from collections.abc import Callable
@@ -7,6 +8,11 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 T = TypeVar("T")
+OracleRecovery = Callable[[str, Exception], bool]
+
+
+class OracleOperationCancelled(RuntimeError):
+    """The user cancelled a paused Oracle operation."""
 
 
 @dataclass(frozen=True)

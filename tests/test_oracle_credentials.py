@@ -20,6 +20,50 @@ PORTAL = "https://oracle.example.test/login"
 PASSWORD = " synthetic test password "
 
 
+class ScrapeRecoveryTests(unittest.TestCase):
+    def test_retry_on_second_page_does_not_rewind_or_duplicate_first_page(self):
+        recover = Mock(return_value=True)
+        scraper = TransactionScraper(on_recovery=recover)
+        scraper.browser_page = Mock()
+        scraper.browser_page.is_closed.return_value = False
+        scraper.wait_for_step2_credit_card_transactions = Mock()
+        scraper.expense_table_go_to_first_page_in_any_frame = Mock()
+        scraper.select_transactions_header_checkbox_in_any_frame = Mock(return_value=True)
+        scraper.click_text_in_any_frame = Mock(side_effect=[True, False, True])
+        scraper._wait_for_oracle_page_stable = Mock()
+        scraper._check_oracle_validation = Mock()
+        scraper._persist_scraped_lines = Mock()
+        page_number = 1
+
+        def visible_range():
+            return page_number, page_number, 2
+
+        def advance(**_kwargs):
+            nonlocal page_number
+            page_number += 1
+            return True
+
+        def snapshot():
+            return Mock(), {
+                "pageRange": visible_range(),
+                "rows": [{"row_index": 1, "merchant_name": f"Merchant {page_number}"}],
+            }
+
+        scraper._step2_pick_best_credit_snapshot = Mock(side_effect=snapshot)
+        scraper.get_step2_credit_table_page_range_in_any_frame = Mock(side_effect=visible_range)
+        scraper.click_expense_table_pagination_next_in_any_frame = Mock(side_effect=advance)
+        scraper._scrape_credit_card_transactions()
+
+        scraper.expense_table_go_to_first_page_in_any_frame.assert_called_once()
+        scraper.click_expense_table_pagination_next_in_any_frame.assert_called_once()
+        recover.assert_called_once()
+        self.assertEqual(recover.call_args.args[0], "Transactions: save page 2")
+        self.assertEqual(
+            [row["merchant_name"] for row in scraper._scraped_expense_lines],
+            ["Merchant 1", "Merchant 2"],
+        )
+
+
 class FakeKeychainTests(unittest.TestCase):
     def setUp(self):
         self.vault = {}
@@ -277,6 +321,35 @@ class SavedLoginBrowserTests(FakeKeychainTests):
         with patch.object(scraper, "_wait_for_oracle_page_stable"):
             scraper.wait_for_oracle_login(PORTAL, timeout_s=60)
         self.assertTrue(any("session detected" in status for status in self.statuses))
+
+    def test_approver_picker_requires_matching_display_name(self):
+        self.page.set_content("""
+            <label for="approver">Approver</label><input id="approver" value="Smith, Jamie Jr">
+            <div role="listbox">
+              <div role="option" onclick="document.getElementById('approver').value = this.innerText">
+                Smith, Jamie
+              </div>
+            </div>
+        """)
+        scraper = TransactionScraper()
+        scraper.browser_page = self.page
+        self.assertFalse(scraper.fill_approver_in_any_frame("Smith, Jamison"))
+        self.assertTrue(scraper.fill_approver_in_any_frame("Smith, Jamie"))
+        self.assertEqual(self.page.locator("#approver").input_value().strip(), "Smith, Jamie")
+
+    def test_approver_retry_keeps_the_manually_corrected_value(self):
+        self.page.set_content('<label for="approver">Approver</label><input id="approver">')
+        field = self.page.locator("#approver")
+
+        def correct_in_chromium(_step, _error):
+            field.fill("Smith, Jamie")
+            return True
+
+        scraper = TransactionScraper(on_recovery=Mock(side_effect=correct_in_chromium))
+        scraper.browser_page = self.page
+        scraper._set_oracle_approver("Smith, Jamison")
+        self.assertEqual(field.input_value(), "Smith, Jamie")
+        scraper._on_recovery.assert_called_once()
 
     def test_scraper_wait_uses_saved_login_and_detects_success(self):
         self.login_page()
