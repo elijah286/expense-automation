@@ -940,10 +940,6 @@ class TransactionScraper:
         self._approver_search_cleared = False
         if not self.browser_page:
             return False
-        first_token = value.split(",")[0].strip() or value.strip() or value
-        approver_query = first_token[:10] if len(first_token) > 10 else first_token
-        if not approver_query:
-            approver_query = value
         approver_name = re.compile(r"approver", re.IGNORECASE)
         mark_sel = f'[{self._APPROVER_DOM_MARK}="1"]'
         name_pat = re.compile(r"\s+".join(map(re.escape, value.split())), re.IGNORECASE)
@@ -967,9 +963,9 @@ class TransactionScraper:
                     target.press("ControlOrMeta+a")
                     target.press("Backspace")
                 try:
-                    target.fill(approver_query, timeout=3500)
+                    target.fill(value, timeout=3500)
                 except Exception:
-                    target.press_sequentially(approver_query, delay=12, timeout=8000)
+                    target.press_sequentially(value, delay=12, timeout=8000)
                 assert self.browser_page is not None
                 self.browser_page.wait_for_timeout(280)
 

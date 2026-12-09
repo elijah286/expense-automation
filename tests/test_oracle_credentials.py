@@ -324,9 +324,12 @@ class SavedLoginBrowserTests(FakeKeychainTests):
 
     def test_approver_picker_requires_matching_display_name(self):
         self.page.set_content("""
-            <label for="approver">Approver</label><input id="approver" value="Smith, Jamie Jr">
+            <label for="approver">Approver</label>
+            <input id="approver" value="Smith, Jamie Jr"
+                   oninput="document.getElementById('match').hidden = this.value !== 'Smith, Jamie'">
             <div role="listbox">
-              <div role="option" onclick="document.getElementById('approver').value = this.innerText">
+              <div id="match" role="option" hidden
+                   onclick="this.dataset.selected = 'true'; document.getElementById('approver').value = this.innerText">
                 Smith, Jamie
               </div>
             </div>
@@ -335,6 +338,7 @@ class SavedLoginBrowserTests(FakeKeychainTests):
         scraper.browser_page = self.page
         self.assertFalse(scraper.fill_approver_in_any_frame("Smith, Jamison"))
         self.assertTrue(scraper.fill_approver_in_any_frame("Smith, Jamie"))
+        self.assertEqual(self.page.locator("#match").get_attribute("data-selected"), "true")
         self.assertEqual(self.page.locator("#approver").input_value().strip(), "Smith, Jamie")
 
     def test_approver_retry_keeps_the_manually_corrected_value(self):
