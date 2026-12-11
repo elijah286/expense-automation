@@ -31,7 +31,11 @@ def _to_amount(value: object) -> float | None:
 
 
 def _norm_tokens(value: object) -> set[str]:
-    return set(re.findall(r"[a-z0-9]{2,}", str(value or "").lower()))
+    return {
+        token
+        for token in re.findall(r"[^\W_]{2,}", str(value or "").casefold())
+        if any(char.isalpha() for char in token)
+    }
 
 
 def _merchant_similarity(a: object, b: object) -> float:
@@ -140,9 +144,8 @@ def match_transactions_to_receipts(
 ) -> list[dict[str, Any]]:
     """
     Deterministic first-pass matcher:
-    - Amount first
-    - Date within +/- N days
-    - Merchant similarity tie-break
+    - Require a matching amount signal and shared merchant name text
+    - Prefer dates within +/- N days; keep near-exact amounts with distant dates for review
 
     Uses greedy assignment: each receipt is assigned to at most one
     transaction (the one with the highest score).
@@ -164,6 +167,9 @@ def match_transactions_to_receipts(
             delta = _best_amount_delta(txn, receipt, t_amt)
             if delta is None or delta > amount_tolerance:
                 continue
+            merchant_score = _merchant_similarity(t_merchant, receipt.get("vendor"))
+            if not merchant_score:
+                continue
             r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
             if t_date and r_date:
                 corrected = _correct_ddmmyy_misparse(r_date, t_date)
@@ -172,14 +178,11 @@ def match_transactions_to_receipts(
             date_out_of_window = bool(
                 t_date and r_date and abs((t_date - r_date).days) > date_window_days
             )
-            # An exact amount match (near-zero difference) is almost never a
-            # coincidence, so a wrong receipt date — typically an OCR/parse error
-            # such as the wrong year — should not discard the candidate. Keep it as
-            # a review-band match instead of dropping it.
+            # With merchant evidence, keep near-exact amounts for review even
+            # when the dates disagree.
             amount_is_exact = delta <= 0.05
             if date_out_of_window and not amount_is_exact:
                 continue
-            merchant_score = _merchant_similarity(t_merchant, receipt.get("vendor"))
             if date_out_of_window:
                 # Review band [0.60, 0.69): persisted, but flagged for review.
                 score = min(0.69, 0.60 + 0.09 * merchant_score)
@@ -217,7 +220,7 @@ def match_transactions_to_receipts(
                     "receipt_id": None,
                     "confidence": 0.15,
                     "confidence_level": "low",
-                    "reasoning": "No receipt candidate passed amount/date filters.",
+                    "reasoning": "No eligible receipt remained after amount, merchant, and date checks.",
                 }
             )
             continue
@@ -226,11 +229,11 @@ def match_transactions_to_receipts(
         conf = round(float(conf_raw), 4)
         if date_overridden:
             reasoning = (
-                "Exact amount match; receipt date is outside the expected window "
-                "(likely OCR/parse error) — flagged for review."
+                "Amount and merchant match, but the receipt date is outside the expected window "
+                "— flagged for review."
             )
         else:
-            reasoning = "Matched by amount tolerance first, date proximity second, merchant similarity third."
+            reasoning = "Matched by amount, date proximity, and shared merchant name text."
         output.append(
             {
                 "transaction_id": txn_id,

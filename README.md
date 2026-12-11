@@ -16,8 +16,12 @@ Automates expense-report entry by driving a real browser against the legacy expe
 This app does **exactly what you would do by hand** — it opens a real browser window, logs into Oracle with your credentials, reads your credit-card transactions, and types values into the expense-report form. You can watch every step happen live on screen.
 
 - **Passwords are stored in your system keychain** (macOS Keychain / Windows Credential Manager) — the same secure vault your OS uses for Wi-Fi passwords and website logins. They are **never** written to plain-text files, logs, or sent anywhere other than the Oracle login page itself.
-- **Nothing is sent to a remote server.** The app runs 100% locally on your machine. The only external calls are (1) logging into Oracle (the same site you'd open in a normal browser) and (2) sending receipt images to the OpenAI API for amount/date extraction, if you enable that option.
+- **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. If you use AI features, relevant receipt or expense details are sent to OpenAI for processing. The app also checks GitHub for software updates.
 - **The code is open-source** — you (or anyone you trust) can read every line to verify there is no data collection, telemetry, or hidden network calls.
+
+Click **Expense Automator** in the top-left corner of the app to open the About dialog for author information, source and download links, and access to **Software Update**. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
+
+**AI costs:** The app is free. With the default GPT-4.1 mini model, scanning one 1024 x 1024 receipt photo with roughly 1,000 prompt tokens and 500 response tokens costs about $0.002 USD (about $0.20 for 100 similar scans). This estimate excludes AI matching and rescans. Larger images, multi-page PDFs, and other models can change the cost. See [OpenAI API pricing](https://openai.com/api/pricing/) and [your actual usage](https://platform.openai.com/usage).
 
 ---
 
@@ -157,7 +161,7 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 
 1. **Scrape transactions** — the app pulls your credit-card lines from Oracle.
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
-3. **Match & review** — the app suggests which receipt goes with which transaction; you approve or adjust.
+3. **Match & review** — the app suggests which receipt goes with which transaction; you approve or adjust. The rule-based pass requires matching amounts and shared merchant name text. Lines it cannot match can go to AI matching if configured, or be matched manually.
 4. **Create & submit the report** — one click fills out the expense report in the portal for you.
 
 ---

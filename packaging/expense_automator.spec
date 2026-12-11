@@ -69,6 +69,9 @@ a = Analysis(
     noarchive=False,
 )
 
+if not any(name == "httpx" for name, _, _ in a.pure):
+    raise SystemExit("Missing httpx in the desktop bundle. Install requirements.txt before building.")
+
 pyz = PYZ(a.pure, a.zipped_data)
 
 IS_MAC = sys.platform == "darwin"

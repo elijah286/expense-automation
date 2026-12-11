@@ -8,6 +8,10 @@ These scripts produce a self-contained **Expense Automator** app (no separate Py
 - Same OS as the target: build macOS artifacts on a Mac, Windows artifacts on Windows
 - ~1 GB free disk for Chromium + PyInstaller output
 
+The build scripts install the runtime dependencies from `requirements.txt`. The
+shared PyInstaller spec refuses to build if `httpx`, which the app imports
+directly for its OpenAI client, is missing from the bundle.
+
 Icons (`.icns` / `.ico`) are generated automatically by the build scripts from `packaging/generate_icons.py`. To regenerate only the icons:
 
 ```bash
