@@ -9,8 +9,11 @@ These scripts produce a self-contained **Expense Automator** app (no separate Py
 - ~1 GB free disk for Chromium + PyInstaller output
 
 The build scripts install the runtime dependencies from `requirements.txt`. The
-shared PyInstaller spec refuses to build if `httpx`, which the app imports
-directly for its OpenAI client, is missing from the bundle.
+shared PyInstaller spec includes the RapidOCR and ONNX Runtime CPU libraries,
+but not the OCR weights. **Install local OCR** in Settings downloads and
+verifies those weights in the user's app data directory. No separate runtime,
+GPU, or Python installation is required. Searchable PDFs can be read locally
+without downloading the pack. The weights come from [RapidOCR's PaddleOCR models](https://github.com/RapidAI/RapidOCR#license).
 
 Icons (`.icns` / `.ico`) are generated automatically by the build scripts from `packaging/generate_icons.py`. To regenerate only the icons:
 

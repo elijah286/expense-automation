@@ -29,6 +29,7 @@ import web.env_paths
 web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import web.app as module
 import keychain_credentials as credentials
+import local_ocr
 from browser.scraper import TransactionScraper
 from expense_lines_cache import save_expense_lines_cache
 from web.service import ExpenseService
@@ -36,6 +37,11 @@ module.svc = ExpenseService(Path(sys.argv[1]))
 module.svc.save_settings(oracle_url="https://oracle.example.test/login", approver="Manager")
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
+def install_local_ocr(app_dir):
+    (app_dir / "test-ocr-installed").touch()
+    return 0.1
+local_ocr.install_local_ocr = install_local_ocr
+local_ocr.local_ocr_installed = lambda app_dir: (app_dir / "test-ocr-installed").is_file()
 receipt = BytesIO()
 Image.new("RGB", (20, 30), "white").save(receipt, format="PNG")
 module.svc.import_uploaded_content("synthetic-receipt.png", receipt.getvalue())
@@ -318,6 +324,27 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         oracle_notice = page.get_by_role("dialog", name="Turn VPN on")
                         expect(oracle_notice.get_by_text("This import does not send data to AI.", exact=False)).to_be_visible()
                         oracle_notice.get_by_role("button", name="Cancel", exact=True).click()
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+
+                        page.goto(base + "/settings")
+                        beta_notice = ai_card.get_by_text("BETA: On-device receipt processing", exact=True)
+                        expect(beta_notice).to_be_hidden()
+                        ai_card.get_by_role("button", name="On-device (BETA)", exact=True).click()
+                        expect(beta_notice).to_be_visible()
+                        expect(ai_card.get_by_text("Verify extracted fields and matches", exact=False)).to_be_visible()
+                        expect(key).to_be_hidden()
+                        ai_card.get_by_role("button", name="Install local OCR", exact=False).click()
+                        expect(ai_card.get_by_text("Local OCR installed. Test scan:", exact=False)).to_be_visible()
+                        save_ai.click()
+                        expect(ai_card.get_by_role("button", name="Repair local OCR")).to_be_visible()
+                        expect(beta_notice).to_be_visible()
+                        self.assertEqual(json.loads(settings_path.read_text())["receipt_mode"], "local")
+
+                        page.goto(base + "/documents")
+                        scan.click()
+                        expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis complete")
+                        expect(disclosure).to_have_count(0)
+                        calls.append(["documents", "this device", "Local OCR"])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
                         self.assertEqual(errors, [])
                         browser.close()

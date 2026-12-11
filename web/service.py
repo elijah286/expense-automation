@@ -48,7 +48,7 @@ from matching.pipeline import approved_merchant_aliases
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from portal_expense_types import get_expense_type_options
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -404,7 +404,7 @@ class ExpenseService:
                 source_file=sf,
                 filename=Path(sf).name,
                 vendor=str(a.get("vendor", "")).strip(),
-                date=str(a.get("receipt_date", "")).strip(),
+                date=str(a.get("receipt_date") or "").strip(),
                 currency=str(a.get("currency") or "").strip(),
                 total=str(total).strip() if total is not None else "",
                 confidence=_float_safe(a.get("confidence")),
@@ -1227,6 +1227,10 @@ class ExpenseService:
 
         # -- Phase 2: LLM for remaining --
         ai = ai or self.get_receipt_ai_config()
+        if ai.mode == "local":
+            self._auto_classify_unclassified(lines)
+            activity_log.emit("info", "On-device matching complete. Review any unmatched transactions manually.")
+            return {"deterministic_updated": det_updated, "llm_updated": 0, "total": len(lines)}
         if not ai.api_key:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
             return {
@@ -1412,7 +1416,7 @@ class ExpenseService:
         ai = ai or self.get_receipt_ai_config()
 
         llm_updated = 0
-        if ai.api_key:
+        if ai.mode == "openai" and ai.api_key:
             still_unmatched = [
                 l for l in target_lines
                 if str(l.get("line_id", "")).strip() not in matches
@@ -1457,7 +1461,7 @@ class ExpenseService:
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
-        else:
+        elif ai.mode == "openai":
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
         save_receipt_line_matches(self.app_dir, matches)
@@ -1474,6 +1478,8 @@ class ExpenseService:
 
         log = on_status or (lambda s: None)
         ai = self.get_receipt_ai_config()
+        if ai.mode == "local":
+            return {"error": "On-device mode does not send transactions to OpenAI."}
         if not ai.api_key:
             return {"error": ai.missing_key_message}
 
@@ -1536,13 +1542,31 @@ class ExpenseService:
         save_receipt_line_matches(self.app_dir, matches)
         return {"updated": updated, "attempted": len(unmatched)}
 
-    def analyze_receipts(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
-        """Run LLM vision analysis on un-analyzed receipt files."""
+    def _scan_receipt_files(
+        self, paths: list[str], ai: ReceiptAIConfig, on_status, *,
+        on_each: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
+        from web.activity_log import activity_log
+
+        if ai.mode == "local":
+            from local_receipts import analyze_receipts_locally
+
+            return analyze_receipts_locally(
+                paths, self.app_dir, on_status=on_status,
+                cancel_check=activity_log.is_cancel_requested, on_each=on_each,
+            )
         from browser_automation import analyze_receipts_with_llm
 
+        return analyze_receipts_with_llm(
+            paths, ai.model, ai.api_key, on_status=on_status,
+            cancel_check=activity_log.is_cancel_requested, on_each=on_each,
+        )
+
+    def analyze_receipts(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
+        """Analyze unscanned receipts using the selected mode."""
         log = on_status or (lambda s: None)
         ai = ai or self.get_receipt_ai_config()
-        if not ai.api_key:
+        if ai.mode == "openai" and not ai.api_key:
             return {"error": ai.missing_key_message}
 
         state_path = self.app_dir / "state.json"
@@ -1563,7 +1587,7 @@ class ExpenseService:
 
         from web.activity_log import activity_log
 
-        activity_log.emit("step", f"Analyzing {len(new_paths)} receipts with {ai.label} ({ai.model})")
+        activity_log.emit("step", f"Analyzing {len(new_paths)} receipts using {ai.label}")
         try:
             # Save incrementally after each receipt so the UI can show progress
             def _save_incremental(parsed: dict) -> None:
@@ -1571,11 +1595,7 @@ class ExpenseService:
                 existing = existing + [parsed]
                 save_analyses_snapshot(self.app_dir, existing)
 
-            new_analyses = analyze_receipts_with_llm(
-                new_paths, ai.model, ai.api_key, on_status=log,
-                cancel_check=activity_log.is_cancel_requested,
-                on_each=_save_incremental,
-            )
+            new_analyses = self._scan_receipt_files(new_paths, ai, log, on_each=_save_incremental)
             activity_log.emit("success", f"Analyzed {len(new_analyses)} receipts")
             return {"analyzed": len(new_analyses)}
         except Exception as exc:
@@ -1673,27 +1693,25 @@ class ExpenseService:
     def rescan_receipts(
         self, source_files: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
     ) -> dict[str, Any]:
-        """Force re-analyze specific receipt files with the LLM."""
-        from browser_automation import analyze_receipts_with_llm
-
+        """Force re-analyze specific receipt files using the selected mode."""
         log = on_status or (lambda s: None)
         ai = ai or self.get_receipt_ai_config()
-        if not ai.api_key:
+        if ai.mode == "openai" and not ai.api_key:
             return {"error": ai.missing_key_message}
 
         valid = [p for p in source_files if Path(p).is_file()]
         if not valid:
             return {"rescanned": 0, "message": "No valid files to rescan"}
 
-        log(f"Rescanning {len(valid)} receipt(s) with {ai.label} ({ai.model})...")
+        log(f"Rescanning {len(valid)} receipt(s) using {ai.label}...")
         try:
-            new_analyses = analyze_receipts_with_llm(
-                valid, ai.model, ai.api_key, on_status=log,
-            )
+            new_analyses = self._scan_receipt_files(valid, ai, log)
         except Exception as exc:
             return {"error": str(exc)}
 
-        rescan_set = set(valid)
+        rescan_set = {a["source_file"] for a in new_analyses}
+        if not rescan_set:
+            return {"rescanned": 0}
         existing = load_analyses_snapshot(self.app_dir)
         kept = [a for a in existing if str(a.get("source_file", "")).strip() not in rescan_set]
         all_analyses = kept + new_analyses
@@ -2063,7 +2081,13 @@ class ExpenseService:
         return str(self._load_settings_raw().get("approver") or "").strip()
 
     def get_receipt_ai_config(self) -> ReceiptAIConfig:
-        return ReceiptAIConfig(self._get_openai_model(self._load_settings_raw()), self._get_openai_key())
+        raw = self._load_settings_raw()
+        mode = raw.get("receipt_mode", "openai")
+        if mode == "local":
+            return ReceiptAIConfig("Local OCR", "", mode="local")
+        if mode == "openai":
+            return ReceiptAIConfig(self._get_openai_model(raw), self._get_openai_key())
+        raise ValueError("Choose a valid receipt processing mode in Settings.")
 
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
@@ -2081,6 +2105,7 @@ class ExpenseService:
             "openai_model": self._get_openai_model(raw),
             "openai_key_set": bool(openai_key),
             "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
+            "receipt_mode": raw.get("receipt_mode", "openai"),
             "nav_menu_label": raw.get("nav_menu_label", ""),
             "oracle_username": oracle.get("username", ""),
             "oracle_login_saved": bool(oracle.get("password")),
@@ -2095,14 +2120,16 @@ class ExpenseService:
         return bool(
             s["oracle_url"]
             and str(s.get("approver", "")).strip()
-            and s["openai_key_set"]
+            and (s["receipt_mode"] == "local" or (s["receipt_mode"] == "openai" and s["openai_key_set"]))
         )
 
     def missing_credentials(self) -> list[str]:
         """Return human-readable list of credentials still needed."""
         s = self.get_settings()
         missing: list[str] = []
-        if not s["openai_key_set"]:
+        if s["receipt_mode"] not in ("openai", "local"):
+            missing.append("Receipt processing mode")
+        elif s["receipt_mode"] == "openai" and not s["openai_key_set"]:
             missing.append("OpenAI API Key")
         if not s["oracle_url"]:
             missing.append("Oracle Portal URL")
@@ -2119,8 +2146,12 @@ class ExpenseService:
         nav_menu_label: str | None = None,
         oracle_username: str | None = None,
         oracle_password: str | None = None,
+        *,
+        receipt_mode: ReceiptMode | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
+        if receipt_mode is not None and receipt_mode not in ("openai", "local"):
+            return ["Choose a valid receipt processing mode."]
         warnings: list[str] = []
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
@@ -2141,6 +2172,8 @@ class ExpenseService:
                 raw["approver"] = approver.strip()
             if openai_model is not None:
                 raw["openai_model"] = openai_model.strip()
+            if receipt_mode is not None:
+                raw["receipt_mode"] = receipt_mode
             if nav_menu_label is not None:
                 raw["nav_menu_label"] = nav_menu_label.strip()
             raw.pop("expense_username", None)

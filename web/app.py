@@ -157,7 +157,7 @@ async def _receipt_ai_privacy_dialog(
                 "which receipt goes with each transaction. Matching does not send files or their paths."
             )
             ui.label(
-                "Do not use Receipt AI for receipts or transactions that contain confidential or "
+                "Do not use OpenAI mode for receipts or transactions that contain confidential or "
                 "proprietary company information, details of confidential purchases, or other sensitive data. "
                 "Only continue if your organization allows you to share the data with OpenAI."
             ).classes("font-semibold")
@@ -180,7 +180,13 @@ async def _receipt_ai_privacy_dialog(
 
 
 async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
-    ai = svc.get_receipt_ai_config()
+    try:
+        ai = svc.get_receipt_ai_config()
+    except ValueError as exc:
+        ui.notify(str(exc), type="warning")
+        return None
+    if ai.mode == "local":
+        return ai
     if not ai.api_key:
         ui.notify(ai.missing_key_message, type="warning")
         return None
@@ -553,6 +559,8 @@ def _show_keychain_secure_storage_dialog(client_id: str) -> None:
 
 def _schedule_keychain_consent_if_needed() -> None:
     if not keychain_credentials.is_keychain_access_gated():
+        return
+    if svc.get_settings()["receipt_mode"] == "local":
         return
     # Don't show keychain consent when setup is still needed — there is no
     # API key to store yet, and opening a second dialog on top of the setup
@@ -1832,7 +1840,8 @@ def _open_about_dialog():
                     "contact GitHub."
                 )
                 ui.label(
-                    "Oracle imports do not send data to AI. When you use AI, OpenAI receives full "
+                    "Oracle imports and on-device receipt processing do not send data to AI. "
+                    "In OpenAI mode, OpenAI receives full "
                     "receipt images or PDFs for scans, extracted receipt and transaction fields for "
                     "matching, or merchant names and expense-type options for AI suggestions. "
                     "Do not send confidential or sensitive data. Follow your organization's rules "
@@ -2283,7 +2292,7 @@ def _setup_required_overlay():
                     <li style="margin:0 0 6px 0">Matches receipts to lines and fills your Oracle report using your browser.</li>
                     <li style="margin:0 0 6px 0">Optionally save Oracle sign-in in your <b>system keychain</b> in Settings. MFA still happens in the browser.</li>
                     <li style="margin:0 0 6px 0">The app stores its own data on this computer.</li>
-                    <li style="margin:0">Receipt AI sends receipt or transaction details to OpenAI. Only share data your organization allows you to send.</li>
+                    <li style="margin:0">On-device receipt processing stays local. In OpenAI mode, only share data your organization allows you to send.</li>
                   </ul>
                 </div>
                 """
@@ -3446,7 +3455,7 @@ def page_documents(request: Request):
                             ai = await _confirm_receipt_ai("scan unreviewed receipts")
                             if not ai:
                                 return
-                            ui.notify(f"Starting LLM review of {cnt} receipt(s)...", type="info")
+                            ui.notify(f"Starting receipt scan for {cnt} receipt(s)...", type="info")
                             # Activate page-level refresh timer
                             state["_analysis_running"] = True
                             _analysis_refresh_timer.activate()
@@ -4017,7 +4026,7 @@ def _receipt_row(
                     await on_rescan()
 
                 ui.menu_item(
-                    "Rescan with LLM",
+                    "Rescan receipt",
                     on_click=_rescan_from_menu,
                 ).props("dense")
         # Thumbnail
@@ -6947,33 +6956,84 @@ def page_settings():
 
         @ui.refreshable
         def _receipt_ai_settings():
-            current = svc.get_settings()
-            ui.label("Receipt AI (OpenAI)").classes("text-base font-bold text-slate-800")
-            ui.label(
-                f"Uses OpenAI to scan receipts and suggest matches. Default model: {DEFAULT_OPENAI_MODEL}."
-            ).classes("text-sm text-slate-600")
+            from local_ocr import LOCAL_OCR_DOWNLOAD_MB, install_local_ocr, local_ocr_installed
 
-            has_key = current["openai_key_set"]
-            if has_key:
-                with ui.row().classes("items-center gap-2 text-sm text-green-700"):
-                    ui.icon("check_circle").props("aria-hidden=true")
-                    ui.label(f"OpenAI API key saved ({current['openai_key_hint']})")
-            key_input = ui.input(
-                label="Replace OpenAI API key" if has_key else "OpenAI API key",
-                password=True, password_toggle_button=True,
-                placeholder="Leave blank to keep saved key" if has_key else "",
-            ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
-                "pointer-events:auto"
+            current = svc.get_settings()
+            ui.label("Receipt processing").classes("text-base font-bold text-slate-800")
+            modes = {"openai": "OpenAI", "local": "On-device (BETA)"}
+            current_mode = current["receipt_mode"]
+            mode = ui.toggle(modes, value=current_mode if current_mode in ("openai", "local") else None).props(
+                'no-caps aria-label="Receipt processing mode"'
             )
-            ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
-            openai_model_input = ui.input(
-                label="Model", value=current["openai_model"],
-            ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
+            with ui.column().classes("w-full gap-2").bind_visibility_from(mode, "value", backward=lambda v: v == "openai"):
+                ui.label(
+                    f"Uses OpenAI to scan receipts and suggest matches. Default model: {DEFAULT_OPENAI_MODEL}."
+                ).classes("text-sm text-slate-600")
+                has_key = current["openai_key_set"]
+                if has_key:
+                    with ui.row().classes("items-center gap-2 text-sm text-green-700"):
+                        ui.icon("check_circle").props("aria-hidden=true")
+                        ui.label(f"OpenAI API key saved ({current['openai_key_hint']})")
+                key_input = ui.input(
+                    label="Replace OpenAI API key" if has_key else "OpenAI API key",
+                    password=True, password_toggle_button=True,
+                    placeholder="Leave blank to keep saved key" if has_key else "",
+                ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
+                    "pointer-events:auto"
+                )
+                ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
+                openai_model_input = ui.input(
+                    label="Model", value=current["openai_model"],
+                ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
+
+            with ui.column().classes("w-full gap-2").bind_visibility_from(mode, "value", backward=lambda v: v == "local"):
+                with ui.row().classes("w-full flex-nowrap items-start gap-3 rounded-lg p-3").style(
+                    "background:rgba(245,158,11,0.12);border:1px solid #d97706;color:var(--text-primary)"
+                ):
+                    ui.icon("science").classes("text-2xl text-amber-600").props("aria-hidden=true")
+                    with ui.column().classes("gap-1"):
+                        ui.label("BETA: On-device receipt processing").classes("text-lg font-bold")
+                        ui.label(
+                            "Accuracy and speed can vary by receipt and computer. "
+                            "Verify extracted fields and matches before submitting."
+                        ).classes("text-sm")
+                ui.label(
+                    "Reads and matches receipts on this computer without an API key or cloud fallback. "
+                    "Photos and image-only PDFs need the optional OCR download."
+                ).classes("text-sm text-slate-600")
+                installed = local_ocr_installed(svc.app_dir)
+                install_status = ui.label(
+                    "Local OCR installed." if installed else "Local OCR not installed."
+                ).classes("text-sm")
+
+                async def _install_ocr():
+                    install_button.disable()
+                    install_status.set_text("Downloading and testing local OCR...")
+                    try:
+                        seconds = await run.io_bound(install_local_ocr, svc.app_dir)
+                    except (OSError, RuntimeError) as exc:
+                        install_status.set_text(str(exc))
+                        ui.notify(str(exc), type="negative", timeout=8000)
+                    else:
+                        install_status.set_text(f"Local OCR installed. Test scan: {seconds:.1f} seconds including startup.")
+                        install_button.set_text("Repair local OCR")
+                    finally:
+                        install_button.enable()
+
+                install_button = ui.button(
+                    "Repair local OCR" if installed else f"Install local OCR ({LOCAL_OCR_DOWNLOAD_MB} MB)",
+                    icon="download", on_click=_install_ocr,
+                ).props("outline no-caps")
 
             def _save_receipt_ai():
+                selected = mode.value
+                if selected not in ("openai", "local"):
+                    ui.notify("Choose a receipt processing mode.", type="warning")
+                    return
                 warnings = svc.save_settings(
-                    openai_key=key_input.value or None,
-                    openai_model=openai_model_input.value,
+                    receipt_mode=selected,
+                    openai_key=(key_input.value or None) if selected == "openai" else None,
+                    openai_model=openai_model_input.value if selected == "openai" else None,
                 )
                 _notify_save("Receipt AI", warnings)
                 _receipt_ai_settings.refresh()
@@ -6986,7 +7046,7 @@ def page_settings():
                 ui.button("Save Receipt AI Settings", icon="save", on_click=_save_receipt_ai).props(
                     "no-caps unelevated color=primary"
                 ).classes("action-btn")
-            ui.label("Optional expense-type suggestions use the same OpenAI key.").classes("text-xs text-slate-500")
+            ui.label("Optional expense-type suggestions still require an OpenAI key.").classes("text-xs text-slate-500")
 
         @ui.refreshable
         def _oracle_settings():
