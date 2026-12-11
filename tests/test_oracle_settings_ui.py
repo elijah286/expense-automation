@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 
 _SERVER = """
@@ -87,6 +87,50 @@ module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 
 
 class OracleSettingsBrowserTests(unittest.TestCase):
+    def _check_about_dialog(self, page: Page) -> None:
+        page.set_viewport_size({"width": 390, "height": 640})
+        page.get_by_role("button", name="Expense Automator", exact=True).click()
+        about = page.get_by_role("dialog", name="About Expense Automator")
+        expect(about.get_by_text("OpenAI receives full receipt images or PDFs", exact=False)).to_be_visible()
+        expect(about.get_by_text("without warranty", exact=False)).to_be_visible()
+        expect(about.get_by_role("link", name="Visit the Expense Automator website")).to_be_visible()
+
+        about.get_by_text("How much does it cost to scan?", exact=True).click()
+        expect(about.get_by_text("$0.002 USD", exact=False)).to_be_visible()
+        expect(about.get_by_text("without warranty", exact=False)).to_be_hidden()
+
+        about.get_by_text("Have an idea or suggestion?", exact=True).click()
+        repo = "https://github.com/elijah286/expense-automation"
+        expect(about.get_by_role("link", name="Join the discussion")).to_have_attribute("href", f"{repo}/discussions")
+        expect(about.get_by_role("link", name="Report a bug")).to_have_attribute("href", f"{repo}/issues/new/choose")
+        expect(about.get_by_role("link", name="Read the docs")).to_have_attribute("href", f"{repo}#readme")
+
+        about.get_by_text("Want to contribute code?", exact=True).click()
+        prompt = about.get_by_role("textbox", name="IDE setup prompt")
+        expect(prompt).not_to_be_editable()
+        prompt_text = prompt.input_value()
+        self.assertIn("Clone my fork", prompt_text)
+        self.assertIn("open a pull request against elijah286/expense-automation:main", prompt_text)
+        page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {writeText: async text => { window.copiedIdePrompt = text; }},
+        })""")
+        copy_prompt = about.get_by_role("button", name="Copy IDE prompt")
+        copy_prompt.click()
+        expect(page.get_by_text("IDE prompt copied.", exact=True)).to_be_visible()
+        self.assertEqual(page.evaluate("window.copiedIdePrompt"), prompt_text)
+
+        page.evaluate("""() => {
+            navigator.clipboard.writeText = () => Promise.reject(new Error('Denied'));
+        }""")
+        copy_prompt.click()
+        expect(page.get_by_text("Clipboard unavailable.", exact=False)).to_be_visible()
+        expect(prompt).to_have_value(prompt_text)
+        expect(about.get_by_role("button", name="Check for Updates")).to_be_in_viewport(ratio=1)
+        about.get_by_role("button", name="Close", exact=True).click()
+        expect(about).to_have_count(0)
+        page.set_viewport_size({"width": 1280, "height": 1000})
+
     def test_secure_storage_save_replace_reject_recover_and_forget(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -242,11 +286,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         self.assertNotIn("synthetic-openai-key", settings_path.read_text())
                         expect(approver).to_have_value("Oracle draft")
 
-                        page.get_by_role("button", name="Expense Automator", exact=True).click()
-                        about = page.get_by_role("dialog", name="About Expense Automator")
-                        expect(about).to_be_visible()
-                        expect(about.get_by_text("sent to OpenAI", exact=False)).to_be_visible()
-                        expect(about.get_by_role("button", name="Check for Updates")).to_be_visible()
+                        self._check_about_dialog(page)
 
                         page.goto(base + "/documents")
                         scan = page.get_by_role("button", name="Scan Unreviewed (1)", exact=True)

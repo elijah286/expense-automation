@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from nicegui import app, run, ui
+from nicegui import app, events, run, ui
 
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
@@ -64,32 +64,6 @@ from web.history_ui import history_screen
 
 svc = ExpenseService()
 manual_expenses = ManualExpenseStore(svc.app_dir)
-
-
-_GLOBAL_FILE_DROP_GUARD_JS = """<script>
-(function () {
-    function hasFiles(e) {
-        if (!e.dataTransfer || !e.dataTransfer.types) return false;
-        var types = e.dataTransfer.types;
-        for (var i = 0; i < types.length; i++) {
-            if (types[i] === "Files") return true;
-        }
-        return false;
-    }
-
-    function blockFileNavigation(e) {
-        if (!hasFiles(e)) return;
-        e.preventDefault();
-        try { e.dataTransfer.dropEffect = "copy"; } catch (err) {}
-    }
-
-    if (window.__eaFileDropGuardBound) return;
-    window.__eaFileDropGuardBound = true;
-    window.addEventListener("dragenter", blockFileNavigation, true);
-    window.addEventListener("dragover", blockFileNavigation, true);
-    window.addEventListener("drop", blockFileNavigation, true);
-})();
-</script>"""
 
 
 def _is_llm_connection_error(exc: BaseException) -> bool:
@@ -1180,7 +1154,13 @@ body.body--dark .q-drawer { background: #0f172a !important; border-right: 1px so
     box-shadow: 0 8px 24px rgba(0,0,0,0.12);
     transform: translateY(-2px);
 }
-.receipt-card.receipt-selected { box-shadow: 0 0 0 2px #3b82f6, 0 2px 8px rgba(59,130,246,0.15); transform: none; }
+.receipt-card.receipt-checked { background: var(--bg-row-selected); }
+.receipt-card.receipt-selected,
+.receipt-import-highlight > .receipt-card {
+    box-shadow: 0 0 0 2px #3b82f6, 0 2px 8px rgba(59,130,246,0.15);
+    transform: none;
+}
+.receipt-import-highlight > .receipt-card { background: var(--bg-row-selected); }
 .receipt-card .remove-doc { opacity: 0; }
 .receipt-card:hover .remove-doc { opacity: 1; color: #94a3b8; }
 .receipt-card:hover .remove-doc:hover { color: #ef4444; background: #fef2f2; }
@@ -1806,63 +1786,136 @@ def _pdf_thumb_url(path: str) -> str:
     return f"/api/pdf-thumb?path={urllib.parse.quote(path, safe='')}"
 
 
+_PROJECT_URL = "https://github.com/elijah286/expense-automation"
+_DOWNLOAD_SITE = "https://expense-automation-production-d3f7.up.railway.app/"
+_CONTRIBUTION_PROMPT = f"""Help me contribute to Expense Automator: {_PROJECT_URL}
+
+1. Use my signed-in GitHub account to fork the project (or reuse my existing fork). Clone my fork into a new local folder without overwriting existing work. If GitHub access needs setup, walk me through signing in without asking me to paste credentials.
+2. Verify that origin points to my fork and upstream points to the original repository. Fetch upstream and follow the README to set up a local Python environment. Once I choose a change, create a feature branch from upstream/main.
+3. Help me make a focused change and run the relevant tests with fictional data. Do not use real receipts, company data, or Oracle or OpenAI credentials.
+4. Show me the diff and test results. After I approve, commit the change, push the branch to my fork, and open a pull request against elijah286/expense-automation:main. Describe what changed and how it was tested. Do not push directly to upstream."""
+
+
 def _open_about_dialog():
     def _check_for_updates():
         dlg.close()
         _open_update_check_dialog()
 
-    with ui.dialog().props('aria-label="About Expense Automator"') as dlg, ui.card().classes("gap-4 p-6").style(
-        "width:460px;max-width:calc(100vw - 32px)"
-    ):
-        ui.label("About Expense Automator").classes("text-lg font-bold")
-        ui.label("Expense Automator was written by Elijah Kerry.")
-        with ui.column().classes("gap-1"):
-            ui.link(
-                "Source code is available from here.",
-                "https://github.com/elijah286/expense-automation",
-                new_tab=True,
-            )
-            ui.link(
-                "Download Expense Automator",
-                "https://github.com/elijah286/expense-automation/releases/latest",
-                new_tab=True,
-            )
-        ui.label(
-            "Expense Automator has no central service that collects or stores your "
-            "organization's private data. The app keeps its own data on your machine. "
-            "It connects to your organization's Oracle portal to work with expense reports. "
-            "If you use receipt AI, relevant receipt or expense details are sent to OpenAI. "
-            "Optional AI expense-type suggestions also use OpenAI."
-        )
-        with ui.column().classes("gap-1"):
-            ui.label("AI cost per receipt").classes("font-bold")
-            ui.label(
-                "The app is free. API charges depend on your OpenAI model and usage. "
-                "As a rough estimate with the default GPT-4.1 mini model, scanning a single "
-                "receipt photo costs about $0.002 USD (about $0.20 for 100 similar receipts)."
-            )
-            ui.label(
-                "That's for a 1024 x 1024 photo with roughly 1,000 prompt tokens and 500 "
-                "response tokens. Larger images, multi-page PDFs, rescans, AI matching, "
-                "and different models can change the total. Local processing has no API cost."
-            )
-            with ui.row().classes("gap-x-4 gap-y-1"):
+    def _notify_prompt_copied(e: events.GenericEventArguments) -> None:
+        if e.args is True:
+            ui.notify("IDE prompt copied.", type="positive")
+        else:
+            ui.notify("Clipboard unavailable. Select and copy the prompt manually.", type="warning")
+
+    with ui.dialog().props('aria-label="About Expense Automator"') as dlg, ui.card().classes(
+        "w-full gap-0 rounded-xl p-0 flex-nowrap"
+    ).style("width:560px;max-width:calc(100vw - 32px);max-height:calc(100dvh - 48px);overflow:hidden"):
+        with ui.column().classes("w-full shrink-0 gap-1 px-6 pt-5 pb-3"):
+            ui.label("About Expense Automator").classes("text-lg font-bold")
+            ui.label("Written by Elijah Kerry.").classes("text-sm")
+            with ui.row().classes("gap-x-4 gap-y-1 text-sm"):
+                ui.link("Source code on GitHub", _PROJECT_URL, new_tab=True)
                 ui.link(
-                    "OpenAI API pricing", "https://openai.com/api/pricing/", new_tab=True
+                    "Download Expense Automator", f"{_PROJECT_URL}/releases/latest", new_tab=True
                 )
-                ui.link(
-                    "View actual usage", "https://platform.openai.com/usage", new_tab=True
+        ui.separator()
+        with ui.column().classes("w-full min-h-0 gap-0 overflow-y-auto px-2"):
+            with ui.expansion(
+                "How does it work?", caption="Data, privacy, and disclaimer",
+                icon="info_outline", group="about", value=True,
+            ).classes("w-full"), ui.column().classes("gap-2 px-4 pb-4 text-sm"):
+                ui.label(
+                    "The app uses a real browser to read card transactions from your organization's "
+                    "Oracle portal and fill out expense reports. The app keeps its data on your "
+                    "machine, with no central service collecting or storing your private data. "
+                    "Saved Oracle credentials are stored in your system keychain. Update checks "
+                    "contact GitHub."
                 )
-        ui.label(
-            "This is an independent, open-source project. It is not officially supported "
-            "or maintained by your organization. It is provided as is, without warranty. "
-            "Use it at your own risk and follow your organization's policies."
-        )
-        with ui.row().classes("w-full justify-end gap-2"):
+                ui.label(
+                    "Oracle imports do not send data to AI. When you use AI, OpenAI receives full "
+                    "receipt images or PDFs for scans, extracted receipt and transaction fields for "
+                    "matching, or merchant names and expense-type options for AI suggestions. "
+                    "Do not send confidential or sensitive data. Follow your organization's rules "
+                    "about what you may share with OpenAI."
+                )
+                ui.label(
+                    "This independent project is not supported or maintained by your organization. "
+                    "It is provided as is, without warranty. Use it at your own risk and follow "
+                    "your organization's policies."
+                )
+                ui.link("Visit the Expense Automator website", _DOWNLOAD_SITE, new_tab=True)
+            with ui.expansion(
+                "How much does it cost to scan?", caption="Free app; OpenAI charges for API usage",
+                icon="payments", group="about",
+            ).classes("w-full"), ui.column().classes("gap-2 px-4 pb-4 text-sm"):
+                ui.label(
+                    "The app is free. With the default GPT-4.1 mini model, scanning a receipt photo "
+                    "costs roughly $0.002 USD (about $0.20 for 100 similar scans). Local processing "
+                    "has no API cost."
+                )
+                ui.label(
+                    "This estimate assumes a 1024 x 1024 photo, roughly 1,000 prompt tokens, and "
+                    "500 response tokens. Larger images, multi-page PDFs, rescans, AI matching, "
+                    "and different models can change the total."
+                )
+                with ui.row().classes("gap-x-4 gap-y-1"):
+                    ui.link("OpenAI API pricing", "https://openai.com/api/pricing/", new_tab=True)
+                    ui.link("View actual usage", "https://platform.openai.com/usage", new_tab=True)
+            with ui.expansion(
+                "Have an idea or suggestion?", caption="Share feedback, ask a question, or report a bug",
+                icon="forum", group="about",
+            ).classes("w-full"), ui.column().classes("gap-2 px-4 pb-4 text-sm"):
+                ui.label(
+                    "Tell us what would make Expense Automator more useful. Ideas and questions "
+                    "are welcome, whether or not you write code."
+                )
+                ui.label(
+                    "GitHub posts are public. Use fictional examples instead of real receipts, "
+                    "expense details, internal URLs, or credentials."
+                )
+                with ui.row().classes("gap-x-4 gap-y-1"):
+                    ui.link("Join the discussion", f"{_PROJECT_URL}/discussions", new_tab=True)
+                    ui.link("Report a bug", f"{_PROJECT_URL}/issues/new/choose", new_tab=True)
+                    ui.link("Read the docs", f"{_PROJECT_URL}#readme", new_tab=True)
+            with ui.expansion(
+                "Want to contribute code?", caption="Set up a fork and prepare a pull request",
+                icon="code", group="about",
+            ).classes("w-full"), ui.column().classes("w-full gap-2 px-4 pb-4 text-sm"):
+                ui.label(
+                    "Small fixes, documentation, and features are welcome. Paste this prompt "
+                    "into your IDE's coding assistant to fork the project, clone it locally, "
+                    "and set up a pull request workflow."
+                )
+                ui.textarea("IDE setup prompt", value=_CONTRIBUTION_PROMPT).props(
+                    "outlined readonly rows=5"
+                ).classes("w-full")
+                with ui.row().classes("items-center gap-x-4 gap-y-1"):
+                    ui.button("Copy IDE prompt", icon="content_copy").props(
+                        "outline no-caps"
+                    ).on(
+                        "click",
+                        _notify_prompt_copied,
+                        js_handler=f"""() => {{
+                            if (!navigator.clipboard?.writeText) {{
+                                emit(false);
+                                return;
+                            }}
+                            navigator.clipboard.writeText({json.dumps(_CONTRIBUTION_PROMPT)})
+                                .then(() => emit(true), () => emit(false));
+                        }}""",
+                    )
+                    ui.link(
+                        "Read the contributor guide",
+                        f"{_PROJECT_URL}/blob/main/CONTRIBUTING.md",
+                        new_tab=True,
+                    )
+        ui.separator()
+        with ui.row().classes("w-full shrink-0 justify-end gap-2 px-6 py-4"):
             ui.button("Close", on_click=dlg.close).props("flat no-caps")
             ui.button("Check for Updates", on_click=_check_for_updates).props(
                 "unelevated no-caps"
             )
+    dlg.on("hide", dlg.delete, args=[])
     dlg.open()
 
 
@@ -2382,14 +2435,14 @@ def page_frame(active: str, report_id: str = ""):
     _schedule_keychain_consent_if_needed()
     ui.add_head_html(_GOOGLE_FONTS_HTML)
     ui.add_head_html(f"<style>{CUSTOM_CSS}</style>")
-    ui.add_head_html(_GLOBAL_FILE_DROP_GUARD_JS)
+    ui.add_head_html(_receipt_import_html(report_id))
     ui.add_head_html(_DARK_MODE_JS)
     nav_drawer = shared_nav(active, report_id)
     shared_header(nav_drawer)
     _build_terminal()
     if active in _REPORT_PAGES:
         report_header_bar(active.lower(), report_id)
-    if active not in {"Settings", "History"} and not svc.credentials_ready():
+    if active not in {"Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     _launch_splash()
 
@@ -2843,32 +2896,37 @@ def _stat_card(icon: str, value: str, label: str, color: str, href: str = "/"):
 # Documents (receipts)
 # ---------------------------------------------------------------------------
 
-def _documents_drop_zone_html(upload_url: str) -> str:
-    """Whole-page drag & drop overlay for the Documents page.
-
-    Lets the user drop receipts straight from Finder/Explorer anywhere on the
-    page instead of clicking through a file picker. Reuses the same
-    ``/api/upload`` endpoint as the "Add Files" button.
-    """
+def _receipt_import_html(report_id: str) -> str:
+    """Share the receipt upload flow between file drops and the picker."""
+    # Uncategorized only shows receipts matched to unassigned transactions.
+    report_query = (
+        "?" + urllib.parse.urlencode({"report": report_id})
+        if report_id and report_id != "__uncategorized__" else ""
+    )
     return (
         """
 <script>
 (function () {
-    var UPLOAD_URL = "__UPLOAD_URL__";
-    var ALLOWED = ["jpg", "jpeg", "png", "gif", "webp", "heic", "tiff", "pdf"];
-    var OVERLAY_ID = "ea-doc-drop-overlay";
-    var dragDepth = 0;
+    if (window.eaReceiptImport) return;
+    const reportQuery = __REPORT_QUERY__;
+    const extensions = __ALLOWED_EXTENSIONS__;
+    const storageKey = "ea-receipt-import";
+    const overlayId = "ea-doc-drop-overlay";
+    // Take the handoff from this navigation, not a later drop on this page.
+    let pending = location.pathname === "/documents" ? sessionStorage.getItem(storageKey) : null;
+    let dragDepth = 0;
+    let uploading = false;
 
     function ensureOverlay() {
-        var el = document.getElementById(OVERLAY_ID);
+        let el = document.getElementById(overlayId);
         if (el) return el;
         el = document.createElement("div");
-        el.id = OVERLAY_ID;
+        el.id = overlayId;
         el.style.cssText = "position:fixed;inset:0;z-index:100000;display:none;"
             + "align-items:center;justify-content:center;pointer-events:none;"
             + "background:rgba(37,99,235,0.10);backdrop-filter:blur(2px);"
             + "-webkit-backdrop-filter:blur(2px);";
-        var card = document.createElement("div");
+        const card = document.createElement("div");
         card.style.cssText = "display:flex;flex-direction:column;align-items:center;"
             + "gap:10px;border:3px dashed #3b82f6;border-radius:20px;padding:44px 60px;"
             + "background:rgba(255,255,255,0.97);box-shadow:0 24px 60px rgba(0,0,0,0.18);"
@@ -2883,33 +2941,100 @@ def _documents_drop_zone_html(upload_url: str) -> str:
     }
 
     function dragHasFiles(e) {
-        if (!e.dataTransfer || !e.dataTransfer.types) return false;
-        var types = e.dataTransfer.types;
-        for (var i = 0; i < types.length; i++) {
-            if (types[i] === "Files") return true;
-        }
-        return false;
+        return Array.from(e.dataTransfer?.types ?? []).includes("Files");
     }
 
-    function show() { ensureOverlay().style.display = "flex"; }
     function hide() {
         dragDepth = 0;
-        var el = document.getElementById(OVERLAY_ID);
+        const el = document.getElementById(overlayId);
         if (el) el.style.display = "none";
+    }
+
+    function notify(message, type, options = {}) {
+        return Quasar.Notify.create({message, type, position: "top", ...options});
+    }
+
+    async function upload(batch) {
+        if (uploading) {
+            notify("Wait for the current import to finish.", "warning");
+            return;
+        }
+        const dropped = Array.from(batch);
+        const files = dropped.filter(file => {
+            const dot = file.name.lastIndexOf(".");
+            return dot > 0 && extensions.includes(file.name.slice(dot).toLowerCase());
+        });
+        if (!files.length) {
+            notify("Only images or PDFs can be added.", "warning");
+            return;
+        }
+        const form = new FormData();
+        for (const file of files) form.append("files", file);
+        uploading = true;
+        const dismiss = notify(
+            `Adding ${files.length} file${files.length === 1 ? "" : "s"}...`,
+            "ongoing", {timeout: 0, group: false},
+        );
+        try {
+            const response = await fetch("/api/upload" + reportQuery, {method: "POST", body: form});
+            if (!response.ok) throw new Error(`Upload returned HTTP ${response.status}`);
+            const {imported} = await response.json();
+            if (!Array.isArray(imported) || !imported.every(path => typeof path === "string")) {
+                throw new Error("Missing imported receipt paths");
+            }
+            if (!imported.length) {
+                notify("No files were added.", "warning");
+                return;
+            }
+            sessionStorage.setItem(storageKey, JSON.stringify({
+                imported, skipped: dropped.length - imported.length,
+            }));
+            location.assign("/documents" + reportQuery);
+        } catch (error) {
+            console.error("Receipt import failed:", error);
+            notify("Could not finish importing. Check Documents before trying again.", "negative");
+        } finally {
+            dismiss();
+            uploading = false;
+        }
+    }
+
+    function pickFiles() {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.multiple = true;
+        input.accept = extensions.join(",");
+        input.hidden = true;
+        input.onchange = () => {
+            if (input.files.length) upload(input.files);
+            input.remove();
+        };
+        input.oncancel = () => input.remove();
+        document.body.appendChild(input);
+        input.click();
+    }
+
+    function reveal() {
+        if (pending === null) return;
+        const {imported, skipped} = JSON.parse(pending);
+        if (sessionStorage.getItem(storageKey) === pending) sessionStorage.removeItem(storageKey);
+        pending = null;
+        emitEvent("receipt_imported", imported);
+        if (skipped > 0) {
+            notify(`${skipped} file${skipped === 1 ? " was" : "s were"} not added.`, "warning");
+        }
     }
 
     function onDragEnter(e) {
         if (!dragHasFiles(e)) return;
         e.preventDefault();
         dragDepth++;
-        show();
+        ensureOverlay().style.display = "flex";
     }
     function onDragOver(e) {
         if (!dragHasFiles(e)) return;
-        // preventDefault is required so the browser fires `drop` instead of
-        // navigating to the dropped file:// URL.
         e.preventDefault();
-        try { e.dataTransfer.dropEffect = "copy"; } catch (err) {}
+        e.dataTransfer.dropEffect = "copy";
     }
     function onDragLeave(e) {
         if (!dragHasFiles(e)) return;
@@ -2920,91 +3045,34 @@ def _documents_drop_zone_html(upload_url: str) -> str:
         if (!dragHasFiles(e)) return;
         e.preventDefault();
         hide();
-        var dropped = (e.dataTransfer && e.dataTransfer.files)
-            ? Array.prototype.slice.call(e.dataTransfer.files) : [];
-        var files = dropped.filter(function (f) {
-            var ext = (f.name.split(".").pop() || "").toLowerCase();
-            return ALLOWED.indexOf(ext) !== -1;
-        });
-        if (!files.length) {
-            if (dropped.length && window.Quasar && window.Quasar.Notify) {
-                window.Quasar.Notify.create({
-                    message: "Only images or PDFs can be added.",
-                    type: "warning",
-                    position: "top",
-                });
-            }
-            return;
-        }
-        var fd = new FormData();
-        files.forEach(function (f) { fd.append("files", f); });
-        if (window.Quasar && window.Quasar.Notify) {
-            window.Quasar.Notify.create({
-                message: "Adding " + files.length + " file" + (files.length === 1 ? "" : "s") + "\u2026",
-                type: "ongoing",
-                position: "top",
-                timeout: 0,
-                group: "ea-doc-drop-upload",
-            });
-        }
-        fetch(UPLOAD_URL, { method: "POST", body: fd })
-            .then(function (r) { return r.json(); })
-            .then(function (data) {
-                if (data && data.count > 0) {
-                    location.reload();
-                } else if (window.Quasar && window.Quasar.Notify) {
-                    window.Quasar.Notify.create({
-                        message: "No files were added.",
-                        type: "warning",
-                        position: "top",
-                    });
-                }
-            })
-            .catch(function (err) {
-                console.error("Drop upload failed:", err);
-                if (window.Quasar && window.Quasar.Notify) {
-                    window.Quasar.Notify.create({
-                        message: "Upload failed. Please try again.",
-                        type: "negative",
-                        position: "top",
-                    });
-                }
-            });
+        upload(e.dataTransfer.files);
     }
 
     function bind() {
-        if (window.__eaDocDropBound) return;
-        window.__eaDocDropBound = true;
-        window.addEventListener("dragenter", onDragEnter);
-        window.addEventListener("dragover", onDragOver);
-        window.addEventListener("dragleave", onDragLeave);
-        window.addEventListener("drop", onDrop);
+        window.addEventListener("dragenter", onDragEnter, true);
+        window.addEventListener("dragover", onDragOver, true);
+        window.addEventListener("dragleave", onDragLeave, true);
+        window.addEventListener("drop", onDrop, true);
     }
 
+    window.eaReceiptImport = {pickFiles, reveal};
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", bind);
+        document.addEventListener("DOMContentLoaded", bind, {once: true});
     } else {
         bind();
     }
 })();
 </script>
 """
-    ).replace("__UPLOAD_URL__", upload_url)
+    ).replace("__REPORT_QUERY__", json.dumps(report_query)).replace(
+        "__ALLOWED_EXTENSIONS__", json.dumps(sorted(ALLOWED_EXTENSIONS)),
+    )
 
 
 @ui.page("/documents")
 def page_documents(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
     page_frame("Documents", report_filter_id)
-
-    # Whole-page drag & drop — drop receipts straight from Finder/Explorer
-    # anywhere on the page (reuses the same /api/upload as the Add Files button).
-    _dz_report = report_filter_id or ""
-    _dz_upload_url = (
-        f"/api/upload?report={urllib.parse.quote(_dz_report, safe='')}"
-        if _dz_report else "/api/upload"
-    )
-    ui.add_head_html(_documents_drop_zone_html(_dz_upload_url))
 
     _doc_actions: dict[str, Callable[[], None]] = {"close": lambda: None}
 
@@ -3031,10 +3099,13 @@ def page_documents(request: Request):
             "selected": set(), "sort_col": None, "sort_asc": True, "search": "",
             "selected_doc": None,
         }
+        imported_paths: set[str] = set()
 
         header_container = ui.element("div")
         search_container = ui.element("div")
         results_container = ui.element("div")
+        row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
+        table_selection_controls: tuple[ui.row, ui.label, ui.element, ui.checkbox] | None = None
 
         # Page-level timer for live refresh during receipt analysis
         # (must be outside header_container so it survives re-renders)
@@ -3045,8 +3116,6 @@ def page_documents(request: Request):
                 round(r.confidence, 4) if r.confidence else 0.0,
                 r.analyzed, r.used, r.matched,
                 len(r.used_by_line_ids), len(r.matched_line_ids), r.rotation,
-                r.source_file in state["selected"],
-                state["selected_doc"] == r.source_file,
             )
 
         def _live_update():
@@ -3080,7 +3149,7 @@ def page_documents(request: Request):
                         with slot:
                             _render_one_row(r)
                         sigs[r.source_file] = new_sig
-            # Refresh the lightweight summary counts (no focusable elements here).
+            # Refresh the summary without disturbing focus.
             summary_slot = state.get("_summary_slot")
             if summary_slot is not None:
                 summary_slot.clear()
@@ -3106,8 +3175,7 @@ def page_documents(request: Request):
 
         def _select_doc(source_file: str, shift: bool = False, ctrl: bool = False):
             if shift and state.get("selected_doc"):
-                receipts = svc.get_receipts()
-                paths = [r.source_file for r in receipts]
+                paths = list(row_selection_controls)
                 anchor = state["selected_doc"]
                 if anchor in paths and source_file in paths:
                     i_a, i_b = paths.index(anchor), paths.index(source_file)
@@ -3127,12 +3195,46 @@ def page_documents(request: Request):
             else:
                 state["selected_doc"] = source_file
                 state["selected"] = {source_file}
-            _render_documents()
+            _sync_doc_selection()
+
+        def _select_all_value() -> bool | None:
+            if not state["selected"]:
+                return False
+            return True if len(state["selected"]) == len(row_selection_controls) else None
+
+        def _sync_doc_selection():
+            selected = state["selected"]
+            focused_path = state["selected_doc"]
+            for path, (row, checkbox) in row_selection_controls.items():
+                checked = path in selected
+                if checked != ("receipt-checked" in row.classes):
+                    row.classes(toggle="receipt-checked")
+                if (path == focused_path) != ("receipt-selected" in row.classes):
+                    row.classes(toggle="receipt-selected")
+                checkbox.set_value(checked)
+
+            if table_selection_controls is not None:
+                bulk_bar, selection_count, table_header, select_all = table_selection_controls
+                selection_count.set_text(f"{len(selected)} selected")
+                bulk_bar.set_visibility(bool(selected))
+                table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
+                select_all.set_value(_select_all_value())
+            _sync_doc_detail_drawer()
+
+        def _toggle_select_all_docs(e):
+            if e.value == _select_all_value():
+                return
+            if e.value:
+                state["selected"] = set(row_selection_controls)
+                state["selected_doc"] = next(iter(row_selection_controls), None)
+                _sync_doc_selection()
+            else:
+                _clear_selection()
 
         def _clear_selection():
             state["selected"] = set()
             state["selected_doc"] = None
-            _render_documents()
+            _sync_doc_selection()
 
         _doc_actions["close"] = _clear_selection
 
@@ -3181,6 +3283,7 @@ def page_documents(request: Request):
             if not ai:
                 return
             state["selected"] = set()
+            _sync_doc_selection()
             _run_background(
                 "Receipt Rescan",
                 lambda on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
@@ -3217,6 +3320,9 @@ def page_documents(request: Request):
 
         def _make_toggle_cb(path):
             def _toggle(e):
+                # Programmatic checkbox updates already reflect the selection.
+                if e.value == (path in state["selected"]):
+                    return
                 if e.value:
                     state["selected"].add(path)
                     state["selected_doc"] = path
@@ -3224,12 +3330,12 @@ def page_documents(request: Request):
                     state["selected"].discard(path)
                     if state["selected_doc"] == path:
                         state["selected_doc"] = next(iter(state["selected"]), None)
-                _render_documents()
+                _sync_doc_selection()
             return _toggle
 
         def _render_one_row(r):
             """Render a single receipt row (used by full render and live updates)."""
-            _receipt_row(
+            row_selection_controls[r.source_file] = _receipt_row(
                 r,
                 selected=r.source_file in state["selected"],
                 focused=state["selected_doc"] == r.source_file,
@@ -3239,8 +3345,8 @@ def page_documents(request: Request):
                 on_checkbox=_make_toggle_cb(r.source_file),
             )
 
-        def _build_summary(receipts, total_count, _q):
-            """Render the summary strip (counts + est. total) for a receipt set."""
+        def _build_summary(receipts: list[ReceiptDoc], total_count: int, _q: str) -> None:
+            """Render receipt counts and the USD total of their linked transactions."""
             filtered_count = len(receipts)
             with ui.row().classes("items-center gap-4 mb-5"):
                 count_text = (
@@ -3251,14 +3357,16 @@ def page_documents(request: Request):
                 ui.label(count_text).classes(
                     "text-sm font-semibold text-slate-600"
                 )
-                total_amt = sum(
-                    float(r.total) for r in receipts
-                    if r.total and r.total.replace(".", "", 1).replace("-", "", 1).isdigit()
-                )
-                if total_amt:
-                    ui.label(f"·  Est. total: ${total_amt:,.2f}").classes(
-                        "text-sm text-slate-400"
-                    )
+                line_ids = {
+                    lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
+                }
+                report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
+                total_amt, missing_usd = svc.get_usd_transaction_total(line_ids, report_id=report_scope)
+                sign = "-" if total_amt < 0 else ""
+                total_text = f"· USD transaction total: {sign}${abs(total_amt):,.2f}"
+                if missing_usd:
+                    total_text += f" ({missing_usd} without USD amounts)"
+                ui.label(total_text).classes("text-sm text-slate-500")
                 filtered_used = sum(1 for r in receipts if r.used)
                 if filtered_used:
                     ui.html(
@@ -3287,6 +3395,7 @@ def page_documents(request: Request):
                     )
 
         def _render_documents():
+            nonlocal table_selection_controls
             receipts = svc.get_receipts()
             if report_filter_id == "__uncategorized__":
                 unassigned_receipts: set[str] = set()
@@ -3364,45 +3473,20 @@ def page_documents(request: Request):
                             "background:#7c3aed !important;color:white !important"
                         )
 
-                        _upload_report_id = report_filter_id or ""
-                        _upload_url = (
-                            f"/api/upload?report={urllib.parse.quote(_upload_report_id, safe='')}"
-                            if _upload_report_id else "/api/upload"
-                        )
                         ui.button(
                             "Add Files",
                             icon="upload_file",
                         ).props("color=primary no-caps unelevated").classes("action-btn").on(
                             "click",
-                            js_handler=f'''() => {{
-                                const input = document.createElement("input");
-                                input.type = "file";
-                                input.multiple = true;
-                                input.accept = ".jpg,.jpeg,.png,.gif,.webp,.heic,.tiff,.pdf";
-                                input.style.display = "none";
-                                document.body.appendChild(input);
-                                input.onchange = async () => {{
-                                    if (!input.files.length) {{
-                                        document.body.removeChild(input);
-                                        return;
-                                    }}
-                                    const fd = new FormData();
-                                    for (const f of input.files) fd.append("files", f);
-                                    try {{
-                                        const resp = await fetch("{_upload_url}", {{method: "POST", body: fd}});
-                                        const data = await resp.json();
-                                        document.body.removeChild(input);
-                                        if (data.count > 0) location.reload();
-                                    }} catch (e) {{
-                                        document.body.removeChild(input);
-                                        console.error("Upload failed:", e);
-                                    }}
-                                }};
-                                input.click();
-                            }}''',
+                            js_handler="() => window.eaReceiptImport.pickFiles()",
                         )
 
             results_container.clear()
+            table_selection_controls = None
+            row_selection_controls.clear()
+            state["_row_slots"] = {}
+            state["_row_sigs"] = {}
+            state["_rendered_order"] = []
 
             if not receipts:
                 search_container.set_visibility(False)
@@ -3467,56 +3551,35 @@ def page_documents(request: Request):
                 with ui.element("div").style("width:100%;min-width:0;overflow-x:auto"):
 
                     # Bulk action bar
-                    sel_count = len(state.get("selected", set()))
-                    if sel_count:
-                        with ui.row().classes("items-center gap-3 px-5 py-2").style(
-                            "background:#eff6ff;border-radius:8px 8px 0 0;border-bottom:1px solid #bfdbfe;"
-                        ):
-                            ui.label(f"{sel_count} selected").classes("text-xs font-semibold text-blue-600")
-                            ui.button(
-                                "Delete", icon="delete_outline", on_click=_confirm_remove_selected,
-                            ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
-                            ui.button(
-                                "Rescan", icon="refresh", on_click=_confirm_rescan_selected,
-                            ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
-                            ui.element("div").style("flex:1")
-                            ui.button(
-                                "Clear", icon="close",
-                                on_click=lambda: (
-                                    state.update({"selected": set(), "selected_doc": None}),
-                                    _render_documents(),
-                                ),
-                            ).props("no-caps flat size=xs dense").style("font-size:0.7rem;color:#94a3b8")
+                    with ui.row().classes("items-center gap-3 px-5 py-2").style(
+                        "background:#eff6ff;border-radius:8px 8px 0 0;border-bottom:1px solid #bfdbfe;"
+                    ) as bulk_bar:
+                        selection_count = ui.label().classes("text-xs font-semibold text-blue-600")
+                        ui.button(
+                            "Delete", icon="delete_outline", on_click=_confirm_remove_selected,
+                        ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
+                        ui.button(
+                            "Rescan", icon="refresh", on_click=_confirm_rescan_selected,
+                        ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
+                        ui.element("div").style("flex:1")
+                        ui.button(
+                            "Clear", icon="close", on_click=_clear_selection,
+                        ).props("no-caps flat size=xs dense").style("font-size:0.7rem;color:#94a3b8")
 
                     # Table header
                     sc, sa = state["sort_col"], state["sort_asc"]
-                    _hdr_radius = "border-radius:0;" if sel_count else "border-radius:8px 8px 0 0;"
                     with ui.element("div").style(
                         f"display:grid;grid-template-columns:{_DOC_GRID_COLS};"
                         "gap:0;padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
                         "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
-                        f"background:var(--bg-surface);border-bottom:2px solid var(--border-default);{_hdr_radius}"
+                        "background:var(--bg-surface);border-bottom:2px solid var(--border-default);"
                         "position:sticky;top:0;z-index:10;min-width:740px;"
-                    ):
-                        # Select-all checkbox
-                        _all_paths = [r.source_file for r in receipts]
-                        _all_sel = bool(_all_paths) and all(p in state.get("selected", set()) for p in _all_paths)
-                        _some_sel = bool(state.get("selected", set()) & set(_all_paths)) and not _all_sel
-
-                        def _toggle_select_all_docs(e, all_paths=_all_paths):
-                            if e.value:
-                                state["selected"] = set(all_paths)
-                                state["selected_doc"] = all_paths[0] if all_paths else None
-                            else:
-                                state["selected"] = set()
-                                state["selected_doc"] = None
-                            _render_documents()
-
-                        _sa_cb = ui.checkbox("", value=_all_sel, on_change=_toggle_select_all_docs).props(
-                            "dense size=xs"
+                    ) as table_header:
+                        select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
+                            'dense size=xs aria-label="Select all receipts"'
                         ).style("margin:0;padding:0;min-height:0")
-                        if _some_sel:
-                            _sa_cb.props("indeterminate-value=true model-value=true")
+                        if not receipts:
+                            select_all.disable()
 
                         ui.element("div")  # thumbnail column
                         for col_key, col_label in [
@@ -3533,9 +3596,7 @@ def page_documents(request: Request):
                             )
                             lbl.on("click", lambda _, c=col_key: _doc_toggle_sort(c))
 
-                    state["_row_slots"] = {}
-                    state["_row_sigs"] = {}
-                    state["_rendered_order"] = []
+                    table_selection_controls = bulk_bar, selection_count, table_header, select_all
                     if not receipts and _q:
                         with ui.element("div").style(
                             "padding:40px 20px;text-align:center;"
@@ -3550,13 +3611,15 @@ def page_documents(request: Request):
                         # without redrawing (and unfocusing) the whole list.
                         for r in receipts:
                             slot = ui.element("div").style("min-width:740px")
+                            if r.source_file in imported_paths:
+                                slot.classes("receipt-import-highlight")
                             state["_row_slots"][r.source_file] = slot
                             state["_row_sigs"][r.source_file] = _row_sig(r)
                             with slot:
                                 _render_one_row(r)
                         state["_rendered_order"] = [r.source_file for r in receipts]
 
-            _sync_doc_detail_drawer()
+            _sync_doc_selection()
 
         def _render_doc_detail_content():
             multi = len(state["selected"]) > 1
@@ -3720,10 +3783,9 @@ def page_documents(request: Request):
                         return
 
                     # Amounts table
-                    currency = raw.get("currency", doc.currency) or ""
+                    currency = doc.currency
                     subtotal = raw.get("subtotal")
                     tax = raw.get("tax")
-                    total_amount = raw.get("total_amount") or raw.get("matched_amount") or doc.total
                     est_usd = raw.get("estimated_usd_total")
                     fx_note = raw.get("estimated_usd_fx_note", "")
                     card_amt = raw.get("card_charged_amount")
@@ -3740,8 +3802,8 @@ def page_documents(request: Request):
                                     _detail_row("Subtotal", f"{currency} {subtotal}")
                                 if tax is not None and str(tax).strip():
                                     _detail_row("Tax", f"{currency} {tax}")
-                                if total_amount:
-                                    _detail_row("Total", f"{currency} {total_amount}")
+                                if doc.total:
+                                    _detail_row("Total", f"{currency} {doc.total}")
 
                                 is_foreign = currency and currency.upper() != "USD"
 
@@ -3840,9 +3902,7 @@ def page_documents(request: Request):
             if e.value:
                 return
             if state.get("selected_doc") or len(state.get("selected", set())) > 0:
-                state["selected"] = set()
-                state["selected_doc"] = None
-                _render_documents()
+                _clear_selection()
 
         doc_detail_drawer.on_value_change(_on_doc_drawer_value)
 
@@ -3887,7 +3947,27 @@ def page_documents(request: Request):
                 _search_input.on("update:model-value", _on_search)
         search_container.set_visibility(False)
 
+        def _reveal_imports(e: events.GenericEventArguments) -> None:
+            if not isinstance(e.args, list) or not all(isinstance(path, str) for path in e.args):
+                ui.notify("Could not highlight imported receipts.", type="warning")
+                return
+            imported_paths.update(e.args)
+            highlighted = []
+            for path, slot in state.get("_row_slots", {}).items():
+                if path in imported_paths:
+                    slot.classes("receipt-import-highlight")
+                    highlighted.append(slot.id)
+            if len(highlighted) < len(imported_paths):
+                ui.notify("Some imported receipts are not visible in this view.", type="warning")
+            if highlighted:
+                ui.run_javascript(
+                    f"requestAnimationFrame(() => getHtmlElement({highlighted[0]})"
+                    '?.scrollIntoView({block: "center", inline: "nearest"}))'
+                )
+
+        ui.on("receipt_imported", _reveal_imports)
         _render_documents()
+        ui.run_javascript("window.eaReceiptImport.reveal()")
 
 
 def _receipt_row(
@@ -3899,8 +3979,9 @@ def _receipt_row(
     on_click=None,
     on_remove=None,
     on_rescan=None,
-    on_checkbox=None,
-):
+    *,
+    on_checkbox,
+) -> tuple[ui.element, ui.checkbox]:
     """Compact horizontal card for one receipt — thumbnail + key data."""
     if r.used:
         border_style = "border-left:3px solid #16a34a;"
@@ -3909,23 +3990,20 @@ def _receipt_row(
     else:
         border_style = ""
     opacity_style = "opacity:0.65;" if r.used else ""
-    sel_bg = "background:var(--bg-row-selected);" if selected else ""
+    checked_cls = " receipt-checked" if selected else ""
     focus_cls = " receipt-selected" if focused else ""
     row_click = on_row_click or on_click
-    row_el = ui.element("div").classes(f"receipt-card{focus_cls}").style(
+    row_el = ui.element("div").classes(f"receipt-card{checked_cls}{focus_cls}").style(
         "display:grid;grid-template-columns:28px 72px 1fr 120px 110px 100px 90px 110px 40px;"
         f"align-items:center;gap:0;padding:0;margin-bottom:8px;cursor:pointer;"
-        f"user-select:none;min-width:740px;{border_style}{opacity_style}{sel_bg}"
+        f"user-select:none;min-width:740px;{border_style}{opacity_style}"
     )
     with row_el:
         # Checkbox
-        if on_checkbox:
-            _cb = ui.checkbox("", value=selected, on_change=on_checkbox).props(
-                "dense size=xs"
-            ).style("margin:0 0 0 4px;padding:0;min-height:0")
-            _cb.on("click.stop", lambda: None)
-        else:
-            ui.element("div")
+        checkbox = ui.checkbox("", value=selected, on_change=on_checkbox).props(
+            "dense size=xs"
+        ).style("margin:0 0 0 4px;padding:0;min-height:0")
+        checkbox.on("click.stop", lambda: None)
         # Right-click context menu
         with ui.menu().props("context-menu") as ctx_menu:
             if on_remove:
@@ -4058,6 +4136,8 @@ def _receipt_row(
             )
         else:
             ui.element("div")
+
+    return row_el, checkbox
 
 
 _VIEWER_JS = """
@@ -4373,6 +4453,7 @@ def page_transactions(request: Request):
 
         state: dict[str, Any] = {
             "selected": set(),
+            "selection_anchor": None,
             "status_filter": "all",
             "report_filter": "__unassigned__" if report_filter_id == "__uncategorized__" else (report_filter_id if report_filter_id else "__all__"),
             "sort_col": None,
@@ -4506,9 +4587,7 @@ def page_transactions(request: Request):
             nonlocal all_txns, groups
             all_txns = svc.get_transactions()
             groups = svc.get_expense_report_groups()
-            state["selected"] = set()
-            _render_table()
-            _render_action_bar()
+            _clear_selection()
 
         def _filtered_txns() -> list[TransactionRow]:
             visible = list(all_txns)
@@ -4545,18 +4624,12 @@ def page_transactions(request: Request):
                     visible.sort(key=fn, reverse=not state["sort_asc"])
             return visible
 
-        def _toggle_select(line_id: str, checked: bool):
-            if checked:
-                state["selected"].add(line_id)
-            else:
-                state["selected"].discard(line_id)
-            _render_action_bar()
-
         def _toggle_select_all(txns: list[TransactionRow], checked: bool):
             if checked:
                 state["selected"] = {t.line_id for t in txns}
             else:
                 state["selected"] = set()
+            state["selection_anchor"] = None
             _render_table()
             _render_action_bar()
 
@@ -4585,6 +4658,27 @@ def page_transactions(request: Request):
         def _render_table():
             table_container.clear()
             visible = _filtered_txns()
+            checkboxes: dict[str, ui.checkbox] = {}
+
+            def _toggle_select(e: events.GenericEventArguments, line_id: str):
+                checked, shift = e.args
+                selected: set[str] = state["selected"]
+                anchor: str | None = state["selection_anchor"]
+                if shift and anchor is not None and anchor in checkboxes:
+                    line_ids = list(checkboxes)
+                    lo, hi = sorted((line_ids.index(anchor), line_ids.index(line_id)))
+                    for lid in line_ids[lo : hi + 1]:
+                        selected.add(lid)
+                        checkboxes[lid].set_value(True)
+                elif checked:
+                    selected.add(line_id)
+                    state["selection_anchor"] = line_id
+                else:
+                    selected.discard(line_id)
+                    if anchor == line_id:
+                        state["selection_anchor"] = None
+                select_all.set_value(all(lid in selected for lid in checkboxes))
+                _render_action_bar()
 
             with table_container:
                 total_count = len(list(all_txns))
@@ -4686,10 +4780,8 @@ def page_transactions(request: Request):
                         "font-size:0.75rem;font-weight:600;text-transform:uppercase;"
                         "letter-spacing:0.05em;color:var(--text-muted);"
                     ):
-                        ui.checkbox(
-                            value=all_selected,
-                            on_change=lambda e, vt=visible: _toggle_select_all(vt, e.value),
-                        ).props("dense").style("margin:0;padding:0")
+                        select_all = ui.checkbox(value=all_selected).props("dense").style("margin:0;padding:0")
+                        select_all.on("update:model-value", lambda e: _toggle_select_all(visible, e.args), [None])
                         sc, sa = state["sort_col"], state["sort_asc"]
                         for col_key, col_label in [
                             ("merchant", "Merchant"), ("date", "Date"), ("amount", "Amount"),
@@ -4709,10 +4801,14 @@ def page_transactions(request: Request):
                             f"align-items:center;font-size:0.875rem;color:var(--text-secondary);"
                             f"transition:background 0.1s;{bg}"
                         ):
-                            ui.checkbox(
-                                value=is_sel,
-                                on_change=lambda e, lid=t.line_id: _toggle_select(lid, e.value),
-                            ).props("dense").style("margin:0;padding:0")
+                            checkbox = ui.checkbox(value=is_sel).props("dense").style("margin:0;padding:0")
+                            checkboxes[t.line_id] = checkbox
+                            # Quasar includes the initiating mouse or keyboard event after the new value.
+                            checkbox.on(
+                                "update:model-value",
+                                lambda e, lid=t.line_id: _toggle_select(e, lid),
+                                js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
+                            )
                             with ui.element("div"):
                                 ui.label(t.merchant).classes("font-semibold text-slate-800 text-sm").style(
                                     "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
@@ -4745,15 +4841,11 @@ def page_transactions(request: Request):
 
         def _apply_status_filter(f: str):
             state["status_filter"] = f
-            state["selected"] = set()
-            _render_table()
-            _render_action_bar()
+            _clear_selection()
 
         def _apply_report_filter(f: str):
             state["report_filter"] = f
-            state["selected"] = set()
-            _render_table()
-            _render_action_bar()
+            _clear_selection()
 
         def _render_action_bar():
             action_bar_container.clear()
@@ -4846,6 +4938,7 @@ def page_transactions(request: Request):
 
         def _clear_selection():
             state["selected"] = set()
+            state["selection_anchor"] = None
             _render_table()
             _render_action_bar()
 

@@ -16,6 +16,7 @@ import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -294,6 +295,37 @@ class ExpenseService:
             ))
         return rows
 
+    def get_usd_transaction_total(
+        self, line_ids: set[str], *, report_id: str | None = None,
+    ) -> tuple[Decimal, int]:
+        """Return the posted USD total and count of in-scope lines without a USD amount.
+
+        None includes all reports; an empty ID selects unassigned transactions.
+        """
+        if report_id is not None and line_ids:
+            grouped = self.get_grouped_line_ids()
+            line_ids = {lid for lid in line_ids if grouped.get(lid, "") == report_id}
+        if not line_ids:
+            return Decimal(0), 0
+
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        amounts: dict[str, Decimal] = {}
+        for line in lines:
+            lid = str(line.get("line_id", "")).strip()
+            if lid not in line_ids or str(line.get("currency") or "").strip().upper() != "USD":
+                continue
+            amount = str(line.get("amount", "")).strip().upper()
+            amount = amount.removeprefix("USD ").removesuffix(" USD").strip()
+            if amount.startswith("(") and amount.endswith(")"):
+                amount = "-" + amount[1:-1].strip()
+            if amount.startswith(("-$", "+$")):
+                amount = amount[0] + amount[2:]
+            else:
+                amount = amount.removeprefix("$")
+            if re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", amount):
+                amounts[lid] = Decimal(amount.replace(",", ""))
+        return sum(amounts.values(), Decimal(0)), len(line_ids) - len(amounts)
+
     def _get_valid_line_ids(self) -> set[str]:
         """Return the set of line_ids that currently exist in the transaction cache."""
         lines, _ = load_expense_lines_cache(self.app_dir)
@@ -365,23 +397,20 @@ class ExpenseService:
                 continue
             analyzed_files.add(sf)
             ext = Path(sf).suffix.lower()
-            line_ids = usage_map.get(sf, [])
-            m_line_ids = match_map.get(sf, [])
+            total = a.get("total_amount")
+            if total is None or total == "":
+                total = a.get("matched_amount")
             docs.append(ReceiptDoc(
                 source_file=sf,
                 filename=Path(sf).name,
                 vendor=str(a.get("vendor", "")).strip(),
                 date=str(a.get("receipt_date", "")).strip(),
-                currency=str(a.get("currency", "")).strip(),
-                total=str(a.get("total_amount") or a.get("matched_amount") or "").strip(),
+                currency=str(a.get("currency") or "").strip(),
+                total=str(total).strip() if total is not None else "",
                 confidence=_float_safe(a.get("confidence")),
                 notes=str(a.get("notes", "")).strip(),
                 rotation=int(a.get("display_rotation_quarter_turns", 0) or 0),
                 is_image=ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tiff"),
-                used=bool(line_ids),
-                used_by_line_ids=line_ids,
-                matched=bool(m_line_ids),
-                matched_line_ids=m_line_ids,
                 analyzed=True,
                 date_added=self._file_date_added(sf),
                 raw_analysis={k: v for k, v in a.items() if k != "source_file"},
@@ -405,6 +434,11 @@ class ExpenseService:
                         date_added=self._file_date_added(p_str),
                     ))
 
+        for doc in docs:
+            doc.used_by_line_ids = usage_map.get(doc.source_file, [])
+            doc.used = bool(doc.used_by_line_ids)
+            doc.matched_line_ids = match_map.get(doc.source_file, [])
+            doc.matched = bool(doc.matched_line_ids)
         return docs
 
     def get_receipt_by_path(self, path: str) -> ReceiptDoc | None:

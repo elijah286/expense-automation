@@ -1,0 +1,120 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from nicegui import Client, core, ui
+from starlette.requests import Request
+
+from expense_lines_cache import (
+    save_analyses_snapshot,
+    save_expense_lines_cache,
+    save_receipt_line_matches,
+    save_submitted_receipts,
+)
+from persistence.atomic_json import atomic_write_json
+from web.service import ExpenseService
+
+with (
+    patch("keychain_credentials.warm_up"),
+    patch("web.env_paths.user_data_dir", return_value=Path("/nonexistent/documents-ui-test")),
+):
+    from web import app as documents
+
+
+class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data_dir = Path(temp.name)
+        self.service = ExpenseService(self.data_dir)
+        for patcher in (
+            patch.object(documents, "svc", self.service),
+            patch.object(self.service, "_auto_classify_unclassified", return_value=False),
+            patch.object(documents, "page_frame"),
+            patch.object(core, "loop", asyncio.get_running_loop()),
+            patch.object(ui, "timer"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        hotel = str(self.data_dir / "hotel.png")
+        cafe = str(self.data_dir / "cafe.png")
+        duplicate = str(self.data_dir / "duplicate.png")
+        used_only = str(self.data_dir / "used.png")
+        save_analyses_snapshot(self.data_dir, [
+            {"source_file": hotel, "vendor": "Tokyo Hotel", "currency": "JPY", "total_amount": 100000},
+            {"source_file": cafe, "vendor": "Local Cafe", "currency": "USD", "total_amount": 19.99},
+            {"source_file": duplicate, "currency": "JPY", "total_amount": 100000},
+            {"source_file": used_only, "currency": "EUR", "total_amount": 10},
+            {"source_file": str(self.data_dir / "unmatched.png"), "currency": "USD", "total_amount": 999},
+        ])
+        self.lines = [
+            {"line_id": "hotel", "amount": "USD 1,000.30", "currency": "USD"},
+            {"line_id": "refund", "amount": "($0.20)", "currency": "USD"},
+            {"line_id": "cafe", "amount": "20.25", "currency": "USD"},
+            {"line_id": "used", "amount": "2.50", "currency": "USD"},
+            {"line_id": "unlinked", "amount": "405.27", "currency": "USD"},
+        ]
+        save_expense_lines_cache(self.data_dir, self.lines)
+        save_receipt_line_matches(self.data_dir, {
+            "hotel": {"best_receipt": hotel, "confidence": .99},
+            "refund": {"best_receipt": hotel, "confidence": .99},
+            "cafe": {"best_receipt": cafe, "confidence": .99},
+        })
+        save_submitted_receipts(self.data_dir, {
+            duplicate: {"line_id": "hotel"},
+            used_only: {"line_id": "used"},
+        })
+
+    def render(self, report=""):
+        self.client = Client(ui.page("/documents-test"), request=None)
+        self.addCleanup(self.client.delete)
+        with self.client:
+            documents.page_documents(Request({"type": "http", "query_string": f"report={report}".encode()}))
+
+    def labels(self):
+        return {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
+
+    def search(self, query):
+        search = next(e for e in self.client.elements.values() if isinstance(e, ui.input))
+        listener = next(e for e in search._event_listeners.values()
+                        if e.handler.__name__ == "_on_search")
+        with self.client:
+            search._handle_event({"listener_id": listener.id, "args": query})
+
+    async def test_total_uses_each_linked_usd_transaction_once(self):
+        self.render()
+        self.assertIn("· USD transaction total: $1,022.85", self.labels())
+        self.assertFalse(any("Extracted totals:" in text for text in self.labels()))
+        self.search("unmatched.png")
+        self.assertIn("· USD transaction total: $0.00", self.labels())
+
+    async def test_total_follows_search_and_report_scope(self):
+        report = self.service.create_expense_report_group("Travel")
+        self.service.assign_transactions_to_report(["hotel", "cafe", "unlinked"], report.id)
+        self.render(report.id)
+        self.assertIn("· USD transaction total: $1,020.55", self.labels())
+        self.search("hotel")
+        self.assertIn("1 of 2 receipts", self.labels())
+        self.assertIn("· USD transaction total: $1,000.30", self.labels())
+        self.render("__uncategorized__")
+        self.assertIn("· USD transaction total: -$0.20", self.labels())
+
+    async def test_manually_linked_receipt_counts_before_it_is_scanned(self):
+        path = self.data_dir / "manual.png"
+        path.touch()
+        atomic_write_json(self.data_dir / "state.json", {"receipt_paths": [str(path)]})
+        self.service.set_manual_match("unlinked", str(path))
+        self.render()
+        self.search("manual.png")
+        self.assertIn("· USD transaction total: $405.27", self.labels())
+
+    async def test_discloses_when_linked_transactions_lack_usd_amounts(self):
+        self.lines[1].update(amount="1500", currency="JPY")
+        self.lines[2].update(amount="NaN")
+        self.lines[3].update(amount="10", currency="")
+        save_expense_lines_cache(self.data_dir, self.lines)
+        self.render()
+        self.assertIn("· USD transaction total: $1,000.30 (3 without USD amounts)", self.labels())

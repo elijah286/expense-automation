@@ -19,9 +19,15 @@ This app does **exactly what you would do by hand** — it opens a real browser 
 - **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import does not send data to AI. Receipt scans send full images or PDFs to OpenAI. AI matching sends extracted receipt details and transaction details to OpenAI. Optional AI expense-type suggestions also use OpenAI. The app also checks GitHub for software updates.
 - **The code is open-source** — you (or anyone you trust) can read every line to verify there is no data collection, telemetry, or hidden network calls.
 
-Click **Expense Automator** in the top-left corner of the app to open the About dialog for author information, source and download links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. The download site's **Expense Automator** title also opens its About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
+Click **Expense Automator** in the top-left corner of the app to open About for privacy and scan-cost details, feedback and contribution links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. The [download site](https://expense-automation-production-d3f7.up.railway.app/) also has an About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
 
 **AI costs:** The app is free. With the default GPT-4.1 mini model, scanning one 1024 x 1024 receipt photo with roughly 1,000 prompt tokens and 500 response tokens costs about $0.002 USD (about $0.20 for 100 similar scans). This estimate excludes AI matching and rescans. Larger images, multi-page PDFs, and other models can change the cost. See [OpenAI API pricing](https://openai.com/api/pricing/) and [your actual usage](https://platform.openai.com/usage).
+
+## Feedback and contributions
+
+Have an idea or a question? [Say hello in GitHub Discussions](https://github.com/elijah286/expense-automation/discussions), or [report a bug in Issues](https://github.com/elijah286/expense-automation/issues/new/choose). GitHub posts are public, so use fictional examples and keep receipts, expense details, internal URLs, and credentials out of posts and attachments.
+
+To work on the code or docs, start with the [contributor guide](CONTRIBUTING.md). In the app, **About > Want to contribute code? > Copy IDE prompt** gives your IDE's coding assistant instructions to fork the repo, clone it, and prepare a pull request.
 
 ---
 
@@ -217,6 +223,24 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
 3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It can recognize billing aliases from your approved matches. For remaining transactions, the app shortlists receipts locally before asking OpenAI. Matching sends extracted fields and temporary candidate IDs, not receipt files or paths. No match or unclear evidence leaves the transaction unlinked for manual review. A guessed exchange rate does not establish a match. For existing suggestions, use **Rescan selected** to apply the new rules; unapprove a match first if you want to re-evaluate it.
 4. **Create & submit the report** — one click fills out the expense report in the portal for you.
+
+Drop receipt images or PDFs onto any app tab, or use **Add Files** in
+**Documents**. After importing, the app opens **Documents**, highlights the new
+receipts, and scrolls to the first one. If you're viewing a specific report,
+the new receipts are added to that report.
+
+**Documents** shows one USD total from the Oracle transactions linked to the
+visible receipts, after search and report filters. Each transaction counts once.
+Unmatched receipts don't contribute, and linked transactions without a usable USD
+amount are flagged rather than converted or estimated.
+
+In **Transactions**, check the first row, then Shift-click another checkbox to
+select all visible rows between them, including both endpoints. This follows the
+current sort order and keeps your other selections.
+
+In **Documents**, the table header checkbox selects all receipts in the current
+view, including when a search or report filter is active. Click it again or use
+**Clear selection** to deselect them.
 
 In the Matching receipt panel, outlined **Accept** and **Reject** buttons are actions,
 not selected states. Accepting changes the button to **Accepted** and updates approval

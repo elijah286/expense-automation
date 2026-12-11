@@ -138,7 +138,7 @@ class HistoryBrowserTests(unittest.TestCase):
                         page.keyboard.press("Escape")
                         expect(image).not_to_be_visible()
                         page.get_by_role("dialog").get_by_role("button", name="Close", exact=True).click()
-                        expect(page.get_by_role("dialog")).not_to_be_visible()
+                        expect(page.get_by_role("dialog")).to_have_count(0)
                         page.get_by_label("Search expenses", exact=True).fill("")
                         page.get_by_label("Search receipts", exact=True).fill("Client lunch")
                         expect(page.get_by_role("button", name="Open receipt", exact=True)).to_have_count(1)

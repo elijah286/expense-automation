@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Share an idea or ask a question
+    url: https://github.com/elijah286/expense-automation/discussions
+    about: Tell us what would help, ask about setup, or share feedback on your workflow.
+  - name: Read about setup, privacy, and scan costs
+    url: https://github.com/elijah286/expense-automation#readme
+    about: Find out how the app works, what stays on your device, and what AI scans may cost.

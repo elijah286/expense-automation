@@ -1,0 +1,29 @@
+name: Report a bug
+description: Help improve Expense Automator by telling us what went wrong.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Expense Automator!
+
+        **This issue is public.** Use fictional data and remove real receipts, expense details,
+        internal Oracle URLs, passwords, and API keys from any text, logs, or screenshots.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened, and what did you expect?
+      description: Tell us what you were trying to do and how the app behaved.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: List the steps using fictional data. If it only happened once, tell us what led up to it.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: App version and operating system
+      description: If you know, tell us the version, your operating system, and whether you used an installer or ran from source.
