@@ -8,12 +8,13 @@ These scripts produce a self-contained **Expense Automator** app (no separate Py
 - Same OS as the target: build macOS artifacts on a Mac, Windows artifacts on Windows
 - ~1 GB free disk for Chromium + PyInstaller output
 
-The build scripts install the runtime dependencies from `requirements.txt`. The
-shared PyInstaller spec includes the RapidOCR and ONNX Runtime CPU libraries,
-but not the OCR weights. **Install local OCR** in Settings downloads and
-verifies those weights in the user's app data directory. No separate runtime,
-GPU, or Python installation is required. Searchable PDFs can be read locally
-without downloading the pack. The weights come from [RapidOCR's PaddleOCR models](https://github.com/RapidAI/RapidOCR#license).
+The shared PyInstaller spec fetches and verifies the platform-specific
+[llama.cpp runtime](https://github.com/ggml-org/llama.cpp/releases/tag/b13171)
+and bundles its archive with the app. **Install local Qwen** in Settings
+unpacks that runtime and downloads and verifies the optional
+[Qwen3-VL-2B-Instruct weights](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/tree/52d6c8ffea26cc873ac5ad116f8631268d7eb503)
+in the user's app data directory. The regular installer does not include the
+1.6 GB model download. No separate runtime or Python installation is required.
 
 Icons (`.icns` / `.ico`) are generated automatically by the build scripts from `packaging/generate_icons.py`. To regenerate only the icons:
 

@@ -6,11 +6,14 @@ from pathlib import Path
 
 from PyInstaller.building.api import COLLECT, EXE, PYZ
 from PyInstaller.building.build_main import Analysis
-from PyInstaller.utils.hooks import collect_all, collect_data_files, copy_metadata
+from PyInstaller.utils.hooks import collect_all
 
 # Directory containing this .spec file (packaging/)
 _SPEC_DIR = Path(SPEC).resolve().parent
 PROJECT = _SPEC_DIR.parent
+sys.path.insert(0, str(PROJECT))
+from local_qwen import BUNDLE_FOLDER, bundle_runtime
+
 _VERSION = (PROJECT / "VERSION").read_text().strip()
 ICON_DIR = PROJECT / "packaging" / "icons"
 ICON_MAC = ICON_DIR / "ExpenseAutomator.icns"
@@ -20,6 +23,7 @@ datas: list[tuple[str, str]] = [
     (str(PROJECT / ".env.example"), "."),
     (str(PROJECT / "VERSION"), "."),
     (str(ICON_DIR / "ExpenseAutomator.ico"), "icons"),
+    (str(bundle_runtime(Path(workpath) / "qwen")), BUNDLE_FOLDER),
 ]
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = []
@@ -42,7 +46,6 @@ for pkg in (
     "certifi",
     "fitz",
     "pymupdf",
-    "onnxruntime",
 ):
     try:
         d, b, h = collect_all(pkg)
@@ -51,10 +54,6 @@ for pkg in (
         hiddenimports += h
     except Exception:
         pass
-
-datas += collect_data_files("rapidocr", includes=["config.yaml", "default_models.yaml"])
-datas += copy_metadata("rapidocr")
-hiddenimports.append("rapidocr.inference_engine.onnxruntime")
 
 # Playwright Chromium is *not* bundled inside PyInstaller (nested .app bundles break codesign).
 # build_macos.sh / build_windows.ps1 copy packaging/build/ms-playwright next to the app.
@@ -76,10 +75,6 @@ a = Analysis(
 
 if not any(name == "httpx" for name, _, _ in a.pure):
     raise SystemExit("Missing httpx in the desktop bundle. Install requirements.txt before building.")
-
-for module in ("rapidocr", "onnxruntime"):
-    if not any(name == module for name, _, _ in a.pure):
-        raise SystemExit(f"Missing {module} in the desktop bundle. Install requirements.txt before building.")
 
 pyz = PYZ(a.pure, a.zipped_data)
 

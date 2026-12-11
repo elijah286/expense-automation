@@ -2,8 +2,8 @@ import hashlib
 import os
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -11,33 +11,50 @@ import pymupdf
 from PIL import Image
 
 from expense_lines_cache import load_analyses_snapshot, load_receipt_line_matches, save_expense_lines_cache
-from local_ocr import _Weight, install_local_ocr, local_ocr_installed
-from local_receipts import extract_receipt_fields
+from local_qwen import LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _unpack_runtime
+from local_receipts import _merge_pages, analyze_receipts_locally
 from web.service import ExpenseService
 
 
+_RECEIPT = {
+    "vendor": "Sample Cafe", "receipt_date": "March 19, 2026",
+    "total_amount": 18.50, "currency": "USD",
+    "card_charged_amount": None, "card_charged_currency": None,
+}
+
+
 class LocalReceiptTests(unittest.TestCase):
-    def test_prefers_paid_total_and_preserves_a_separately_printed_card_charge(self):
-        result = extract_receipt_fields([
-            "Facture", "Bistro des Lilas", "Date: 25.09.26", "Sous-total 950,00 EUR",
-            "Total TTC 1.234,56 EUR", "Actual card charge USD 1350.29", "Balance due 0,00 EUR",
-        ])
-        self.assertEqual(
-            (result["vendor"], result["receipt_date"], result["total_amount"], result["currency"]),
-            ("Bistro des Lilas", "2026-09-25", 1234.56, "EUR"),
-        )
-        self.assertEqual((result["card_charged_amount"], result["card_charged_currency"]), (1350.29, "USD"))
+    def test_conflicting_pages_leave_total_blank_for_review(self):
+        merged = _merge_pages([_RECEIPT, {**_RECEIPT, "total_amount": 25.50}])
+        self.assertEqual(merged["receipt_date"], "2026-03-19")
+        self.assertIsNone(merged["total_amount"])
+        self.assertEqual(merged["currency"], "")
+        self.assertIn("verify", merged["notes"])
 
-    def test_leaves_conflicting_totals_ambiguous_dates_and_unqualified_dollar_blank(self):
-        result = extract_receipt_fields([
-            "Example Market", "Date: 03/04/26", "Grand total $18.50", "Grand total $25.50",
-        ])
-        self.assertIsNone(result["total_amount"])
-        self.assertEqual(result["receipt_date"], "")
-        self.assertEqual(result["currency"], "")
-        self.assertIn("verify", result["notes"])
+    def test_multi_image_jpeg_uses_its_visible_primary_frame(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "photo.jpeg"
+            primary = Image.new("RGB", (240, 120), "red")
+            auxiliary = Image.new("RGB", (120, 60), "blue")
+            primary.save(path, format="MPO", save_all=True, append_images=[auxiliary])
+            with Image.open(path) as original:
+                self.assertEqual(original.n_frames, 2)
 
-    def test_searchable_pdf_and_matching_need_neither_pack_nor_openai_key(self):
+            def read(picture, cancelled):
+                with Image.open(picture) as rendered:
+                    red, green, blue = rendered.getpixel((40, 40))
+                    self.assertGreater(red, 200)
+                    self.assertLess(blue, 20)
+                return _RECEIPT
+
+            with patch("local_receipts.local_reader", return_value=read):
+                receipt, = analyze_receipts_locally(
+                    [str(path)], Path(temp), on_status=lambda _: None, cancel_check=lambda: False,
+                )
+            self.assertEqual(receipt["analysis_model"], LOCAL_MODEL_NAME)
+            self.assertEqual(receipt["total_amount"], 18.50)
+
+    def test_on_device_scan_and_matching_never_call_openai(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"OPENAI_API_KEY": ""}), patch(
             "keychain_credentials.get_keychain_openai_key", return_value="",
         ), patch("keychain_credentials.get_oracle_credentials", return_value={}), patch(
@@ -46,22 +63,31 @@ class LocalReceiptTests(unittest.TestCase):
         ), patch(
             "receipt_matching.match_one_expense_line_to_receipts",
             side_effect=AssertionError("On-device must not send transaction data"),
-        ), patch("local_receipts.load_local_ocr", side_effect=AssertionError("No OCR needed for searchable PDF")):
+        ):
             root = Path(temp)
             source = root / "synthetic.pdf"
             with pymupdf.open() as document:
-                page = document.new_page()
-                page.insert_text((55, 55), "Sample Cafe\nPurchase Date: 2026-03-19\nSubtotal: USD 17.50")
-                page.insert_text((55, 113), "Amount paid")
-                page.insert_text((220, 113), "USD 18.50")
+                for text in ("Sample Cafe", "Amount paid USD 18.50"):
+                    document.new_page().insert_text((55, 55), text)
                 document.save(source)
+
+            seen = []
+
+            def read(picture, cancelled):
+                with Image.open(picture) as image:
+                    self.assertLessEqual(max(image.size), 1700)
+                seen.append(picture)
+                return _RECEIPT
 
             svc = ExpenseService(root / "app")
             svc.save_settings(oracle_url="https://oracle.example.test", approver="Demo", receipt_mode="local")
             self.assertTrue(svc.credentials_ready())
             self.assertEqual(svc.missing_credentials(), [])
             svc.import_receipt_files([str(source)])
-            self.assertEqual(svc.analyze_receipts(), {"analyzed": 1})
+            with patch("local_receipts.local_reader", return_value=read):
+                self.assertEqual(svc.analyze_receipts(), {"analyzed": 1})
+            self.assertEqual(len(seen), 2)
+            self.assertFalse(seen[0].exists())
             receipt, = load_analyses_snapshot(svc.app_dir)
             self.assertEqual(receipt["analysis_source"], "local")
             self.assertEqual(receipt["total_amount"], 18.50)
@@ -80,7 +106,7 @@ class LocalReceiptTests(unittest.TestCase):
             self.assertEqual(matches["match"]["best_receipt"], receipt["source_file"])
             self.assertNotIn("unmatched", matches)
 
-    def test_missing_ocr_pack_returns_an_actionable_error_without_cloud_fallback(self):
+    def test_missing_model_has_an_actionable_error_without_cloud_fallback(self):
         with tempfile.TemporaryDirectory() as temp, patch(
             "browser_automation.analyze_receipts_with_llm", side_effect=AssertionError("Unexpected cloud scan"),
         ), patch("web.service.ExpenseService._get_openai_key", return_value=""):
@@ -90,29 +116,36 @@ class LocalReceiptTests(unittest.TestCase):
             svc = ExpenseService(root / "app")
             svc.save_settings(receipt_mode="local")
             svc.import_receipt_files([str(source)])
-            self.assertIn("Install the local OCR pack in Settings", svc.analyze_receipts()["error"])
+            self.assertIn("Install the Qwen model in Settings", svc.analyze_receipts()["error"])
             self.assertEqual(load_analyses_snapshot(svc.app_dir), [])
 
-    def test_install_checks_the_download_before_making_the_pack_available(self):
+    def test_cancelled_scan_does_not_save_a_partial_page(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            photo = root / "synthetic.png"
+            Image.new("RGB", (200, 320), "white").save(photo)
+
+            def read(picture, cancelled):
+                raise LocalScanCancelled()
+
+            with patch("local_receipts.local_reader", return_value=read):
+                self.assertEqual(analyze_receipts_locally(
+                    [str(photo)], root, on_status=lambda _: None, cancel_check=lambda: False,
+                    on_each=lambda _: self.fail("Incomplete receipt was saved"),
+                ), [])
+
+    def test_download_verifies_checksum_and_archive_cannot_write_outside_runtime(self):
         valid = b"synthetic model weights"
-        weight = _Weight("det/test.onnx", len(valid), hashlib.sha256(valid).hexdigest())
-        payload = b"x" * len(valid)
-        client = httpx.Client
-        with tempfile.TemporaryDirectory() as temp, patch("local_ocr._WEIGHTS", {"Det": weight}), patch(
-            "local_ocr._load_engine", return_value=lambda _: SimpleNamespace(txts=("TOTAL USD 18.50",)),
-        ) as build, patch("local_ocr.httpx.Client") as create_client:
-            create_client.return_value = client(
-                transport=httpx.MockTransport(lambda request: httpx.Response(200, content=payload)),
-            )
+        asset = _Asset("https://example.test/model.gguf", len(valid), hashlib.sha256(valid).hexdigest())
+        with tempfile.TemporaryDirectory() as temp, httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"x" * len(valid))),
+        ) as client:
             root = Path(temp)
             with self.assertRaisesRegex(RuntimeError, "integrity check"):
-                install_local_ocr(root)
-            self.assertFalse(local_ocr_installed(root))
-            build.assert_not_called()
-
-            payload = valid
-            create_client.return_value = client(
-                transport=httpx.MockTransport(lambda request: httpx.Response(200, content=payload)),
-            )
-            install_local_ocr(root)
-            self.assertTrue(local_ocr_installed(root))
+                _download(client, asset, root / "model.gguf")
+            archive = root / "runtime.zip"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("../llama-mtmd-cli.exe", b"untrusted test")
+            with self.assertRaisesRegex(RuntimeError, "Invalid path"):
+                _unpack_runtime(archive, root / "runtime")
+            self.assertFalse((root / "llama-mtmd-cli.exe").exists())

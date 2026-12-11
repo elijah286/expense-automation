@@ -6956,7 +6956,10 @@ def page_settings():
 
         @ui.refreshable
         def _receipt_ai_settings():
-            from local_ocr import LOCAL_OCR_DOWNLOAD_MB, install_local_ocr, local_ocr_installed
+            from local_qwen import (
+                LOCAL_MODEL_DOWNLOAD_GB, LOCAL_MODEL_NAME, install_local_qwen,
+                local_qwen_installed, local_qwen_supported,
+            )
 
             current = svc.get_settings()
             ui.label("Receipt processing").classes("text-base font-bold text-slate-800")
@@ -6998,37 +7001,47 @@ def page_settings():
                             "Verify extracted fields and matches before submitting."
                         ).classes("text-sm")
                 ui.label(
-                    "Reads and matches receipts on this computer without an API key or cloud fallback. "
-                    "Photos and image-only PDFs need the optional OCR download."
+                    f"{LOCAL_MODEL_NAME} reads receipt photos and PDFs. Scanning and matching stay on "
+                    "this computer and need no API key. There is no automatic cloud fallback."
                 ).classes("text-sm text-slate-600")
-                installed = local_ocr_installed(svc.app_dir)
+                supported = local_qwen_supported()
+                installed = supported and local_qwen_installed(svc.app_dir)
                 install_status = ui.label(
-                    "Local OCR installed." if installed else "Local OCR not installed."
+                    ("Local Qwen installed." if installed else "Local Qwen not installed.") if supported
+                    else "This computer is not supported by the local Qwen runtime."
                 ).classes("text-sm")
+                ui.label("Needs at least 8 GB of memory and 1.7 GB of free storage. CPU-only scans may be slow.").classes(
+                    "text-xs text-slate-500"
+                )
 
-                async def _install_ocr():
+                async def _install_model():
                     install_button.disable()
-                    install_status.set_text("Downloading and testing local OCR...")
+                    install_status.set_text("Downloading and testing Qwen. No receipt data is uploaded.")
                     try:
-                        seconds = await run.io_bound(install_local_ocr, svc.app_dir)
+                        seconds = await run.io_bound(install_local_qwen, svc.app_dir)
                     except (OSError, RuntimeError) as exc:
                         install_status.set_text(str(exc))
                         ui.notify(str(exc), type="negative", timeout=8000)
                     else:
-                        install_status.set_text(f"Local OCR installed. Test scan: {seconds:.1f} seconds including startup.")
-                        install_button.set_text("Repair local OCR")
+                        install_status.set_text(f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup.")
+                        install_button.set_text("Repair local Qwen")
                     finally:
                         install_button.enable()
 
                 install_button = ui.button(
-                    "Repair local OCR" if installed else f"Install local OCR ({LOCAL_OCR_DOWNLOAD_MB} MB)",
-                    icon="download", on_click=_install_ocr,
+                    "Repair local Qwen" if installed else f"Install local Qwen ({LOCAL_MODEL_DOWNLOAD_GB:.1f} GB)",
+                    icon="download", on_click=_install_model,
                 ).props("outline no-caps")
+                if not supported:
+                    install_button.disable()
 
             def _save_receipt_ai():
                 selected = mode.value
                 if selected not in ("openai", "local"):
                     ui.notify("Choose a receipt processing mode.", type="warning")
+                    return
+                if selected == "local" and not supported:
+                    ui.notify("This computer does not support on-device Qwen.", type="warning")
                     return
                 warnings = svc.save_settings(
                     receipt_mode=selected,

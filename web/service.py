@@ -2084,7 +2084,9 @@ class ExpenseService:
         raw = self._load_settings_raw()
         mode = raw.get("receipt_mode", "openai")
         if mode == "local":
-            return ReceiptAIConfig("Local OCR", "", mode="local")
+            from local_qwen import LOCAL_MODEL_NAME
+
+            return ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local")
         if mode == "openai":
             return ReceiptAIConfig(self._get_openai_model(raw), self._get_openai_key())
         raise ValueError("Choose a valid receipt processing mode in Settings.")

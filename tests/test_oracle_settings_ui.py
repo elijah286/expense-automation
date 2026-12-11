@@ -29,7 +29,7 @@ import web.env_paths
 web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import web.app as module
 import keychain_credentials as credentials
-import local_ocr
+import local_qwen
 from browser.scraper import TransactionScraper
 from expense_lines_cache import save_expense_lines_cache
 from web.service import ExpenseService
@@ -37,11 +37,12 @@ module.svc = ExpenseService(Path(sys.argv[1]))
 module.svc.save_settings(oracle_url="https://oracle.example.test/login", approver="Manager")
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
-def install_local_ocr(app_dir):
-    (app_dir / "test-ocr-installed").touch()
+def install_local_qwen(app_dir):
+    (app_dir / "test-qwen-installed").touch()
     return 0.1
-local_ocr.install_local_ocr = install_local_ocr
-local_ocr.local_ocr_installed = lambda app_dir: (app_dir / "test-ocr-installed").is_file()
+local_qwen.install_local_qwen = install_local_qwen
+local_qwen.local_qwen_installed = lambda app_dir: (app_dir / "test-qwen-installed").is_file()
+local_qwen.local_qwen_supported = lambda: True
 receipt = BytesIO()
 Image.new("RGB", (20, 30), "white").save(receipt, format="PNG")
 module.svc.import_uploaded_content("synthetic-receipt.png", receipt.getvalue())
@@ -333,10 +334,10 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(beta_notice).to_be_visible()
                         expect(ai_card.get_by_text("Verify extracted fields and matches", exact=False)).to_be_visible()
                         expect(key).to_be_hidden()
-                        ai_card.get_by_role("button", name="Install local OCR", exact=False).click()
-                        expect(ai_card.get_by_text("Local OCR installed. Test scan:", exact=False)).to_be_visible()
+                        ai_card.get_by_role("button", name="Install local Qwen", exact=False).click()
+                        expect(ai_card.get_by_text("Local Qwen installed. Test scan:", exact=False)).to_be_visible()
                         save_ai.click()
-                        expect(ai_card.get_by_role("button", name="Repair local OCR")).to_be_visible()
+                        expect(ai_card.get_by_role("button", name="Repair local Qwen")).to_be_visible()
                         expect(beta_notice).to_be_visible()
                         self.assertEqual(json.loads(settings_path.read_text())["receipt_mode"], "local")
 
@@ -344,7 +345,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         scan.click()
                         expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis complete")
                         expect(disclosure).to_have_count(0)
-                        calls.append(["documents", "this device", "Local OCR"])
+                        calls.append(["documents", "this device", "Qwen3-VL-2B-Instruct"])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
                         self.assertEqual(errors, [])
                         browser.close()
