@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from playwright.sync_api import (
     Browser,
@@ -34,7 +34,8 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
-from browser.reliability import RetryPolicy, execute_with_retry
+from browser.reliability import OracleOperationCancelled, OracleRecovery, RetryPolicy, execute_with_retry
+from browser.runtime import ensure_chromium_executable
 from browser_automation import normalize_currency_code
 from expense_lines_cache import (
     prune_receipt_sidecars_after_step2_scrape,
@@ -87,6 +88,7 @@ def _frame_inner_text_has_approver_label(blob: str) -> bool:
 
 
 StatusCallback = Callable[[str], None]
+T = TypeVar("T")
 
 _ORACLE_LOGGED_IN_MARKERS = (
     "Update Expense Reports",
@@ -107,8 +109,15 @@ _ORACLE_LOGGED_IN_MARKERS = (
 class TransactionScraper:
     """Headless Oracle iExpenses transaction scraper driven by Playwright."""
 
-    def __init__(self, *, on_status: StatusCallback | None = None, nav_menu_label: str = "") -> None:
+    def __init__(
+        self, *, on_status: StatusCallback | None = None, nav_menu_label: str = "",
+        on_recovery: OracleRecovery | None = None,
+        get_approver: Callable[[], str] | None = None,
+    ) -> None:
         self._on_status = on_status or (lambda _msg: None)
+        self._on_recovery = on_recovery
+        self._get_approver = get_approver
+        self._approver_search_cleared = False
         self._nav_menu_label = nav_menu_label or "iExpenses"
         self.playwright: Playwright | None = None
         self.browser: Browser | None = None
@@ -116,6 +125,7 @@ class TransactionScraper:
         self.browser_page: Page | None = None
         self._chromium_proc: subprocess.Popen[bytes] | None = None
         self._cdp_http_url: str | None = None
+        self._oracle_login_started = False
         self._scraped_expense_lines: list[dict[str, Any]] = []
         self._step2_credit_card_frame: Frame | None = None
         # Real expense-type option labels scraped from the Oracle Step 3
@@ -124,6 +134,45 @@ class TransactionScraper:
 
     def set_status(self, msg: str) -> None:
         self._on_status(msg)
+
+    def _request_recovery(self, step: str, error: Exception) -> bool:
+        if self._on_recovery is None:
+            return False
+        if not self._on_recovery(step, error):
+            raise OracleOperationCancelled("Oracle operation cancelled.") from error
+        return True
+
+    def _oracle_checkpoint(self, step: str, action: Callable[[], T]) -> T:
+        while True:
+            try:
+                return action()
+            except OracleOperationCancelled:
+                raise
+            except Exception as exc:
+                if not self._request_recovery(step, exc):
+                    raise
+
+    def _set_oracle_approver(self, fallback: str) -> None:
+        attempted: str | None = None
+
+        def apply() -> None:
+            nonlocal attempted
+            if self._wizard_any_frame_on_step(2):
+                return
+            approver = self._get_approver() if self._get_approver else fallback
+            approver = re.sub(r"\s+", " ", approver.strip())
+            if not approver:
+                raise RuntimeError("Set the Oracle approver display name in Settings.")
+            self.set_status(f"Setting approver: {approver}…")
+            manual_retry = attempted == approver and self._approver_search_cleared
+            attempted = approver
+            if not self.fill_approver_in_any_frame(approver, accept_browser_value=manual_retry):
+                raise RuntimeError(
+                    f"Oracle approver '{approver}' could not be verified. Save the exact display "
+                    "name in Settings, or select the correct approver in Chromium."
+                )
+
+        self._oracle_checkpoint("General Information: Approver", apply)
 
     # ------------------------------------------------------------------
     # Connectivity check
@@ -145,8 +194,7 @@ class TransactionScraper:
     )
 
     def _verify_portal_reachable(self, portal_url: str) -> None:
-        """Check that the portal page loaded. If Chromium shows a network error,
-        close the browser and raise with a user-friendly message."""
+        """Check for a Chromium network error without closing the page."""
         if not self.browser_page:
             raise RuntimeError("Browser page not available.")
         # Give the page a moment to settle after launch
@@ -163,11 +211,10 @@ class TransactionScraper:
         is_error = any(ind in body_text for ind in self._UNREACHABLE_INDICATORS)
         is_error = is_error or any(ind in page_url for ind in ("chrome-error://",))
         if is_error:
-            self.close_browser()
             raise RuntimeError(
                 f"Could not reach {portal_url}. "
                 "Please check that your VPN is connected and the portal URL "
-                "in Settings is correct, then try again."
+                "in Settings is correct. Reload Oracle in Chromium, then try again."
             )
 
     # ------------------------------------------------------------------
@@ -286,7 +333,7 @@ class TransactionScraper:
         http_base = f"http://127.0.0.1:{port}"
         if not self.playwright:
             self.playwright = sync_playwright().start()
-        exe = self.playwright.chromium.executable_path
+        exe = ensure_chromium_executable(self.playwright.chromium.executable_path)
         args = [
             exe,
             f"--remote-debugging-port={port}",
@@ -394,6 +441,19 @@ class TransactionScraper:
         http_base = self._spawn_chromium(initial_url=url)
         self._attach_to_cdp(http_base, url)
 
+    def _open_oracle_browser(self, url: str) -> None:
+        self._cdp_http_url = None
+
+        def open_or_reconnect() -> None:
+            if self._cdp_http_url and self._reconnect_to_cdp(self._cdp_http_url):
+                return
+            if self._chromium_proc is not None:
+                self.close_browser()
+            self.set_status(f"Launching Chromium → {url}")
+            self.open_browser(url)
+
+        self._oracle_checkpoint("Open Chromium", open_or_reconnect)
+
     def _reconnect_to_cdp(self, http_base: str) -> bool:
         """Reconnect Playwright to an existing Chromium CDP endpoint.
 
@@ -482,8 +542,10 @@ class TransactionScraper:
             return True
         return False
 
-    def wait_for_manual_oracle_login(self, *, timeout_s: float | None = None) -> None:
-        """Block until the user signs in manually in Chromium (detects post-login Oracle UI)."""
+    def wait_for_oracle_login(self, portal_url: str, *, timeout_s: float | None = None) -> None:
+        """Try saved sign-in once, then wait for the authenticated shell (including MFA)."""
+        from browser.oracle_login import SavedOracleLogin
+
         if not self.browser_page:
             raise RuntimeError("Browser page not available.")
         raw = (os.environ.get("AUTOMATED_EXPENSES_MANUAL_LOGIN_TIMEOUT_S") or "").strip()
@@ -495,104 +557,23 @@ class TransactionScraper:
         timeout_s = max(60.0, float(timeout_s))
 
         self.set_status(
-            "Waiting for you to sign in to Oracle in the browser (including 2FA if prompted)…"
+            "Waiting for Oracle sign-in (complete MFA in the browser if prompted)…"
         )
+        login = None if self._oracle_login_started else SavedOracleLogin(portal_url, self.set_status)
+        self._oracle_login_started = True
         deadline = time.monotonic() + timeout_s
-        last_url_report = 0.0
         while time.monotonic() < deadline:
             if self._oracle_shell_ready():
                 self._wait_for_oracle_page_stable(settle_ms=500)
                 self.set_status("Oracle session detected — continuing automation…")
                 return
-            # Periodic status with current URL so user can diagnose issues
-            now = time.monotonic()
-            if now - last_url_report > 10.0:
-                try:
-                    cur_url = self.browser_page.url or "(unknown)"
-                except Exception:
-                    cur_url = "(error reading URL)"
-                self.set_status(f"Still waiting for Oracle login… (page: {cur_url})")
-                last_url_report = now
+            if login is not None:
+                login.poll(self.browser_page)
             self.browser_page.wait_for_timeout(400)
 
         raise RuntimeError(
             "Timed out waiting for Oracle login. Sign in in the Chromium window, then try again."
         )
-
-    def try_auto_login(self, username: str, password: str) -> bool:
-        if not self.browser_page:
-            return False
-        try:
-            self.browser_page.wait_for_load_state("domcontentloaded", timeout=8000)
-        except Exception:
-            pass
-        self.browser_page.wait_for_timeout(250)
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline:
-            for frame in self.browser_page.frames:
-                if self._fill_and_submit_login(frame, username, password):
-                    return True
-            self.browser_page.wait_for_timeout(200)
-        return False
-
-    @staticmethod
-    def _fill_and_submit_login(frame: Frame, username: str, password: str) -> bool:
-        try:
-            pass_loc = frame.locator(
-                'input[name="passwordField"], input[name="password"][type="password"], '
-                'input[type="password"]'
-            )
-            n_pw = pass_loc.count()
-            if n_pw == 0:
-                return False
-            p = None
-            for i in range(min(n_pw, 24)):
-                cand = pass_loc.nth(i)
-                try:
-                    cand.wait_for(state="visible", timeout=150)
-                    p = cand
-                    break
-                except Exception:
-                    continue
-            if p is None:
-                return False
-
-            user_loc = frame.locator(
-                'input[name="usernameField"], input[name="userid"], '
-                'input#usernameField, input[id*="Username" i][type="text"]'
-            )
-            for j in range(min(user_loc.count(), 12)):
-                u = user_loc.nth(j)
-                try:
-                    u.wait_for(state="visible", timeout=150)
-                    u.click(timeout=4000)
-                    u.fill(username, timeout=4000)
-                    break
-                except Exception:
-                    continue
-
-            p.click(timeout=4000)
-            p.fill(password, timeout=4000)
-
-            for btn in [
-                frame.locator("input[type='submit'][value*='Log' i]"),
-                frame.locator("input[type='submit'][value*='Sign' i]"),
-                frame.get_by_role("button", name=re.compile(r"log\s*in|sign\s*on|submit", re.I)),
-            ]:
-                try:
-                    if btn.count() == 0:
-                        continue
-                    first = btn.first
-                    first.wait_for(state="visible", timeout=400)
-                    first.click(timeout=12000)
-                    return True
-                except Exception:
-                    continue
-
-            p.press("Enter")
-            return True
-        except Exception:
-            return False
 
     # ------------------------------------------------------------------
     # Generic Oracle frame helpers
@@ -624,6 +605,37 @@ class TransactionScraper:
             except Exception:
                 continue
         return False
+
+    def _oracle_validation_errors(self) -> list[str]:
+        if not self.browser_page:
+            raise RuntimeError("Browser page not available.")
+        errors: list[str] = []
+        for frame in self.browser_page.frames:
+            messages = frame.evaluate("""
+() => {
+  const errors = [];
+  for (const heading of document.querySelectorAll('h1,h2,[role=heading]')) {
+    if (!/^error$/i.test(heading.innerText.trim()) || !heading.getClientRects().length) continue;
+    let found = false;
+    for (let parent = heading.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const messages = Array.from(parent.querySelectorAll('div.x47,[role=alert]'))
+            .filter(e => e.getClientRects().length).map(e => e.innerText.trim()).filter(Boolean);
+      if (messages.length) { errors.push(...messages); found = true; break; }
+    }
+    if (!found) errors.push('Oracle displays an Error banner.');
+  }
+  return [...new Set(errors)];
+}
+""")
+            for message in messages:
+                if message not in errors:
+                    errors.append(message)
+        return errors
+
+    def _check_oracle_validation(self) -> None:
+        errors = self._oracle_validation_errors()
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     def click_text_in_any_frame(self, text: str, timeout_ms: int = 12000) -> bool:
         if not self.browser_page:
@@ -924,16 +936,13 @@ class TransactionScraper:
         except Exception:
             return False
 
-    def fill_approver_in_any_frame(self, value: str) -> bool:
+    def fill_approver_in_any_frame(self, value: str, *, accept_browser_value: bool = False) -> bool:
+        self._approver_search_cleared = False
         if not self.browser_page:
             return False
-        first_token = value.split(",")[0].strip() or value.strip() or value
-        approver_query = first_token[:10] if len(first_token) > 10 else first_token
-        if not approver_query:
-            approver_query = value
         approver_name = re.compile(r"approver", re.IGNORECASE)
         mark_sel = f'[{self._APPROVER_DOM_MARK}="1"]'
-        name_pat = re.compile(re.escape(value), re.IGNORECASE)
+        name_pat = re.compile(r"\s+".join(map(re.escape, value.split())), re.IGNORECASE)
 
         def run_approver_interaction(fr: Frame, target: Any) -> bool:
             try:
@@ -942,7 +951,10 @@ class TransactionScraper:
                     current = target.input_value(timeout=1200) or ""
                 except Exception:
                     current = target.text_content(timeout=1200) or ""
-                if current and value.lower() in current.lower():
+                if name_pat.fullmatch(current.strip()):
+                    return True
+                if accept_browser_value and current.strip():
+                    self.set_status("Keeping the approver entered in Chromium; Oracle will validate it on Save.")
                     return True
                 target.click(timeout=4000)
                 try:
@@ -951,9 +963,9 @@ class TransactionScraper:
                     target.press("ControlOrMeta+a")
                     target.press("Backspace")
                 try:
-                    target.fill(approver_query, timeout=3500)
+                    target.fill(value, timeout=3500)
                 except Exception:
-                    target.press_sequentially(approver_query, delay=12, timeout=8000)
+                    target.press_sequentially(value, delay=12, timeout=8000)
                 assert self.browser_page is not None
                 self.browser_page.wait_for_timeout(280)
 
@@ -997,21 +1009,14 @@ class TransactionScraper:
                         except Exception:
                             continue
 
-                if not selected_from_dropdown:
-                    try:
-                        narrow = fr.locator("div").filter(has_text=name_pat).first
-                        if narrow.is_visible(timeout=500):
-                            narrow.click(timeout=3000)
-                            selected_from_dropdown = True
-                    except Exception:
-                        pass
-
-                if not selected_from_dropdown:
-                    target.press("ArrowDown")
-                    assert self.browser_page is not None
-                    self.browser_page.wait_for_timeout(120)
-                    target.press("Enter")
-                return True
+                if selected_from_dropdown:
+                    self.browser_page.wait_for_timeout(500)
+                    if name_pat.fullmatch(target.input_value(timeout=1200).strip()):
+                        return True
+                # Do not leave unconfirmed search text for another candidate to accept as a value.
+                target.fill("", timeout=3500)
+                self._approver_search_cleared = True
+                return False
             except Exception:
                 return False
 
@@ -1913,24 +1918,22 @@ class TransactionScraper:
     # ------------------------------------------------------------------
 
     def _scrape_credit_card_transactions(self) -> None:
-        if not self.browser_page:
-            raise RuntimeError("Browser page not available.")
-
-        if not self._wizard_any_frame_on_step(2):
-            raise RuntimeError(
-                "Scrape expects Credit Card Transactions (Step 2 of 6). "
-                "Navigate to Step 2 in the wizard, then try again."
-            )
-
         self._scraped_expense_lines = []
         self._step2_credit_card_frame = None
         max_pages = 150
         self.set_status("Step 2: moving to first page of credit card transactions…")
-        self.expense_table_go_to_first_page_in_any_frame()
+        def go_to_first_page() -> None:
+            self.wait_for_step2_credit_card_transactions()
+            self.expense_table_go_to_first_page_in_any_frame()
+
+        self._oracle_checkpoint("Transactions: first page", go_to_first_page)
         if self.browser_page:
             self.browser_page.wait_for_timeout(500)
 
-        for page_idx in range(max_pages):
+        def scrape_page(page_idx: int) -> tuple[int, int, int] | None:
+            page = self.browser_page
+            if page is None or page.is_closed():
+                raise RuntimeError("Open the credit card transactions table in Chromium before retrying.")
             locate = self._step2_pick_best_credit_snapshot()
             if not locate:
                 raise RuntimeError("Could not find the credit card transactions table.")
@@ -1950,7 +1953,7 @@ class TransactionScraper:
 
             if not self.select_transactions_header_checkbox_in_any_frame(credit_frame):
                 raise RuntimeError("Could not apply transaction row selection on this page.")
-            self.browser_page.wait_for_timeout(400)
+            page.wait_for_timeout(400)
 
             picked = self._step2_pick_best_credit_snapshot()
             if not picked:
@@ -1961,74 +1964,113 @@ class TransactionScraper:
             self.set_status(
                 f"Step 2 scrape page {page_idx + 1}: {len(scraped)} row(s) from visible credit table."
             )
+            self._scraped_expense_lines[:] = [
+                row for row in self._scraped_expense_lines if row["page_index"] != page_idx
+            ]
             for raw in scraped:
                 self._ingest_scraped_credit_row(raw, page_idx)
 
             # Persist after each page so the UI can show incremental progress
             self._persist_scraped_lines()
 
+            return page_range
+
+        def page_advanced(previous_range: tuple[int, int, int] | None) -> bool:
+            current = self.get_step2_credit_table_page_range_in_any_frame()
+            return bool(previous_range and current and current[0] > previous_range[0])
+
+        def save_page(previous_range: tuple[int, int, int] | None) -> None:
+            if page_advanced(previous_range):
+                return
+            page = self.browser_page
+            if page is None or page.is_closed():
+                raise RuntimeError("The Oracle transaction table is no longer open.")
             self.set_status("Saving selected transactions for current page...")
             if not self.click_text_in_any_frame("Save"):
                 raise RuntimeError("Could not click Save while processing transactions.")
-            self.browser_page.wait_for_timeout(900)
+            self._wait_for_oracle_page_stable(settle_ms=900)
+            self._check_oracle_validation()
 
+        def advance_page(page_idx: int, previous_range: tuple[int, int, int] | None) -> bool:
+            page = self.browser_page
+            if page is None or page.is_closed():
+                raise RuntimeError("The Oracle transaction table is no longer open.")
+            if page_advanced(previous_range):
+                return False
             page_range = self.get_step2_credit_table_page_range_in_any_frame()
             have = len(self._scraped_expense_lines)
             if self._step2_paging_fully_done(page_range, have):
-                break
+                return True
 
             self.set_status("Moving to next page of transactions (table pagination)...")
             clicked_next = self.click_expense_table_pagination_next_in_any_frame(
                 preferred_frame=self._step2_credit_card_frame,
             )
             if clicked_next:
-                self.browser_page.wait_for_timeout(900)
-                continue
+                page.wait_for_timeout(900)
+                return False
 
             self.set_status(f"Retrying page {page_idx + 1} (table pagination)…")
             clicked_next = self.click_expense_table_pagination_next_in_any_frame(
                 preferred_frame=self._step2_credit_card_frame,
             )
             if clicked_next:
-                self.browser_page.wait_for_timeout(900)
-                continue
+                page.wait_for_timeout(900)
+                return False
 
             page_range = self.get_step2_credit_table_page_range_in_any_frame()
             have2 = len(self._scraped_expense_lines)
             if self._step2_paging_fully_done(page_range, have2):
-                break
+                return True
             can_adv = self._credit_card_table_pagination_can_advance(
                 preferred_frame=self._step2_credit_card_frame,
             )
             if not can_adv:
                 self.set_status("On last transaction page — continuing…")
-                break
+                return True
             if page_range and page_range[1] < page_range[2]:
                 raise RuntimeError(
                     "Could not click table pagination but more transactions remain. "
                     "Fix the browser and retry."
                 )
-            break
+            return True
+
+        for page_idx in range(max_pages):
+            previous_range = self._oracle_checkpoint(
+                f"Transactions: read page {page_idx + 1}", lambda: scrape_page(page_idx),
+            )
+            self._oracle_checkpoint(
+                f"Transactions: save page {page_idx + 1}", lambda: save_page(previous_range),
+            )
+            if self._oracle_checkpoint(
+                f"Transactions: advance from page {page_idx + 1}",
+                lambda: advance_page(page_idx, previous_range),
+            ):
+                break
 
         path = self._persist_scraped_lines()
         self.set_status(f"Scraped {len(self._scraped_expense_lines)} transaction(s) -> {path}")
 
     def _cancel_wizard_step2(self) -> None:
         page = self.browser_page
-        if not page:
+        if not page or not self._wizard_any_frame_on_step(2):
             return
 
         def on_dialog(dialog: Any) -> None:
             dialog.accept()
 
-        page.once("dialog", on_dialog)
+        page.on("dialog", on_dialog)
         self.set_status("Cancelling wizard (discarding portal edits)…")
-        if not self.click_cancel_button_wizard_in_any_frame(wizard_step=2):
-            self.set_status("Warning: could not click Cancel on Step 2.")
-            return
-        page.wait_for_timeout(600)
-        self._dismiss_unsaved_changes_prompt_in_any_frame()
-        page.wait_for_timeout(400)
+        try:
+            if not self.click_cancel_button_wizard_in_any_frame(wizard_step=2):
+                raise RuntimeError("Could not close the Oracle scrape wizard. Cancel it in Chromium or retry.")
+            page.wait_for_timeout(600)
+            self._dismiss_unsaved_changes_prompt_in_any_frame()
+            page.wait_for_timeout(400)
+            if self._wizard_any_frame_on_step(2):
+                raise RuntimeError("Oracle did not close the scrape wizard. Cancel it in Chromium or retry.")
+        finally:
+            page.remove_listener("dialog", on_dialog)
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -2041,89 +2083,71 @@ class TransactionScraper:
         *,
         keep_browser_on_error: bool = True,
     ) -> list[dict[str, Any]]:
-        """Full scraping flow: launch browser, wait for manual login, navigate, scrape, cancel, close.
+        """Full scraping flow: launch browser, sign in, navigate, scrape, cancel, close.
 
         Returns the list of scraped expense line dicts.
         When *keep_browser_on_error* is True (default), Chromium stays open on
         failure so the user can inspect the Oracle page state.
         """
         succeeded = False
+        cancelled = False
         approver = re.sub(r"\s+", " ", str(approver or "").strip())
         if not approver:
             raise RuntimeError("Approver display name is required (set it in Settings).")
 
         try:
-            self.set_status(f"Launching Chromium → {portal_url}")
-            self.open_browser(portal_url)
+            self._open_oracle_browser(portal_url)
 
             # ------ Connectivity / VPN check ------
             self.set_status("Checking portal connectivity…")
-            self._verify_portal_reachable(portal_url)
+            self._oracle_checkpoint("Oracle connectivity", lambda: self._verify_portal_reachable(portal_url))
 
             self.set_status(
-                "[LOGIN_REQUIRED] Waiting for you to sign in to Oracle…"
+                "[LOGIN_REQUIRED] Signing in to Oracle…"
             )
-            self.wait_for_manual_oracle_login()
+            self._oracle_checkpoint("Oracle sign-in", lambda: self.wait_for_oracle_login(portal_url))
             assert self.browser_page is not None
             self.browser_page.wait_for_timeout(500)
 
             self.set_status("[AUTOMATING] Expanding iExpenses in Navigator…")
-            self._oracle_expand_nic_iexpenses_menu()
-            self.browser_page.wait_for_timeout(400)
+            self._oracle_checkpoint("Open iExpenses", self._oracle_expand_nic_iexpenses_menu)
 
-            self.set_status("Opening Create Expense Report…")
-            if not self._body_contains_text("Create Expense Report"):
-                self._oracle_expand_nic_iexpenses_menu()
-                self.browser_page.wait_for_timeout(600)
-            if not self.click_text_in_any_frame("Create Expense Report"):
-                raise RuntimeError(
-                    "Could not click 'Create Expense Report'. "
-                    "Ensure the Oracle portal is accessible."
-                )
+            def open_report() -> None:
+                if self._wizard_any_frame_on_step(1) or self._wizard_any_frame_on_step(2):
+                    return
+                self.set_status("Opening Create Expense Report…")
+                if not self._body_contains_text("Create Expense Report"):
+                    self._oracle_expand_nic_iexpenses_menu()
+                if not self.click_text_in_any_frame("Create Expense Report"):
+                    raise RuntimeError("Could not open 'Create Expense Report'.")
 
-            self.set_status("Waiting for General Information (Step 1)…")
-            self.wait_for_step1_general_information_ready()
+            self._oracle_checkpoint("Open expense wizard", open_report)
 
-            self.set_status("Selecting Travel template…")
-            if not self.select_travel_template_in_any_frame():
-                raise RuntimeError("Could not find template dropdown or Travel option.")
-            self.browser_page.wait_for_timeout(350)
+            def fill_general_information() -> None:
+                if self._wizard_any_frame_on_step(2):
+                    return
+                self.wait_for_step1_general_information_ready()
+                self.set_status("Selecting Travel template…")
+                if not self.select_travel_template_in_any_frame():
+                    raise RuntimeError("Could not find template dropdown or Travel option.")
+                if not self.fill_purpose_in_any_frame("travel"):
+                    raise RuntimeError("Could not locate Purpose field.")
 
-            self.set_status("Setting purpose…")
-            if not self.fill_purpose_in_any_frame("travel"):
-                raise RuntimeError("Could not locate Purpose field.")
-            self.browser_page.wait_for_timeout(300)
-
-            self.set_status(f"Setting approver: {approver}…")
-            if not self.fill_approver_in_any_frame(approver):
-                raise RuntimeError("Could not locate Approver field.")
-            # Oracle LOV dropdown interaction can trigger background re-renders;
-            # wait for the page to settle before clicking Save.
-            self.browser_page.wait_for_timeout(1200)
-
-            self.set_status("Saving General Information…")
-            if not self.click_save_button_wizard_in_any_frame():
-                # Retry once: the page may still be processing the approver LOV.
-                self.browser_page.wait_for_timeout(2000)
-                if not self.click_save_button_wizard_in_any_frame():
-                    raise RuntimeError("Could not click Save on General Information.")
-            self.browser_page.wait_for_timeout(600)
-
-            self.set_status("Clicking Next to Step 2…")
-            if not self.wait_for_wizard_next_enabled_and_click(wizard_step=1):
-                raise RuntimeError("Next did not become enabled after Save.")
-
-            self.set_status("Waiting for Credit Card Transactions (Step 2)…")
-            self.wait_for_step2_credit_card_transactions()
+            self._oracle_checkpoint("General Information: template and purpose", fill_general_information)
+            self._set_oracle_approver(approver)
+            self._oracle_checkpoint("General Information: save and continue", self._save_and_advance_step1)
 
             self._scrape_credit_card_transactions()
 
-            self._cancel_wizard_step2()
+            self._oracle_checkpoint("Close scrape wizard", self._cancel_wizard_step2)
 
             succeeded = True
             return list(self._scraped_expense_lines)
+        except OracleOperationCancelled:
+            cancelled = True
+            raise
         finally:
-            if succeeded or not keep_browser_on_error:
+            if succeeded or cancelled or not keep_browser_on_error:
                 self.close_browser()
             else:
                 # Detach Playwright but leave the Chromium process running so
@@ -2133,3 +2157,21 @@ class TransactionScraper:
                     "Close it manually when done."
                 )
                 self._detach_playwright()
+
+    def _save_and_advance_step1(self, timeout_ms: int = 45_000) -> None:
+        if self._wizard_any_frame_on_step(2):
+            return
+        self._wait_for_oracle_page_stable(settle_ms=600)
+        self.set_status("Saving General Information…")
+        if not self.click_save_button_wizard_in_any_frame():
+            self._wait_for_oracle_page_stable(timeout_s=8.0)
+            if not self.click_save_button_wizard_in_any_frame():
+                raise RuntimeError("Could not click Save on General Information.")
+        self._wait_for_oracle_page_stable()
+        self.set_status("Clicking Next to Step 2…")
+        if not self.wait_for_wizard_next_enabled_and_click(timeout_ms, wizard_step=1):
+            self._check_oracle_validation()
+            raise RuntimeError("Could not advance from General Information. Review Oracle's validation messages.")
+        self._wait_for_oracle_page_stable()
+        self._check_oracle_validation()
+        self.wait_for_step2_credit_card_transactions(timeout_ms=20_000)

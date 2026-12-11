@@ -7,6 +7,7 @@ macOS `.app`: embedded pywebview window (see `web/macos_single_process_webview.p
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -15,13 +16,15 @@ import time
 import threading
 import urllib.parse
 import webbrowser
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from nicegui import app, ui
+from nicegui import app, run, ui
 
 import keychain_credentials
+from browser.reliability import OracleOperationCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from web.env_paths import user_data_dir
 
@@ -54,8 +57,12 @@ else:
 from web.service import ExpenseService, ExpenseReportGroup, MatchReviewItem, ReceiptDoc, ReportReadiness, TransactionRow
 from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
 from web.activity_log import activity_log
+from web.manual_expenses import ManualExpenseStore
+from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
+from web.history_ui import history_screen
 
 svc = ExpenseService()
+manual_expenses = ManualExpenseStore(svc.app_dir)
 
 
 _GLOBAL_FILE_DROP_GUARD_JS = """<script>
@@ -196,6 +203,7 @@ def _ensure_update_check() -> None:
 # Background task tracking
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
+_oracle_pause: tuple[str, str, Future[bool]] | None = None
 
 
 _STALE_TASK_TIMEOUT_S = 90
@@ -208,9 +216,17 @@ def _is_task_running(task_name: str) -> bool:
         return bool(t and t.get("running"))
 
 
-def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | None = None):
+def _run_background(
+    task_name: str, fn, on_done_msg: str, on_done: Callable | None = None, *, oracle: bool = False,
+):
     """Run fn in a background thread, tracking status."""
     with _task_lock:
+        if any(
+            task.get("running") and (oracle or task.get("oracle"))
+            for task in _running_tasks.values()
+        ):
+            ui.notify("Finish or cancel the current automation before starting another.", type="warning")
+            return
         existing = _running_tasks.get(task_name)
         if existing and existing.get("running"):
             last_activity = existing.get("last_activity", 0)
@@ -223,6 +239,8 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
             )
 
     status_lines: list[str] = []
+    client = ui.context.client if oracle and on_done else None
+    loop = asyncio.get_running_loop() if client is not None else None
     started_at = time.time()
     log_dir = user_data_dir() / "automation-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -251,21 +269,44 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
 
     def _on_status(msg: str):
         status_lines.append(msg)
-        activity_log.emit("info", msg)
+        activity_log.emit(
+            "warning" if "[CREDENTIALS_REJECTED]" in msg or msg.startswith("REVIEW REQUIRED:") else "info",
+            msg,
+        )
         with _task_lock:
             task = _running_tasks.get(task_name)
             if task:
                 task["last_activity"] = time.time()
 
-    def _worker():
+    def _on_recovery(step: str, exc: Exception) -> bool:
+        global _oracle_pause
+        message = f"{task_name} paused — {step}: {exc}"
+        status_lines.append(message)
+        activity_log.emit("error", message)
+        decision: Future[bool] = Future()
         with _task_lock:
-            _running_tasks[task_name] = {
-                "running": True,
-                "status": status_lines,
-                "last_activity": time.time(),
-            }
+            _oracle_pause = (task_name, step, decision)
         try:
-            result = fn(on_status=_on_status)
+            while not activity_log.is_cancel_requested():
+                try:
+                    retry = decision.result(timeout=0.25)
+                except FutureTimeout:
+                    continue
+                if retry and not activity_log.is_cancel_requested():
+                    _on_status(f"Retry requested: {step}")
+                    return True
+                break
+            return False
+        finally:
+            with _task_lock:
+                _oracle_pause = None
+
+    def _worker():
+        try:
+            if oracle:
+                result = fn(on_status=_on_status, on_recovery=_on_recovery)
+            else:
+                result = fn(on_status=_on_status)
             if activity_log.is_cancel_requested():
                 status_lines.append("Stopped by user")
                 activity_log.emit("info", f"{task_name} stopped by user")
@@ -276,12 +317,25 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
                 activity_log.emit("success", f"{task_name} complete")
                 _write_run_log("complete", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
-            if on_done:
+            if on_done and client is not None and loop is not None:
+                def complete_in_client() -> None:
+                    if client.has_socket_connection:
+                        with client:
+                            on_done(result)
+
+                if not activity_log.is_cancel_requested():
+                    loop.call_soon_threadsafe(complete_in_client)
+            elif on_done and not activity_log.is_cancel_requested():
                 # Schedule UI callback on the main event loop, not from this thread
                 try:
                     ui.timer(0.1, lambda: on_done(result), once=True)
                 except Exception:
                     pass
+        except OracleOperationCancelled:
+            status_lines.append("Stopped by user")
+            activity_log.emit("info", f"{task_name} cancelled")
+            _write_run_log("stopped")
+            activity_log.emit("info", f"Saved run log: {log_path}")
         except Exception as exc:
             status_lines.append(f"Error: {exc}")
             activity_log.emit("error", f"{task_name} failed: {exc}")
@@ -293,17 +347,21 @@ def _run_background(task_name: str, fn, on_done_msg: str, on_done: Callable | No
                 except Exception:
                     pass
         finally:
-            with _task_lock:
-                _running_tasks[task_name] = {"running": False, "status": status_lines}
             activity_log.clear_cancel()
             activity_log.clear_active_task()
+            with _task_lock:
+                _running_tasks[task_name] = {"running": False, "status": status_lines}
 
+    with _task_lock:
+        _running_tasks[task_name] = {
+            "running": True, "oracle": oracle, "status": status_lines, "last_activity": time.time(),
+        }
     ui.notify(f"Started {task_name}...", type="info")
     threading.Thread(target=_worker, daemon=True).start()
 
 
 async def _start_auto_match():
-    """Check for unscanned documents before running auto-match; prompt user if any found."""
+    """Offer scan, skip, or cancel before auto-matching unscanned documents."""
     unscanned = [r for r in svc.get_receipts() if not r.analyzed]
     if not unscanned:
         if await _confirm_vpn("match receipts with OpenAI"):
@@ -352,6 +410,7 @@ async def _start_auto_match():
                     "Scan and matching complete",
                 )
 
+            ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
             ui.button("Skip, match anyway", on_click=_skip).props("flat no-caps")
             ui.button("Scan first, then match", on_click=_scan_first).props(
                 "no-caps unelevated color=primary"
@@ -360,14 +419,10 @@ async def _start_auto_match():
 
 
 async def _confirm_oracle_vpn(action: str) -> bool:
-    return await _confirm_vpn(
-        action,
-        vpn_on=True,
-        details=(
-            "Sign in to Oracle in the browser window, including any two-factor prompt. "
-            "Keep that window open while automation runs."
-        ),
-    )
+    details = "Keep the Oracle browser window open while automation runs."
+    if not svc.get_settings()["oracle_login_saved"]:
+        details = "Sign in to Oracle in the browser window, including any two-factor prompt. " + details
+    return await _confirm_vpn(action, vpn_on=True, details=details)
 
 
 _keychain_notice_clients: set[str] = set()
@@ -412,7 +467,7 @@ def _show_keychain_secure_storage_dialog(client_id: str) -> None:
             """
             <div style="font-size:0.9rem;line-height:1.55;color:#475569">
               <p style="margin:0 0 12px 0">
-                This app stores your <b>OpenAI API key</b> in your system's secure vault
+                This app stores your <b>OpenAI API key and optional Oracle sign-in</b> in your system's secure vault
                 (macOS Keychain, Windows Credential Manager, or similar), not as plain text in a file.
               </p>
               <p style="margin:0 0 12px 0">
@@ -546,13 +601,20 @@ _TERMINAL_JS = """\
     if(jump)jump.classList.toggle('terminal-jump-visible',!window.__termState.stick);
   }
 
-  // Collapse / expand on header click.
-  hdr.addEventListener('click',function(){
-    wrap.classList.toggle('terminal-collapsed');
+  function setCollapsed(collapsed){
+    wrap.classList.toggle('terminal-collapsed',collapsed);
     updateClearance();
-    if(!wrap.classList.contains('terminal-collapsed')&&window.__termState.stick){
+    if(!collapsed&&window.__termState.stick){
       content.scrollTop=content.scrollHeight;
     }
+  }
+  window.__termExpand=function(){
+    window.__termState.stick=true;
+    syncJump();
+    setCollapsed(false);
+  };
+  hdr.addEventListener('click',function(){
+    setCollapsed(!wrap.classList.contains('terminal-collapsed'));
   });
 
   // Pause auto-scroll when the user scrolls up; resume when back at the bottom.
@@ -655,13 +717,34 @@ def _build_terminal():
         )
 
     seen = [count]
+    shown_pause: Future[bool] | None = None
+    recovery_dialog = None
 
     def _poll():
+        nonlocal shown_pause, recovery_dialog
         new_entries, new_count = activity_log.get_entries_since(seen[0])
         state = activity_log.get_state()
         js: list[str] = []
+        with _task_lock:
+            pause = _oracle_pause
+        decision = pause[2] if pause and not pause[2].done() else None
+        if decision is not shown_pause:
+            if recovery_dialog is not None:
+                recovery_dialog.delete()
+                recovery_dialog = None
+            shown_pause = decision
+            if pause and decision is not None:
+                js.append("if(window.__termExpand)window.__termExpand();")
+                recovery_dialog = _show_oracle_recovery(*pause)
 
         if new_entries:
+            for entry in new_entries:
+                if "[CREDENTIALS_REJECTED]" in entry.message:
+                    ui.notify(
+                        "Oracle rejected your saved sign-in. Update your password in Settings, "
+                        "or sign in manually in the browser to continue.",
+                        type="warning", timeout=0, close_button=True,
+                    )
             html_str = _format_terminal_entries(new_entries)
             js.append(
                 'if(window.__termAppend){window.__termAppend(' + json.dumps(html_str) + ');}'
@@ -723,6 +806,27 @@ def _build_terminal():
             ui.run_javascript("\n".join(js))
 
     ui.timer(0.5, _poll)
+
+
+def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
+    def respond(retry: bool) -> None:
+        if not decision.done():
+            decision.set_result(retry)
+        dialog.close()
+
+    with ui.dialog().props('persistent seamless position=top aria-label="Oracle automation paused"') as dialog:
+        with ui.card().classes("w-full max-w-lg gap-3"):
+            ui.label("Oracle automation paused").classes("text-lg font-bold")
+            ui.label(f"{task_name} — {step}").classes("font-semibold")
+            ui.label(
+                "Review the error in the Terminal below. Correct it in Chromium or Settings, "
+                "then choose Try Again to resume, or Cancel Operation to stop."
+            )
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel Operation", on_click=lambda: respond(False)).props("flat no-caps")
+                ui.button("Try Again", on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
+    dialog.open()
+    return dialog
 
 
 def _format_terminal_entries(entries) -> str:
@@ -1729,7 +1833,7 @@ def shared_nav(active: str, report_id: str = ""):
     Returns the drawer element so the header hamburger button can toggle it.
     Quasar's breakpoint prop auto-hides the drawer on narrow viewports.
     """
-    _REPORT_NAV_PAGES = {"documents", "transactions", "matching", "submit"}
+    _REPORT_NAV_PAGES = {"documents", "transactions", "cash", "mileage", "matching", "submit"}
     drawer = ui.left_drawer(value=True, fixed=True, bordered=False).classes(
         ""
     ).props('width=170 :breakpoint=768')
@@ -1743,8 +1847,11 @@ def shared_nav(active: str, report_id: str = ""):
             ("/", "space_dashboard", "Dashboard"),
             ("/documents", "description", "Documents"),
             ("/transactions", "receipt_long", "Transactions"),
+            ("/cash", "payments", "Cash"),
+            ("/mileage", "directions_car", "Mileage"),
             ("/matching", "compare_arrows", "Matching"),
             ("/submit", "send", "Submit"),
+            ("/history", "history", "History"),
         ]
         for href, icon, label in items:
             is_active = label.lower() == active.lower()
@@ -2057,7 +2164,7 @@ def _setup_required_overlay():
                     line-height:1.5;width:100%;margin:12px 0 16px 0">
                   <ul style="margin:0;padding-left:1.2rem">
                     <li style="margin:0 0 6px 0">Matches receipts to lines and fills your Oracle report using your browser.</li>
-                    <li style="margin:0 0 6px 0">Oracle username and password are <b>not</b> stored—you sign in in the browser when needed.</li>
+                    <li style="margin:0 0 6px 0">Optionally save Oracle sign-in in your <b>system keychain</b> in Settings. MFA still happens in the browser.</li>
                     <li style="margin:0 0 6px 0">Your data stays on this computer.</li>
                     <li style="margin:0">OpenAI reads receipt images for matching—do <b>not</b> use with receipts you cannot send to OpenAI.</li>
                   </ul>
@@ -2218,7 +2325,7 @@ def page_frame(active: str, report_id: str = ""):
     _build_terminal()
     if active in _REPORT_PAGES:
         report_header_bar(active.lower(), report_id)
-    if active != "Settings" and not svc.credentials_ready():
+    if active not in {"Settings", "History"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     _launch_splash()
 
@@ -4217,9 +4324,6 @@ def page_transactions(request: Request):
             with ui.element("div").classes("page-hero-actions column-end is-stack"):
                 async def _start_scrape():
                     def _run_after_notice():
-                        def _do_scrape(on_status):
-                            return svc.run_scrape(on_status=on_status)
-
                         def _on_scrape_done(result):
                             if isinstance(result, dict):
                                 scraped = result.get("scraped", 0)
@@ -4269,9 +4373,10 @@ def page_transactions(request: Request):
 
                         _run_background(
                             "Scrape Transactions",
-                            _do_scrape,
+                            svc.run_scrape,
                             "Transaction scrape complete.",
                             on_done=_on_scrape_done,
+                            oracle=True,
                         )
 
                     if await _confirm_oracle_vpn("scrape transactions from Oracle"):
@@ -4895,14 +5000,14 @@ def page_matching(request: Request):
                         ui.notify(f"Approved {count} high-confidence matches", type="positive")
                     else:
                         ui.notify("No new high-confidence matches to approve", type="info")
-                    ui.navigate.to("/matching")
+                    _refresh_approval_state()
 
                 high_count = sum(1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved)
-                if high_count:
-                    ui.button(
-                        f"Accept All High ({high_count})",
-                        on_click=_do_approve_all,
-                    ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
+                approve_all_btn = ui.button(
+                    f"Accept All High ({high_count})",
+                    on_click=_do_approve_all,
+                ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
+                approve_all_btn.set_visibility(high_count > 0)
 
                 ui.button(
                     "Run Auto-Match",
@@ -4941,8 +5046,7 @@ def page_matching(request: Request):
         n_approved = sum(1 for q in queue if q.transaction.approved)
         n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
         n_missing = sum(1 for q in queue if _match_item_missing_receipt(q))
-        reviewed = n_approved
-        progress_pct = int((reviewed / total) * 100) if total else 0
+        approval_updates: dict[str, list[Callable[[bool], None]]] = {}
 
         def _refresh_queue():
             nonlocal queue, total, n_review, n_high, n_approved, n_unmatched, n_missing, all_receipts
@@ -4978,49 +5082,58 @@ def page_matching(request: Request):
                 for q in queue
             )
 
-        with ui.row().classes("items-center gap-4 mb-5"):
-            ui.label(
-                f"{total} transaction{'s' if total != 1 else ''}"
-            ).classes("text-sm font-semibold text-slate-600")
-
-            total_amt = sum(
-                _safe_amount_float(q.transaction.amount) for q in queue
+        @ui.refreshable
+        def _render_summary():
+            high_count = sum(
+                1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved
             )
-            if total_amt:
-                ui.label(f"·  Total: ${total_amt:,.2f}").classes(
-                    "text-sm text-slate-400"
-                )
+            approve_all_btn.set_text(f"Accept All High ({high_count})")
+            approve_all_btn.set_visibility(high_count > 0)
+            with ui.row().classes("items-center gap-4 mb-5"):
+                ui.label(
+                    f"{total} transaction{'s' if total != 1 else ''}"
+                ).classes("text-sm font-semibold text-slate-600")
 
-            if n_approved:
-                ui.html(
-                    f'<span class="confidence-badge badge-high">'
-                    f'{n_approved} approved</span>'
+                total_amt = sum(
+                    _safe_amount_float(q.transaction.amount) for q in queue
                 )
-            if n_high:
-                ui.html(
-                    f'<span style="display:inline-flex;align-items:center;gap:4px;'
-                    f'padding:2px 8px;border-radius:12px;background:#dbeafe;'
-                    f'color:#1d4ed8;font-size:0.7rem;font-weight:600">'
-                    f'{n_high} high</span>'
-                )
-            if n_review:
-                ui.html(
-                    f'<span class="confidence-badge badge-medium">'
-                    f'{n_review} needs review</span>'
-                )
-            if n_unmatched:
-                ui.html(
-                    f'<span class="confidence-badge badge-unmatched">'
-                    f'{n_unmatched} unmatched</span>'
-                )
+                if total_amt:
+                    ui.label(f"·  Total: ${total_amt:,.2f}").classes(
+                        "text-sm text-slate-400"
+                    )
 
-        # --- Progress bar ---
-        with ui.row().classes("items-center gap-3 w-full mb-4"):
-            ui.html(
-                f'<div class="review-progress" style="flex:1">'
-                f'<div class="review-progress-fill" style="width:{progress_pct}%"></div></div>'
-            )
-            ui.label(f"{reviewed}/{total} approved").classes("text-sm font-medium text-slate-500")
+                if n_approved:
+                    ui.html(
+                        f'<span class="confidence-badge badge-high">'
+                        f'{n_approved} approved</span>'
+                    )
+                if n_high:
+                    ui.html(
+                        f'<span style="display:inline-flex;align-items:center;gap:4px;'
+                        f'padding:2px 8px;border-radius:12px;background:#dbeafe;'
+                        f'color:#1d4ed8;font-size:0.7rem;font-weight:600">'
+                        f'{n_high} high</span>'
+                    )
+                if n_review:
+                    ui.html(
+                        f'<span class="confidence-badge badge-medium">'
+                        f'{n_review} needs review</span>'
+                    )
+                if n_unmatched:
+                    ui.html(
+                        f'<span class="confidence-badge badge-unmatched">'
+                        f'{n_unmatched} unmatched</span>'
+                    )
+
+            progress_pct = int((n_approved / total) * 100) if total else 0
+            with ui.row().classes("items-center gap-3 w-full mb-4"):
+                ui.html(
+                    f'<div class="review-progress" style="flex:1">'
+                    f'<div class="review-progress-fill" style="width:{progress_pct}%"></div></div>'
+                )
+                ui.label(f"{n_approved}/{total} approved").classes("text-sm font-medium text-slate-500")
+
+        _render_summary()
 
         # --- Filter chips ---
         filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
@@ -5086,6 +5199,8 @@ def page_matching(request: Request):
 
         def _render_all():
             state["_queue_sig"] = _match_queue_sig()
+            approval_updates.clear()
+            _render_summary.refresh()
             _render_filter_chips()
             layout_container.clear()
             with layout_container:
@@ -5096,6 +5211,31 @@ def page_matching(request: Request):
                 _render_detail()
             show = bool(state.get("selected_lid")) or len(state.get("selected_lids", set())) > 1
             match_detail_drawer.set_value(show)
+
+        def _refresh_approval_state():
+            _refresh_queue()
+            for q in queue:
+                for update in approval_updates.get(q.transaction.line_id, []):
+                    update(q.transaction.approved)
+            _render_summary.refresh()
+            _render_filter_chips()
+            # Acknowledge the saved state so the polling timer doesn't rebuild the preview.
+            state["_queue_sig"] = _match_queue_sig()
+
+        def _accept_match(lid: str):
+            svc.approve_match(lid)
+            _refresh_approval_state()
+            if any(q.transaction.line_id == lid and q.transaction.approved for q in queue):
+                ui.notify("Match accepted", type="positive")
+            else:
+                _render_all()
+                ui.notify("Could not accept match: no matched receipt is available", type="negative")
+
+        def _reject_match(lid: str):
+            svc.reject_match(lid)
+            _refresh_queue()
+            _render_all()
+            ui.notify("Match rejected", type="warning")
 
         def _live_match_update():
             old_sig = state.get("_queue_sig")
@@ -5235,8 +5375,7 @@ def page_matching(request: Request):
                 ui.notify(f"Approved {count} selected match{'es' if count != 1 else ''}", type="positive")
             else:
                 ui.notify("No selected items have a receipt to approve", type="info")
-            _refresh_queue()
-            _render_all()
+            _refresh_approval_state()
 
         def _do_bulk_unapprove_selected():
             sel = list(state["selected_lids"])
@@ -5248,8 +5387,7 @@ def page_matching(request: Request):
                 ui.notify(f"Unapproved {count} selected item{'s' if count != 1 else ''}", type="positive")
             else:
                 ui.notify("No selected items were approved", type="info")
-            _refresh_queue()
-            _render_all()
+            _refresh_approval_state()
 
         def _do_bulk_reject_selected():
             sel = list(state["selected_lids"])
@@ -5446,11 +5584,12 @@ def page_matching(request: Request):
                             "color:var(--text-muted);font-size:0.78rem"
                         ):
                             if item.receipt:
-                                if t.approved:
-                                    ui.html(
-                                        '<span class="material-icons" style="font-size:0.9rem;color:#16a34a;'
-                                        'vertical-align:middle;margin-right:3px">verified</span>'
-                                    )
+                                approved_icon = ui.icon("verified").style(
+                                    "font-size:0.9rem;color:#16a34a;"
+                                    "vertical-align:middle;margin-right:3px"
+                                ).tooltip("Accepted")
+                                approved_icon.set_visibility(t.approved)
+                                approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
                                 ui.label(item.receipt.vendor or item.receipt.filename)
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
@@ -5584,13 +5723,9 @@ def page_matching(request: Request):
                         ui.label(t.date).classes("text-sm text-slate-500")
                     with ui.row().classes("items-center gap-2 mt-3"):
                         ui.html(_badge_html(t.match_status, t.match_confidence))
-                        if t.approved:
-                            ui.html(
-                                '<span style="display:inline-flex;align-items:center;gap:3px;'
-                                'color:#15803d;font-size:0.75rem;font-weight:600">'
-                                '<span class="material-icons" style="font-size:0.95rem">verified</span>'
-                                'Approved</span>'
-                            )
+                        approval_status = ui.label().classes("text-xs font-semibold").props(
+                            'role=status aria-live=polite'
+                        )
                         if t.expense_type:
                             ui.html(
                                 f'<span class="confidence-badge" style="background:#f0f9ff;color:#0369a1">'
@@ -5688,19 +5823,11 @@ def page_matching(request: Request):
                 with ui.element("div").classes("detail-panel-actions"):
                     lid = t.line_id
 
-                    def _accept(lid=lid):
-                        svc.approve_match(lid)
-                        ui.notify("Match approved", type="positive")
-                        _advance_selection(lid)
-
-                    def _reject(lid=lid):
-                        svc.reject_match(lid)
-                        ui.notify("Match rejected", type="warning")
-                        url = f"/matching?report={report_filter_id}" if report_filter_id else "/matching"
-                        ui.navigate.to(url)
-
                     def _manual_pick(lid=lid):
-                        _open_manual_pick_dialog(lid, all_receipts, lambda: ui.navigate.to("/matching"))
+                        def _on_picked():
+                            _refresh_queue()
+                            _render_all()
+                        _open_manual_pick_dialog(lid, all_receipts, _on_picked)
 
                     async def _rescan_single(lid=lid):
                         if not await _confirm_vpn("match this transaction with OpenAI"):
@@ -5724,12 +5851,36 @@ def page_matching(request: Request):
 
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         if item.receipt:
-                            ui.button("Accept", icon="check", on_click=_accept).props(
-                                "color=positive no-caps unelevated size=sm"
+                            accept_btn = ui.button(
+                                "Accept", icon="check", on_click=lambda: _accept_match(lid),
+                            ).props(
+                                "color=positive no-caps outline size=sm"
                             ).classes("action-btn")
-                            ui.button("Reject", icon="close", on_click=_reject).props(
-                                "color=negative no-caps unelevated size=sm"
+                            ui.button(
+                                "Reject", icon="close", on_click=lambda: _reject_match(lid),
+                            ).props(
+                                "color=negative no-caps outline size=sm"
                             ).classes("action-btn")
+
+                            def _update_approval(approved: bool):
+                                accept_btn.set_text("Accepted" if approved else "Accept")
+                                accept_btn.props(remove="outline unelevated")
+                                accept_btn.props("unelevated" if approved else "outline")
+                                accept_btn.props(f'aria-pressed={str(approved).lower()}')
+                                accept_btn.set_enabled(not approved)
+                                approval_status.set_text("Accepted" if approved else "Not yet accepted")
+                                approval_status.style(
+                                    "color:var(--q-positive)" if approved else "color:var(--text-muted)"
+                                )
+
+                            _update_approval(t.approved)
+                            approval_updates.setdefault(lid, []).append(_update_approval)
+                        elif t.match_reason == "Rejected by user.":
+                            approval_status.set_text("Rejected")
+                            approval_status.style("color:var(--q-negative)")
+                            ui.button("Rejected", icon="close").props(
+                                'color=negative no-caps unelevated size=sm aria-pressed=true'
+                            ).classes("action-btn").disable()
 
                         if not item.receipt and not is_missing:
                             ui.button(
@@ -5767,19 +5918,6 @@ def page_matching(request: Request):
 
         match_detail_drawer.on_value_change(_on_match_drawer_value)
 
-        def _advance_selection(current_lid: str):
-            """After approving, move selection to next unreviewed item."""
-            items = _filtered_queue()
-            current_idx = None
-            for i, q in enumerate(items):
-                if q.transaction.line_id == current_lid:
-                    current_idx = i
-                    break
-            if current_idx is not None and current_idx + 1 < len(items):
-                state["selected_lid"] = items[current_idx + 1].transaction.line_id
-            url = f"/matching?report={report_filter_id}" if report_filter_id else "/matching"
-            ui.navigate.to(url)
-
         _render_all()
         ui.timer(1.0, _live_match_update)
 
@@ -5800,14 +5938,10 @@ def page_matching(request: Request):
                 return
 
             if key == "a" and item.receipt:
-                svc.approve_match(item.transaction.line_id)
-                ui.notify("Match approved", type="positive")
-                _advance_selection(item.transaction.line_id)
-            elif key == "r":
-                svc.reject_match(item.transaction.line_id)
-                ui.notify("Match rejected", type="warning")
-                url = f"/matching?report={report_filter_id}" if report_filter_id else "/matching"
-                ui.navigate.to(url)
+                if not item.transaction.approved:
+                    _accept_match(item.transaction.line_id)
+            elif key == "r" and item.receipt:
+                _reject_match(item.transaction.line_id)
             elif e.key.arrow_down or key == "j":
                 items = _filtered_queue()
                 for i, q in enumerate(items):
@@ -5900,7 +6034,8 @@ def page_classification():
         ui.html(
             '<div class="section-subtitle">'
             "Define the Expense Type to use whenever a merchant name matches exactly. "
-            "New merchants are added automatically and classified by the LLM."
+            "Use AI pick to choose and save the best dropdown option for a merchant, "
+            "or select an expense type manually."
             "</div>"
         )
 
@@ -5911,17 +6046,97 @@ def page_classification():
 
         sort_state = {"col": "merchant_key", "asc": True}
         search_state = {"term": ""}
+        pending: set[str] = set()
+        bulk_running = False
 
         def _on_search(e):
             search_state["term"] = e.value or ""
             _build_table()
 
-        ui.input(
-            placeholder="Search merchants or expense types...",
-            on_change=_on_search,
-        ).props("dense outlined clearable").classes("classify-search").style("width:100%;max-width:480px")
+        with ui.row().classes("items-center gap-3 w-full classify-search"):
+            ui.input(
+                placeholder="Search merchants or expense types...",
+                on_change=_on_search,
+            ).props("dense outlined clearable").style("width:100%;max-width:480px")
+            bulk_button = ui.button(
+                "AI pick all", icon="auto_awesome", on_click=lambda: _choose_all_with_ai(),
+            ).props("no-caps unelevated")
+            bulk_button.tooltip(
+                "Choose and save an expense type for every merchant, including existing "
+                "selections and merchants hidden by search."
+            )
+        bulk_progress = ui.label().classes("text-sm text-slate-500 mb-3")
 
         table_container = ui.element("div")
+        client = ui.context.client
+
+        async def _choose_with_ai(merchant_key: str, *, notify_result: bool = True) -> bool:
+            if merchant_key in pending or (bulk_running and notify_result):
+                return False
+            pending.add(merchant_key)
+            with client:
+                _build_table()
+                try:
+                    choice = await run.io_bound(svc.suggest_vendor_classification, merchant_key)
+                    if choice not in get_expense_type_options():
+                        raise ValueError("Expense type options changed. No expense type was changed; try again.")
+                    svc.set_vendor_classification(merchant_key, choice)
+                    activity_log.emit("success", f"AI pick: {merchant_key} -> {choice}")
+                    if notify_result:
+                        ui.notify(f"AI picked {choice} for {merchant_key}", type="positive")
+                    return True
+                except Exception as exc:
+                    activity_log.emit("error", f"AI pick failed for {merchant_key}: {exc}")
+                    if notify_result:
+                        ui.notify(f"AI pick failed: {exc}", type="negative")
+                        if _is_llm_connection_error(exc):
+                            _open_llm_connection_dialog(str(exc))
+                    return False
+                finally:
+                    pending.discard(merchant_key)
+                    _build_table()
+
+        async def _confirm_ai_pick(merchant_key: str):
+            if await _confirm_vpn(f"pick an expense type for {merchant_key} with OpenAI"):
+                await _choose_with_ai(merchant_key)
+
+        async def _choose_all_with_ai():
+            nonlocal bulk_running
+            if bulk_running or pending:
+                return
+            if not await _confirm_vpn("pick expense types for all merchants with OpenAI"):
+                return
+            if bulk_running or pending:
+                return
+            targets = svc.get_vendor_classifications()
+            bulk_running = True
+            updated = 0
+            failed = 0
+            with client:
+                try:
+                    _build_table()
+                    for index, vendor in enumerate(targets, start=1):
+                        merchant_key = vendor["merchant_key"]
+                        bulk_progress.set_text(
+                            f"AI pick all: {index}/{len(targets)} - {merchant_key}"
+                        )
+                        if await _choose_with_ai(merchant_key, notify_result=False):
+                            updated += 1
+                        else:
+                            failed += 1
+                    summary = (
+                        f"AI pick all: {len(targets)}/{len(targets)} processed; "
+                        f"{updated} updated, {failed} failed."
+                    )
+                    bulk_progress.set_text(summary)
+                    activity_log.emit("warning" if failed else "success", summary)
+                    ui.notify(
+                        summary + (" Failed merchants kept their previous types; see Terminal for details." if failed else ""),
+                        type="warning" if failed else "positive",
+                    )
+                finally:
+                    bulk_running = False
+                    _build_table()
 
         def _filtered_sorted() -> list[dict[str, str]]:
             fresh = svc.get_vendor_classifications()
@@ -5937,6 +6152,14 @@ def page_classification():
             return fresh
 
         def _build_table():
+            if bulk_running or pending:
+                bulk_button.disable()
+            else:
+                bulk_button.enable()
+            if bulk_running:
+                bulk_button.props("loading")
+            else:
+                bulk_button.props(remove="loading")
             table_container.clear()
             rows = _filtered_sorted()
             col = sort_state["col"]
@@ -5960,14 +6183,28 @@ def page_classification():
                         opts = get_expense_type_options()
                         with ui.element("div").classes("classify-row"):
                             ui.label(mk).classes("classify-merchant")
-                            ui.select(
-                                options=opts,
-                                value=current_type if current_type in opts else None,
-                                on_change=lambda e, key=mk: (
-                                    svc.set_vendor_classification(key, e.value),
-                                    ui.notify(f"Set {key} \u2192 {e.value}", type="positive"),
-                                ),
-                            ).props("dense outlined hide-bottom-space").style("width:100%")
+                            with ui.row().classes("items-center no-wrap gap-2").style("min-width:0"):
+                                select = ui.select(
+                                    options=opts,
+                                    value=current_type if current_type in opts else None,
+                                    on_change=lambda e, key=mk: (
+                                        svc.set_vendor_classification(key, e.value),
+                                        ui.notify(f"Set {key} \u2192 {e.value}", type="positive"),
+                                    ),
+                                ).props("dense outlined hide-bottom-space").style("flex:1;min-width:0")
+                                button = ui.button(
+                                    "AI pick", icon="auto_awesome",
+                                    on_click=lambda key=mk: _confirm_ai_pick(key),
+                                ).props("dense flat no-caps").style("flex-shrink:0")
+                                button.tooltip(
+                                    "Send this merchant name and dropdown options to OpenAI, "
+                                    "then save the best expense type."
+                                )
+                                if bulk_running or mk in pending:
+                                    select.disable()
+                                    button.disable()
+                                if mk in pending:
+                                    button.props("loading")
 
         def _toggle_sort(col: str):
             if sort_state["col"] == col:
@@ -6002,6 +6239,34 @@ def _matching_missing_url(report_id: str, line_id: str = "") -> str:
     if line_id:
         url += f"&line={line_id}"
     return url
+
+
+@ui.page("/history")
+def page_history(request: Request):
+    page_frame("History")
+    try:
+        svc.preserve_pending_history()
+    except (ValueError, OSError) as exc:
+        ui.label(f"Could not recover report history: {exc}").classes("text-red-600")
+        return
+    history_screen(
+        svc.history, (request.query_params.get("submission") or "").strip(),
+        _open_receipt_viewer,
+    )
+
+
+@ui.page("/cash")
+def page_cash(request: Request):
+    report_id = (request.query_params.get("report") or "").strip()
+    page_frame("Cash", report_id)
+    manual_expense_screen("cash", report_id, svc, manual_expenses)
+
+
+@ui.page("/mileage")
+def page_mileage(request: Request):
+    report_id = (request.query_params.get("report") or "").strip()
+    page_frame("Mileage", report_id)
+    manual_expense_screen("mileage", report_id, svc, manual_expenses)
 
 
 @ui.page("/submit")
@@ -6045,6 +6310,7 @@ def page_submit(request: Request):
         r = svc.get_report_readiness(g.id)
         created = g.created_at[:10] if len(g.created_at) >= 10 else g.created_at
         pending_sub = svc.get_pending_submission(g.id)
+        report_manual_drafts(manual_expenses, g.id)
 
         # ---- Incomplete submission banner ----
         if pending_sub:
@@ -6257,7 +6523,49 @@ def page_submit(request: Request):
                     "and permanently deleted after 5 days."
                 ).classes("text-xs text-slate-400").style("max-width:340px")
 
-        async def _do_submit(report_id: str, report_name: str):
+        async def _do_submit(
+            report_id: str, report_name: str, *, manual_acknowledged: bool = False,
+            include_cash: bool = False, include_mileage: bool = False,
+        ):
+            if not manual_acknowledged:
+                try:
+                    has_manual = any(row.report_id == report_id for row in manual_expenses.list())
+                except (ValueError, OSError) as exc:
+                    ui.notify(f"Manual drafts could not be checked: {exc}", type="negative")
+                    has_manual = True
+                if has_manual:
+                    with ui.dialog() as dlg, ui.card().style("max-width:500px"):
+                        ui.label("Include cash or mileage?").classes("text-lg font-semibold")
+                        ui.label(
+                            "Optional: add this report's assigned drafts at Oracle Step 4. "
+                            "Unchecked types are not added. Oracle calculates mileage reimbursement. "
+                            "Failed optional entries are removed where cleanup can be verified; "
+                            "credit-card processing continues. Always review the open Oracle report."
+                        )
+                        cash_option = ui.checkbox("Include cash expenses", value=False)
+                        mileage_option = ui.checkbox("Include mileage expenses", value=False)
+
+                        async def _credit_cards_only():
+                            dlg.close()
+                            await _do_submit(report_id, report_name, manual_acknowledged=True)
+
+                        async def _include_selected():
+                            dlg.close()
+                            await _do_submit(
+                                report_id, report_name, manual_acknowledged=True,
+                                include_cash=cash_option.value, include_mileage=mileage_option.value,
+                            )
+
+                        with ui.row().classes("justify-end w-full"):
+                            ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
+                            ui.button("Submit credit-card items only", on_click=_credit_cards_only).props(
+                                "unelevated no-caps"
+                            )
+                            ui.button("Include selected expenses", on_click=_include_selected).props(
+                                "unelevated no-caps"
+                            )
+                    dlg.open()
+                    return
             if not await _confirm_oracle_vpn("create the expense report in Oracle"):
                 return
             result = svc.prepare_report_for_submission(report_id)
@@ -6282,9 +6590,14 @@ def page_submit(request: Request):
                 type="positive",
                 timeout=6000,
             )
-            _trigger_submission_automation(report_id, report_name)
+            _trigger_submission_automation(
+                report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
+            )
 
-        def _trigger_submission_automation(report_id: str, report_name: str):
+        def _trigger_submission_automation(
+            report_id: str, report_name: str, *, include_cash: bool = False,
+            include_mileage: bool = False,
+        ):
             activity_log.emit("step", f"Submitting report: {report_name}")
             ui.notify(
                 "Browser automation triggered. The Chromium browser will open and "
@@ -6293,13 +6606,31 @@ def page_submit(request: Request):
                 timeout=8000,
             )
 
-            def _do_submission(on_status):
-                return svc.run_submission(report_id, on_status=on_status)
+            def _do_submission(on_status, on_recovery):
+                result = svc.run_submission(
+                    report_id, on_status=on_status, on_recovery=on_recovery,
+                    include_cash=include_cash, include_mileage=include_mileage,
+                )
+                manual = result.get("manual_expenses", {})
+                for warning in manual.get("warnings", []):
+                    on_status(f"REVIEW REQUIRED: {warning}")
+                return result
+
+            def _submission_done(result):
+                warnings = result.get("manual_expenses", {}).get("warnings", [])
+                if warnings:
+                    ui.notify(
+                        f"Review required: {len(warnings)} cash/mileage warning(s). "
+                        "See the activity log and review Oracle before submitting. Local drafts are retained.",
+                        type="warning", timeout=15000,
+                    )
 
             _run_background(
                 "Report Submission",
                 _do_submission,
-                f"Report '{report_name}' submission complete.",
+                f"Report '{report_name}' prepared in Oracle. Review and submit it there.",
+                on_done=_submission_done,
+                oracle=True,
             )
 
         def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
@@ -6322,6 +6653,10 @@ def page_submit(request: Request):
                         @ui.refreshable
                         def _outcome_bullets():
                             ui.label(
+                                "• A permanent read-only copy of expenses and receipts "
+                                "will be saved in History"
+                            ).classes("text-xs text-amber-700")
+                            ui.label(
                                 f"• {n_lines} transaction(s) will be removed from this view"
                             ).classes("text-xs text-amber-700")
                             if keep_docs["value"]:
@@ -6330,15 +6665,16 @@ def page_submit(request: Request):
                                     "for other expenses"
                                 ).classes("text-xs text-amber-700")
                                 ui.label(
-                                    "• Only the transactions are permanently deleted after "
-                                    "5 days (documents preserved)"
+                                    "• Active transactions are cleaned up after 5 days; "
+                                    "History and receipt documents are preserved"
                                 ).classes("text-xs text-amber-700")
                             else:
                                 ui.label("• Attached receipt images / documents will be hidden").classes(
                                     "text-xs text-amber-700"
                                 )
                                 ui.label(
-                                    "• All data will be permanently deleted after 5 days"
+                                    "• Active data is cleaned up after 5 days; "
+                                    "the History copy is preserved"
                                 ).classes("text-xs text-amber-700")
 
                         _outcome_bullets()
@@ -6360,9 +6696,13 @@ def page_submit(request: Request):
                     ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
 
                     def _do_mark():
-                        result = svc.mark_report_submitted(
-                            report_id, keep_documents=keep_docs["value"]
-                        )
+                        try:
+                            result = svc.mark_report_submitted(
+                                report_id, keep_documents=keep_docs["value"]
+                            )
+                        except (ValueError, OSError) as exc:
+                            ui.notify(f"Could not preserve report history: {exc}", type="negative")
+                            return
                         dlg.close()
                         if "error" in result:
                             ui.notify(f"Failed: {result['error']}", type="negative")
@@ -6370,7 +6710,7 @@ def page_submit(request: Request):
                             n = result.get("line_count", 0)
                             msg = (
                                 f"'{report_name}' marked as submitted — {n} transaction(s) "
-                                f"scheduled for deletion in 5 days."
+                                f"saved in History. Active data will be cleaned up in 5 days."
                             )
                             if result.get("documents_kept"):
                                 msg += " Receipt documents will be kept."
@@ -6500,22 +6840,61 @@ def page_settings():
             nav_label_input.style("pointer-events:auto")
 
             ui.label(
-                "Oracle username and password are never saved. You sign in manually in the "
-                "browser whenever scraping or submission opens Chromium."
+                "Optional saved sign-in: stored only in your system keychain, never in settings files. "
+                "Used once per browser launch on the saved HTTPS portal only. "
+                "Complete MFA or redirected SSO manually in the browser."
             ).classes("text-xs text-slate-500 mt-2")
+            if keychain_credentials.is_keychain_access_gated():
+                ui.button(
+                    "Enable secure storage", icon="vpn_key",
+                    on_click=lambda: _show_keychain_secure_storage_dialog(str(ui.context.client.id)),
+                ).props("flat no-caps")
+            if current["oracle_login_error"]:
+                ui.label(current["oracle_login_error"]).classes("text-sm text-red-600")
+            if current["oracle_login_rejected"]:
+                ui.label(
+                    "Oracle rejected the saved sign-in. Enter your current password below "
+                    "to re-enable automatic login."
+                ).classes("text-sm text-red-600")
+            elif current["oracle_login_saved"]:
+                ui.label("Oracle sign-in saved in the system keychain.").classes("text-sm text-green-700")
+            oracle_username_input = ui.input(
+                label="Oracle username (optional)", value=current["oracle_username"],
+            ).classes("w-full mt-3").props("outlined dense")
+            oracle_password_input = ui.input(
+                label="Replace Oracle password" if current["oracle_login_saved"] else "Oracle password",
+                password=True, password_toggle_button=True,
+                placeholder="Leave blank to keep saved password" if current["oracle_login_saved"] else "",
+            ).classes("w-full mt-3").props('outlined dense autocomplete="new-password"')
+
+            def _forget_oracle():
+                error = keychain_credentials.delete_oracle_credentials()
+                if error:
+                    ui.notify(error, type="negative", timeout=8000)
+                    return
+                oracle_password_input.value = ""
+                ui.notify("Saved Oracle sign-in removed", type="positive")
+                ui.navigate.to("/settings")
+
+            if current["oracle_login_saved"]:
+                ui.button("Forget saved sign-in", on_click=_forget_oracle).props("flat no-caps color=negative")
 
         def _save():
             warnings = svc.save_settings(
                 oracle_url=oracle_url_input.value,
-                approver=approver_input.value,
+                approver=approver_input.value or "",
                 openai_key=openai_key_input.value or None,
                 openai_model=openai_model_input.value,
                 nav_menu_label=nav_label_input.value,
+                oracle_username=oracle_username_input.value or "",
+                oracle_password=oracle_password_input.value or None,
             )
+            oracle_password_input.value = ""
             if warnings:
                 for w in warnings:
                     ui.notify(w, type="warning", timeout=8000)
-            ui.notify("Settings saved", type="positive")
+            else:
+                ui.notify("Settings saved", type="positive")
             # Reload the settings page so the API key status indicator updates
             ui.timer(0.5, lambda: ui.navigate.to("/settings"), once=True)
 
@@ -6534,7 +6913,7 @@ def page_settings():
                 )
             ui.label(
                 "Delete all documents, transactions, matches, settings, and "
-                "cached data. Your OpenAI API key will also be removed from "
+                "cached data. Your OpenAI API key and saved Oracle sign-in will also be removed from "
                 "the system keychain. This cannot be undone."
             ).classes("text-xs text-slate-500 mb-4")
 
@@ -6605,8 +6984,9 @@ def page_settings():
             else:
                 ui.label(
                     "These reports have been marked as submitted. They will be "
-                    "permanently deleted when the countdown expires. You can "
-                    "restore them before that."
+                    "removed from active storage when the countdown expires; "
+                    "read-only History copies are retained. You can restore the "
+                    "active reports before that without changing History."
                 ).classes("text-xs text-slate-500 mb-4")
 
                 pending_container = ui.column().classes("w-full gap-3")

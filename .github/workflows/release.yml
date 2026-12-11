@@ -1,17 +1,41 @@
 # Build macOS + Windows installers and publish as a GitHub Release.
-# Triggered by pushing a version tag: git tag v1.0.0 && git push --tags
+# Triggered by version tags or version release commits on main.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths:
+      - VERSION
+      - .github/workflows/release.yml
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  release-info:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release v')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read release version
+        id: version
+        shell: bash
+        run: |
+          tag="v$(cat VERSION)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION ($tag)." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build-macos:
+    needs: release-info
     runs-on: macos-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,17 +45,18 @@ jobs:
         run: brew install create-dmg
       - name: Build app and disk image
         run: ./packaging/build_macos.sh
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
+      - name: Add stable download filename
+        run: cp "dist/Expense.Automator.$(cat VERSION).dmg" "dist/Expense.Automator.dmg"
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@v4
         with:
-          files: dist/Expense.Automator.*.dmg
-          make_latest: true
-          body: ${{ github.event.head_commit.message }}
+          name: release-macos
+          path: dist/Expense.Automator*.dmg
+          if-no-files-found: error
 
   build-windows:
+    needs: release-info
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,9 +68,38 @@ jobs:
         run: choco install innosetup -y --no-progress
       - name: Build installer
         run: iscc packaging\ExpenseAutomator.iss
-      - name: Upload to release
+      - name: Add stable download filename
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          Copy-Item "dist\ExpenseAutomator_Setup_$version.exe" "dist\ExpenseAutomator_Setup.exe"
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/ExpenseAutomator_Setup*.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [release-info, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: installers
+      - name: Publish both installers
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/ExpenseAutomator_Setup_*.exe
+          tag_name: ${{ needs.release-info.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            installers/release-macos/Expense.Automator.*.dmg
+            installers/release-macos/Expense.Automator.dmg
+            installers/release-windows/ExpenseAutomator_Setup_*.exe
+            installers/release-windows/ExpenseAutomator_Setup.exe
+          fail_on_unmatched_files: true
           make_latest: true
           body: ${{ github.event.head_commit.message }}

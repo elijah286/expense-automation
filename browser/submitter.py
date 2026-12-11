@@ -5,9 +5,10 @@ Extends TransactionScraper with the full submission workflow:
 Step 1  General Information (template, purpose, approver)
 Step 2  Select credit-card transactions belonging to this report
 Step 3  Set expense types per line
-Step 4–5  Click Next (no user action required)
+Step 4  Optionally enter cash and mileage expenses
+Step 5  Click Next (no user action required)
 Step 6  Attach receipt files
-Final   Submit the report
+Final   Leave the report open for the user to review and submit
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ from typing import Any
 
 from playwright.sync_api import Frame
 
+from browser.reliability import OracleOperationCancelled
 from browser.scraper import TransactionScraper, _blob_shows_wizard_step
+from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -47,6 +50,7 @@ class SubmissionPayload:
     report_name: str
     approver: str
     lines: list[SubmissionLine] = field(default_factory=list)
+    manual_lines: list[ManualSubmissionLine] = field(default_factory=list)
 
 
 class ReportSubmitter(TransactionScraper):
@@ -2842,6 +2846,8 @@ class ReportSubmitter(TransactionScraper):
 
         frame0, rows0 = _extract_step6_rows_with_frame(wait_timeout_s=30.0)
         if not rows0 or not frame0:
+            if self._on_recovery:
+                raise RuntimeError("Could not find the Oracle expense lines table for attachments.")
             self.set_status("Step 6: could not find expense lines table — skipping attachments.")
             return 0
 
@@ -2957,30 +2963,23 @@ class ReportSubmitter(TransactionScraper):
                 # or reset to the first page after Oracle's partial refresh).
                 pre_attach_count = _count_attached_matches(current_rows, entry)
                 staged = self._stage_attachment_file(f"s6_{attached}", entry.path)
-                if not staged:
-                    self.set_status(f"Step 6: failed to stage file for '{entry.merchant}'")
-                    entry.used = True
-                    return "progress"
-
                 try:
+                    if not staged:
+                        raise RuntimeError("Could not prepare the receipt file for upload.")
                     self.set_status(f"Step 6: clicking attach for '{entry.merchant}'…")
                     clicked = target_frame.evaluate(
                         self._CLICK_ATTACH_PLUS_JS,
                         [row["tableIndex"], row["bodyRowIndex"]],
                     )
                     if not clicked:
-                        self.set_status(f"Step 6: could not click attach icon for '{entry.merchant}'")
-                        entry.used = True
-                        return "progress"
+                        raise RuntimeError("Could not click the attach icon.")
                     # Never target this visual row again, regardless of how the
                     # post-upload indicator renders.
                     attached_row_keys.add(_row_key(row))
                     self._wait_for_oracle_page_stable(timeout_s=12.0, settle_ms=600)
 
                     if not self._wait_for_add_attachment_modal(timeout_s=15.0):
-                        self.set_status(f"Step 6: attach modal did not appear for '{entry.merchant}'")
-                        entry.used = True
-                        return "progress"
+                        raise RuntimeError("The add attachment dialog did not open.")
 
                     if self._complete_attachment_upload(staged):
                         self._wait_for_oracle_page_stable(settle_ms=600)
@@ -2994,17 +2993,31 @@ class ReportSubmitter(TransactionScraper):
                                 f"({attached}/{len(receipt_pool)})"
                             )
                         else:
-                            entry.used = True
-                            self.set_status(
-                                f"Step 6: upload completed but could not verify row for line {entry.line_id}; "
-                                f"before={pre_attach_count}, after={post_attach_count}."
-                            )
+                            raise RuntimeError(f"Could not verify the upload for line {entry.line_id}.")
                     else:
-                        entry.used = True
-                        self.set_status(f"Step 6: upload failed for '{entry.merchant}'")
+                        raise RuntimeError("Oracle did not confirm the receipt upload.")
                 except Exception as exc:
+                    if self._on_recovery:
+                        def verify_manual_attachment() -> None:
+                            _, visible = _extract_step6_rows_with_frame(wait_timeout_s=2.0)
+                            if not (
+                                _count_attached_matches(visible, entry) > pre_attach_count
+                                or _target_row_is_attached(visible, row, entry)
+                            ):
+                                raise RuntimeError(
+                                    "Finish attaching the receipt in Chromium and return to the expense row "
+                                    "before retrying. The app will not upload a possible duplicate."
+                                )
+
+                        self._request_recovery(
+                            f"Attachments: {entry.merchant}",
+                            RuntimeError(f"{exc} Verify or finish attaching this receipt in Chromium before retrying."),
+                        )
+                        self._oracle_checkpoint("Verify receipt in Oracle", verify_manual_attachment)
+                        attached += 1
+                    else:
+                        self.set_status(f"Step 6: error attaching '{entry.merchant}': {exc}")
                     entry.used = True
-                    self.set_status(f"Step 6: error attaching '{entry.merchant}': {exc}")
                 return "progress"
 
             return "none"
@@ -3026,6 +3039,8 @@ class ReportSubmitter(TransactionScraper):
             if outcome == "progress":
                 continue
             if outcome == "unavailable":
+                if self._on_recovery:
+                    raise RuntimeError("Oracle expense table became unavailable while attaching receipts.")
                 self.set_status("Step 6: table became unavailable while attaching receipts.")
                 break
 
@@ -3034,6 +3049,8 @@ class ReportSubmitter(TransactionScraper):
                 break
             self.set_status("Step 6: advancing to next page of expense lines…")
             if not self.click_expense_table_pagination_next_in_any_frame():
+                if self._on_recovery:
+                    raise RuntimeError("Could not advance to the next page of Oracle expense lines.")
                 break
             # Row keys are per-page (bodyRowIndex repeats across pages), so
             # forget them when the visible page changes.
@@ -3133,6 +3150,15 @@ class ReportSubmitter(TransactionScraper):
         caller can retry from the detected step.
         """
         assert self.browser_page is not None
+        if start_from_step > 4 and payload.manual_lines and "manual_expenses" not in summary:
+            warning = (
+                "Resumed beyond Step 4; optional cash/mileage entries were not verified. "
+                "Review Cash and Other Expenses in Oracle before submitting."
+            )
+            summary["manual_expenses"] = {
+                "entered": [], "warnings": [warning], "oracle_amounts": {},
+            }
+            self.set_status(warning)
 
         # --- Step 1: General Information ---
         if start_from_step <= 1:
@@ -3152,27 +3178,8 @@ class ReportSubmitter(TransactionScraper):
                 raise RuntimeError("Could not locate Purpose field.")
             self.browser_page.wait_for_timeout(800)
 
-            self.set_status(f"Setting approver: {payload.approver}")
-            if not self.fill_approver_in_any_frame(payload.approver):
-                raise RuntimeError("Could not locate Approver field.")
-            self._wait_for_oracle_page_stable()
-
-            self.set_status("Saving General Information…")
-            if not self.click_save_button_wizard_in_any_frame():
-                self._wait_for_oracle_page_stable(timeout_s=8.0)
-                if not self.click_save_button_wizard_in_any_frame():
-                    raise RuntimeError(
-                        "Could not click Save on General Information."
-                    )
-            self._wait_for_oracle_page_stable()
-
-            self.set_status("Clicking Next to Step 2…")
-            if not self.wait_for_wizard_next_enabled_and_click(
-                self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=1,
-            ):
-                raise RuntimeError(
-                    "Next button did not become enabled after Save."
-                )
+            self._set_oracle_approver(payload.approver)
+            self._oracle_checkpoint("General Information: save and continue", self._save_and_advance_step1)
 
         # --- Step 2: Select credit card transactions ---
         if start_from_step <= 2:
@@ -3225,13 +3232,20 @@ class ReportSubmitter(TransactionScraper):
                 )
                 self.browser_page.wait_for_timeout(400)
 
-            self.set_status("Clicking Next to Step 3…")
-            if not self.wait_for_wizard_next_enabled_and_click(
-                self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=2,
-            ):
-                raise RuntimeError(
-                    "Could not advance from Step 2 to Step 3."
-                )
+            def advance_to_business_expenses() -> None:
+                if self._wizard_any_frame_on_step(3):
+                    return
+                self.set_status("Clicking Next to Step 3…")
+                if not self.wait_for_wizard_next_enabled_and_click(
+                    self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=2,
+                ):
+                    raise RuntimeError("Could not advance from Step 2 to Step 3.")
+                if self._on_recovery:
+                    self._wait_for_oracle_page_stable()
+                    self._check_oracle_validation()
+                    self._wait_for_step3_business_expenses(timeout_ms=20_000)
+
+            self._oracle_checkpoint("Credit Card Transactions: continue", advance_to_business_expenses)
 
         # --- Step 3: Expense types ---
         if start_from_step <= 3:
@@ -3251,19 +3265,65 @@ class ReportSubmitter(TransactionScraper):
                 )
 
             # Advance 3 → 4 with validation error recovery
-            self._step3_advance_with_error_recovery(payload.lines)
-            self._wait_for_oracle_page_stable()
+            def advance_to_cash_expenses() -> None:
+                if self._wizard_any_frame_on_step(4):
+                    return
+                self._step3_advance_with_error_recovery(payload.lines)
+                self._wait_for_oracle_page_stable()
+
+            self._oracle_checkpoint("Business Expenses: continue", advance_to_cash_expenses)
 
         # --- Step 4 → 5 transition ---
         if start_from_step <= 4:
             self._wait_for_oracle_page_stable()
-            self.set_status("Clicking Next through Step 5…")
-            if not self.wait_for_wizard_next_enabled_and_click(
-                self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=4,
-            ):
-                raise RuntimeError(
-                    "Could not advance from Step 4 to Step 5."
+            manual_entry = None
+            if payload.manual_lines:
+                manual_entry = OracleManualEntry(
+                    self.browser_page,
+                    settle=self._wait_for_oracle_page_stable,
+                    save=lambda: self.click_save_button_wizard_in_any_frame(wizard_step=4),
+                    status=self.set_status,
                 )
+                summary["manual_expenses"] = manual_entry.enter(payload.manual_lines)
+            self.set_status("Clicking Next through Step 5…")
+            advanced = self.wait_for_wizard_next_enabled_and_click(
+                self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=4,
+            )
+            if manual_entry:
+                self._wait_for_oracle_page_stable()
+                actual_step = self._detect_wizard_step()
+                advanced = actual_step in (5, 6)
+                if actual_step == 6:
+                    start_from_step = 6
+            if not advanced:
+                if not manual_entry or not manual_entry.created or self._detect_wizard_step() != 4:
+                    raise RuntimeError("Could not advance from Step 4 to Step 5.")
+                reason = "; ".join(self._oracle_validation_errors()) or "Oracle did not advance to the next step"
+                for line in list(manual_entry.created):
+                    try:
+                        manual_entry.remove(line)
+                    except Exception as exc:
+                        raise ManualCleanupError(
+                            "Oracle rejected Step 4 and optional expense cleanup failed. "
+                            "Review the open report before continuing."
+                        ) from exc
+                    summary["manual_expenses"]["entered"].remove(line.id)
+                    summary["manual_expenses"]["oracle_amounts"].pop(line.id, None)
+                    warning = (
+                        f"Optional {line.kind} expense {line.id} removed after Oracle rejected Step 4: {reason}"
+                    )
+                    summary["manual_expenses"]["warnings"].append(warning)
+                    self.set_status(warning)
+                if not self.wait_for_wizard_next_enabled_and_click(
+                    self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=4,
+                ):
+                    raise RuntimeError("Could not advance Step 4 after removing optional expenses.")
+                self._wait_for_oracle_page_stable()
+                actual_step = self._detect_wizard_step()
+                if actual_step not in (5, 6):
+                    raise RuntimeError("Oracle still rejected Step 4 after optional expense cleanup.")
+                if actual_step == 6:
+                    start_from_step = 6
             self._wait_for_oracle_page_stable()
 
         # --- Step 5 → 6 transition ---
@@ -3286,6 +3346,18 @@ class ReportSubmitter(TransactionScraper):
         n_attached = self._attach_receipts_step6(payload.lines)
         summary["receipts_attached"] = n_attached
         self.set_status(f"Step 6: attached {n_attached} receipt(s).")
+        if self._on_recovery:
+            self._oracle_checkpoint("Review Oracle validation errors", self._check_oracle_validation)
+        elif payload.manual_lines:
+            review_errors = self._oracle_validation_errors()
+            manual_result = summary.setdefault(
+                "manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}},
+            )
+            for error in review_errors:
+                warning = f"Oracle Review requires attention: {error}"
+                if warning not in manual_result["warnings"]:
+                    manual_result["warnings"].append(warning)
+                self.set_status(f"REVIEW REQUIRED: {warning}")
 
         # --- Done — leave final submission to the user ---
         self.set_status(
@@ -3308,20 +3380,21 @@ class ReportSubmitter(TransactionScraper):
         resume_cdp_url: str | None = None,
         keep_browser_on_error: bool = True,
     ) -> dict[str, Any]:
-        """Full submission flow: launch → manual login → wizard → submit → close.
+        """Prepare the report via saved/manual login, leaving final submission to the user.
 
         When *resume_cdp_url* is provided, attempts to reconnect to an
         existing Chromium instance and resume from the detected wizard step.
         If reconnection fails or the wizard position cannot be determined,
         the browser is closed and the flow restarts from scratch.
 
-        The wizard steps include built-in self-recovery: if a step fails,
-        the automation detects the current wizard position and retries up
-        to ``_MAX_RECOVERY_ATTEMPTS`` times before giving up.
+        With a recovery callback, pause on failures and resume from the current
+        wizard step after the user confirms. Without one, retain bounded
+        automatic wizard recovery.
 
         Returns a summary dict with counts of actions taken.
         """
         succeeded = False
+        cancelled = False
         summary: dict[str, Any] = {
             "is_update": False,
             "transactions_selected": 0,
@@ -3356,49 +3429,62 @@ class ReportSubmitter(TransactionScraper):
                     )
 
             if start_from_step == 0:
-                self.set_status(f"Launching Chromium → {portal_url}")
-                self.open_browser(portal_url)
+                self._open_oracle_browser(portal_url)
+                if self._on_recovery:
+                    self._oracle_checkpoint("Oracle connectivity", lambda: self._verify_portal_reachable(portal_url))
 
-                self.wait_for_manual_oracle_login()
+                self._oracle_checkpoint("Oracle sign-in", lambda: self.wait_for_oracle_login(portal_url))
                 assert self.browser_page is not None
                 self.browser_page.wait_for_timeout(500)
 
-                # Navigate to iExpenses and detect existing report
-                self.set_status("Expanding iExpenses in Navigator…")
-                self._oracle_expand_nic_iexpenses_menu()
-                self._wait_for_oracle_page_stable(settle_ms=600)
+                def open_report() -> None:
+                    page = self.browser_page
+                    if not page or page.is_closed():
+                        raise RuntimeError("The Oracle browser page is no longer open.")
+                    if self._detect_wizard_step():
+                        return
+                    self.set_status("Expanding iExpenses in Navigator…")
+                    self._oracle_expand_nic_iexpenses_menu()
+                    self._wait_for_oracle_page_stable(settle_ms=600)
 
-                self.set_status(f"Checking for existing report '{purpose}'…")
-                is_update = self._find_and_click_existing_report(purpose)
+                    self.set_status(f"Checking for existing report '{purpose}'…")
+                    summary["is_update"] = self._find_and_click_existing_report(purpose)
+                    if summary["is_update"]:
+                        self.set_status(f"Found existing report '{purpose}' — opening for update.")
+                        page.wait_for_timeout(2000)
+                    elif not self.click_text_in_any_frame("Create Expense Report"):
+                        raise RuntimeError("Could not open 'Create Expense Report'.")
 
-                if is_update:
-                    summary["is_update"] = True
-                    self.set_status(
-                        f"Found existing report '{purpose}' — opening for update."
-                    )
-                    self.browser_page.wait_for_timeout(2000)
-                else:
-                    summary["is_update"] = False
-                    self.set_status(
-                        "No existing report found — creating new report."
-                    )
-                    if not self._body_contains_text("Create Expense Report"):
-                        self._oracle_expand_nic_iexpenses_menu()
-                        self.browser_page.wait_for_timeout(600)
-                    if not self.click_text_in_any_frame("Create Expense Report"):
-                        raise RuntimeError(
-                            "Could not click 'Create Expense Report'. "
-                            "Ensure the Oracle portal is accessible."
-                        )
+                self._oracle_checkpoint("Open expense report", open_report)
+                start_from_step = self._detect_wizard_step() or 1
 
-            # --- Wizard steps with automatic self-recovery ---
-            for attempt in range(self._MAX_RECOVERY_ATTEMPTS + 1):
+            attempt = 0
+            while True:
                 try:
                     self._execute_wizard_steps(
                         start_from_step, purpose, payload, summary,
                     )
-                    break  # wizard completed successfully
+                    break
+                except OracleOperationCancelled:
+                    raise
                 except Exception as exc:
+                    if self._request_recovery("Report wizard", exc):
+                        def resume_step() -> int:
+                            detected = self._detect_wizard_step()
+                            if not detected:
+                                raise RuntimeError("Return to the open report wizard in Chromium, then retry.")
+                            if isinstance(exc, ManualCleanupError) and detected <= 4:
+                                raise RuntimeError(
+                                    "Review and correct the optional expense rows in Oracle, "
+                                    "then advance past Step 4 before retrying."
+                                )
+                            return detected
+
+                        start_from_step = self._oracle_checkpoint("Locate report wizard", resume_step)
+                        self.set_status(f"Resuming report wizard from Step {start_from_step}.")
+                        continue
+                    if isinstance(exc, ManualCleanupError):
+                        raise
                     if attempt >= self._MAX_RECOVERY_ATTEMPTS:
                         raise
                     if not self.browser_page:
@@ -3406,24 +3492,33 @@ class ReportSubmitter(TransactionScraper):
                     detected = self._detect_wizard_step()
                     if not detected:
                         raise
+                    attempt += 1
                     start_from_step = detected
                     self.set_status(
                         f"Step failed: {exc} — detected Step {detected}, "
                         f"recovering (attempt "
-                        f"{attempt + 2}/{self._MAX_RECOVERY_ATTEMPTS + 1})…"
+                        f"{attempt + 1}/{self._MAX_RECOVERY_ATTEMPTS + 1})…"
                     )
                     self.browser_page.wait_for_timeout(2000)
 
             succeeded = True
             return summary
+        except OracleOperationCancelled:
+            cancelled = True
+            raise
         finally:
-            if succeeded:
+            if cancelled:
+                self.set_status("Report automation cancelled. No report was submitted by the app.")
+            elif succeeded:
                 self.set_status(
                     "Automation complete — Chromium remains open for review."
                 )
-            else:
+            elif keep_browser_on_error:
                 self.set_status(
                     "Submission did not complete — click Submit again to "
                     "resume, or close the browser to start over."
                 )
-            self._detach_playwright()
+            if succeeded or keep_browser_on_error:
+                self._detach_playwright()
+            else:
+                self.close_browser()

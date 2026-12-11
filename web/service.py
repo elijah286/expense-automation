@@ -37,11 +37,14 @@ from expense_lines_cache import (
     save_expense_report_groups,
     save_receipt_line_matches,
     save_analyses_snapshot,
+    save_pending_deletions,
     soft_delete_report,
 )
 import keychain_credentials
-from classification.service import classify_transactions
+from browser.reliability import OracleOperationCancelled, OracleRecovery
+from classification.service import choose_expense_type_with_ai, classify_transactions
 from persistence.atomic_json import atomic_write_json
+from persistence.report_history import ReportHistoryStore
 from portal_expense_types import get_expense_type_options
 
 APP_DIR = Path.home() / ".expense-automator"
@@ -210,6 +213,8 @@ class ExpenseService:
     def __init__(self, app_dir: Path | None = None):
         self.app_dir = app_dir or APP_DIR
         self._state_lock = threading.Lock()
+        self._settings_lock = threading.Lock()
+        self.history = ReportHistoryStore(self.app_dir)
 
     def _update_state_json(self, updater: Callable[[dict], None]) -> None:
         """Thread-safe read-modify-write of state.json using atomic writes."""
@@ -575,15 +580,25 @@ class ExpenseService:
         vendor_path = self.app_dir / "vendor_expense_types.json"
         data: dict[str, Any] = {}
         if vendor_path.exists():
-            try:
-                data = json.loads(vendor_path.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
+            data = json.loads(vendor_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Vendor classifications must be a JSON object; existing data was not changed.")
         vendors = data.get("vendors", data)
         if not isinstance(vendors, dict):
-            vendors = {}
+            raise ValueError("Invalid vendor classifications; existing data was not changed.")
         vendors[merchant_key] = expense_type
-        vendor_path.write_text(json.dumps({"vendors": vendors}, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(vendor_path, {"vendors": vendors})
+
+    def suggest_vendor_classification(self, merchant_key: str) -> str:
+        """Use the configured AI model without treating the existing mapping as an override."""
+        raw = self._load_settings_raw()
+        return choose_expense_type_with_ai(
+            merchant_key,
+            get_expense_type_options(),
+            api_key=self._get_openai_key(),
+            model=raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
+            http_verify_preferred=raw.get("openai_http_verify"),
+        )
 
     def get_vendor_classifications(self) -> list[dict[str, str]]:
         """Unique merchant -> expense type mappings from vendor cache + transactions."""
@@ -757,7 +772,10 @@ class ExpenseService:
 
             if best:
                 matched_count += 1
-            if lid in approved:
+                if lid in approved:
+                    approved_count += 1
+            elif is_receipt_missing:
+                matched_count += 1
                 approved_count += 1
             if etype:
                 classified_count += 1
@@ -822,15 +840,118 @@ class ExpenseService:
         return delete_report_with_data(self.app_dir, report_id)
 
     def mark_report_submitted(self, report_id: str, *, keep_documents: bool = False) -> dict[str, Any]:
-        """Soft-delete a report: hide from views, schedule permanent deletion in 5 days.
+        """Preserve a read-only snapshot before hiding the active report."""
+        with self._state_lock:
+            report = load_expense_report_groups(self.app_dir).get(report_id)
+            if not report:
+                return {"error": "Report not found", "report_id": report_id}
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            submission_id = self._archive_report(
+                report_id, report, lines,
+                load_receipt_line_matches(self.app_dir),
+                load_approved_matches(self.app_dir),
+            )
+            result = soft_delete_report(
+                self.app_dir, report_id, countdown_days=5, keep_documents=keep_documents
+            )
+            pending = load_pending_deletions(self.app_dir)
+            pending[report_id]["history_id"] = submission_id
+            save_pending_deletions(self.app_dir, pending)
+            result["history_id"] = submission_id
+            return result
 
-        When *keep_documents* is True, the report's receipt files are preserved
-        at purge time (only the transactions are removed) — useful when the same
-        receipt is shared across multiple expenses.
-        """
-        return soft_delete_report(
-            self.app_dir, report_id, countdown_days=5, keep_documents=keep_documents
+    def _archive_report(
+        self, report_id: str, report: dict[str, Any],
+        lines: list[dict[str, Any]], matches: dict[str, Any],
+        approved: dict[str, Any], *, recovered: bool = False,
+    ) -> str:
+        line_ids = {str(lid) for lid in report.get("line_ids", [])}
+        vendor_types = load_vendor_expense_types_flat(self.app_dir)
+        receipt_lines: dict[str, list[str]] = {}
+        expenses = []
+        for line in lines:
+            lid = str(line.get("line_id", "")).strip()
+            if lid not in line_ids:
+                continue
+            match = matches.get(lid, {})
+            approval = approved.get(lid, {})
+            sources = list(dict.fromkeys(
+                str(source).strip() for source in (
+                    approval.get("source_file"), match.get("best_receipt"),
+                ) if source and str(source).strip()
+            ))
+            for source in sources:
+                receipt_lines.setdefault(source, []).append(lid)
+            merchant = str(line.get("merchant_name", "")).strip()
+            merchant_key = re.sub(r"\s+", " ", merchant).lower()
+            expenses.append({
+                "id": lid, "kind": "credit_card", "merchant": merchant,
+                "date": str(line.get("transaction_date", "")),
+                "amount": str(line.get("amount", "")),
+                "currency": str(line.get("currency") or "USD"),
+                "expense_type": vendor_types.get(merchant_key, "") or line.get("cached_expense_type", ""),
+                "description": str(line.get("description") or line.get("justification") or ""),
+                "receipt_sources": sources, "raw_line": line,
+                "match": match, "approval": approval,
+            })
+        for source, assigned_report in self.get_receipt_report_assignments().items():
+            if assigned_report == report_id:
+                receipt_lines.setdefault(source, [])
+        for source in report.get("receipt_files", []):
+            receipt_lines.setdefault(source, [])
+        for source, record in load_submitted_receipts(self.app_dir).items():
+            lid = str(record.get("line_id", ""))
+            if lid in line_ids:
+                receipt_lines.setdefault(source, [])
+                if lid not in receipt_lines[source]:
+                    receipt_lines[source].append(lid)
+        analyses = {
+            str(a.get("source_file", "")): a for a in load_analyses_snapshot(self.app_dir)
+        }
+        receipts = [
+            {"source_file": source, "line_ids": ids, "analysis": analyses.get(source, {})}
+            for source, ids in receipt_lines.items()
+        ]
+        state = self._load_submission_state()
+        submission_result = (
+            state.get("result", {}) if state and state.get("report_id") == report_id
+            and state.get("completed") else {}
         )
+        manual_result = submission_result.get("manual_expenses", {})
+        entered = set(manual_result.get("entered", []))
+        if entered:
+            from dataclasses import asdict
+            from web.manual_expenses import ManualExpenseStore
+
+            for entry in ManualExpenseStore(self.app_dir).list():
+                if entry.report_id == report_id and entry.id in entered:
+                    expense = asdict(entry)
+                    expense["oracle_amount"] = manual_result.get("oracle_amounts", {}).get(entry.id, "")
+                    expense["receipt_sources"] = []
+                    expenses.append(expense)
+        return self.history.create({
+            "report_id": report_id,
+            "report_name": report.get("name") or report.get("report_name") or "Untitled",
+            "submitted_at": report.get("marked_at") or datetime.now(timezone.utc).isoformat(),
+            "created_at": report.get("created_at", ""),
+            "recovered": recovered,
+            "expenses": expenses, "receipts": receipts,
+            "submission_result": submission_result,
+        }, allow_missing=recovered)
+
+    def preserve_pending_history(self) -> None:
+        """Recover pre-History reports before the old cleanup can destroy them."""
+        with self._state_lock:
+            pending = load_pending_deletions(self.app_dir)
+            for report_id, entry in pending.items():
+                if entry.get("history_id"):
+                    continue
+                entry["history_id"] = self._archive_report(
+                    report_id, entry, entry.get("cached_lines", []),
+                    entry.get("cached_matches", {}), entry.get("cached_approved", {}),
+                    recovered=True,
+                )
+                save_pending_deletions(self.app_dir, pending)
 
     def get_pending_deletions(self) -> list[dict[str, Any]]:
         """Return all reports pending permanent deletion, sorted by deletion date."""
@@ -844,7 +965,8 @@ class ExpenseService:
         return restore_pending_deletion(self.app_dir, report_id)
 
     def purge_expired(self) -> list[dict[str, Any]]:
-        """Permanently delete reports whose countdown has expired."""
+        """Clean up active data without deleting permanent history snapshots."""
+        self.preserve_pending_history()
         return purge_expired_deletions(self.app_dir)
 
     def prepare_report_for_submission(self, report_id: str) -> dict[str, Any]:
@@ -1596,7 +1718,10 @@ class ExpenseService:
     # Transaction scraping (Playwright / Oracle)
     # ------------------------------------------------------------------
 
-    def run_scrape(self, *, on_status: Callable[[str], None] | None = None) -> dict[str, int]:
+    def run_scrape(
+        self, *, on_status: Callable[[str], None] | None = None,
+        on_recovery: OracleRecovery | None = None,
+    ) -> dict[str, int]:
         """Launch Chromium, scrape Oracle credit-card transactions, persist to cache.
 
         Returns dict with keys: scraped, before, after, new.
@@ -1619,7 +1744,10 @@ class ExpenseService:
         before, _ = load_expense_lines_cache(self.app_dir)
         before_count = len(before)
 
-        scraper = TransactionScraper(on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""))
+        scraper = TransactionScraper(
+            on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
+            on_recovery=on_recovery, get_approver=self._get_oracle_approver,
+        )
         rows = scraper.scrape(portal_url, approver)
         scraped = len(rows)
 
@@ -1682,6 +1810,9 @@ class ExpenseService:
         report_id: str,
         *,
         on_status: Callable[[str], None] | None = None,
+        on_recovery: OracleRecovery | None = None,
+        include_cash: bool = False,
+        include_mileage: bool = False,
     ) -> dict[str, Any]:
         """Launch Chromium, navigate the Oracle wizard, and submit the report.
 
@@ -1692,6 +1823,8 @@ class ExpenseService:
         restarts from scratch.
         """
         from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
+        from browser.manual_entry import ManualSubmissionLine
+        from web.manual_expenses import ManualExpenseStore
 
         raw = self._load_settings_raw()
         portal_url = (raw.get("legacy_url") or "").strip()
@@ -1767,23 +1900,52 @@ class ExpenseService:
             approver=approver,
             lines=submission_lines,
         )
+        manual_warnings: list[str] = []
+        if include_cash or include_mileage:
+            try:
+                entries = ManualExpenseStore(self.app_dir).list()
+            except (ValueError, OSError) as exc:
+                warning = f"Optional cash/mileage drafts could not be loaded and were omitted: {exc}"
+                manual_warnings.append(warning)
+                if on_status:
+                    on_status(warning)
+            else:
+                payload.manual_lines = [
+                    ManualSubmissionLine(
+                        id=row.id, kind=row.kind, date=row.date,
+                        description=row.description, amount=row.amount, currency=row.currency,
+                        merchant=row.merchant, expense_type=row.expense_type, miles=row.miles,
+                        exchange_rate=row.exchange_rate,
+                    )
+                    for row in entries if row.report_id == report_id
+                    and ((include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage"))
+                ]
 
         pending = self.get_pending_submission(report_id)
         resume_cdp_url = pending.get("cdp_url") if pending else None
 
-        submitter = ReportSubmitter(on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""))
+        submitter = ReportSubmitter(
+            on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
+            on_recovery=on_recovery, get_approver=self._get_oracle_approver,
+        )
         try:
             result = submitter.submit(
                 portal_url,
                 payload,
                 resume_cdp_url=resume_cdp_url,
             )
+            result.setdefault("manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}})
+            result["manual_expenses"]["warnings"].extend(manual_warnings)
             self._save_submission_state({
                 "report_id": report_id,
                 "cdp_url": submitter._cdp_http_url,
                 "completed": True,
+                "result": result,
             })
             return result
+        except OracleOperationCancelled:
+            self.discard_pending_submission(report_id)
+            raise
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
             if cdp_url:
@@ -1827,15 +1989,13 @@ class ExpenseService:
             cleaned.append(s)
         if len(cleaned) < 2:
             return False
-        raw = self._load_settings_raw()
-        if raw.get("portal_expense_types") == cleaned:
-            return False
-        raw["portal_expense_types"] = cleaned
-        self._settings_path().parent.mkdir(parents=True, exist_ok=True)
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        return True
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            if raw.get("portal_expense_types") == cleaned:
+                return False
+            raw["portal_expense_types"] = cleaned
+            atomic_write_json(self._settings_path(), raw)
+            return True
 
     # ------------------------------------------------------------------
     # Settings
@@ -1844,10 +2004,19 @@ class ExpenseService:
     def _settings_path(self) -> Path:
         return self.app_dir / "settings.json"
 
-    def get_settings(self) -> dict[str, str]:
+    def _get_oracle_approver(self) -> str:
+        return str(self._load_settings_raw().get("approver") or "").strip()
+
+    def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
         raw = self._load_settings_raw()
         openai_key = self._get_openai_key()
+        oracle_error = ""
+        try:
+            oracle = keychain_credentials.get_oracle_credentials()
+        except RuntimeError as exc:
+            oracle = {}
+            oracle_error = str(exc)
         return {
             "oracle_url": raw.get("legacy_url", ""),
             "approver": raw.get("approver", ""),
@@ -1855,6 +2024,10 @@ class ExpenseService:
             "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
             "openai_model": raw.get("openai_model", "gpt-4.1-mini"),
             "nav_menu_label": raw.get("nav_menu_label", ""),
+            "oracle_username": oracle.get("username", ""),
+            "oracle_login_saved": bool(oracle.get("password")),
+            "oracle_login_rejected": oracle.get("rejected") == "true",
+            "oracle_login_error": oracle_error,
         }
 
     def credentials_ready(self) -> bool:
@@ -1885,25 +2058,35 @@ class ExpenseService:
         openai_key: str | None = None,
         openai_model: str | None = None,
         nav_menu_label: str | None = None,
+        oracle_username: str | None = None,
+        oracle_password: str | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
         warnings: list[str] = []
-        raw = self._load_settings_raw()
+        if oracle_username is not None and (oracle_username.strip() or oracle_password):
+            try:
+                error = keychain_credentials.save_oracle_credentials(
+                    oracle_url if oracle_url is not None else self._load_settings_raw().get("legacy_url", ""),
+                    oracle_username, oracle_password,
+                )
+                if error:
+                    warnings.append(error)
+            except (ValueError, RuntimeError) as exc:
+                warnings.append(str(exc))
 
-        if oracle_url is not None:
-            raw["legacy_url"] = oracle_url.strip()
-        if approver is not None:
-            raw["approver"] = approver.strip()
-        if openai_model is not None:
-            raw["openai_model"] = openai_model.strip()
-        if nav_menu_label is not None:
-            raw["nav_menu_label"] = nav_menu_label.strip()
-        raw.pop("expense_username", None)
-
-        self._settings_path().parent.mkdir(parents=True, exist_ok=True)
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            if oracle_url is not None:
+                raw["legacy_url"] = oracle_url.strip()
+            if approver is not None:
+                raw["approver"] = approver.strip()
+            if openai_model is not None:
+                raw["openai_model"] = openai_model.strip()
+            if nav_menu_label is not None:
+                raw["nav_menu_label"] = nav_menu_label.strip()
+            raw.pop("expense_username", None)
+            raw.pop("expense_portal_password", None)
+            atomic_write_json(self._settings_path(), raw)
 
         if openai_key is not None and openai_key.strip():
             w = self._set_openai_key(openai_key.strip())
@@ -1938,15 +2121,13 @@ class ExpenseService:
         return os.environ.get("OPENAI_API_KEY", "") or ""
 
     def _set_openai_key(self, key: str) -> str | None:
-        stripped = key.strip()
         err = keychain_credentials.set_keychain_openai_key(key)
         if err is None:
             return None
-        raw = self._load_settings_raw()
-        raw["openai_api_key"] = key
-        self._settings_path().write_text(
-            json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        with self._settings_lock:
+            raw = self._load_settings_raw()
+            raw["openai_api_key"] = key
+            atomic_write_json(self._settings_path(), raw)
         return f"Saved to settings file (keychain unavailable: {err})"
 
     # ------------------------------------------------------------------
@@ -1960,6 +2141,9 @@ class ExpenseService:
         keychain credentials so the app behaves as a fresh install.
         """
         # Clear keychain secrets
+        oracle_error = keychain_credentials.delete_oracle_credentials()
+        if oracle_error:
+            raise RuntimeError(oracle_error)
         try:
             keychain_credentials.delete_keychain_openai_key()
         except Exception:
