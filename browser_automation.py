@@ -536,6 +536,7 @@ def analyze_receipts_with_llm(
     cancel_check: Callable[[], bool] | None = None,
     on_each: Callable[[dict], None] | None = None,
 ) -> list[dict]:
+    """Scan receipts, delegating result reporting to on_each when provided."""
     if not receipt_paths:
         print("[warn] No receipt files available for LLM inspection.")
         return []
@@ -603,7 +604,7 @@ def analyze_receipts_with_llm(
         print(f"[ok] LLM reviewed: {path_obj.name}")
         if on_each:
             on_each(parsed)
-        if on_status:
+        elif on_status:
             vendor = str(parsed.get("vendor", "")).strip() or "(unknown vendor)"
             on_status(f"LLM: finished {path_obj.name} — vendor {vendor}")
 

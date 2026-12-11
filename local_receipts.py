@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from datetime import date, datetime
@@ -18,12 +19,23 @@ _PIXELS = 1700
 _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
+_PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp"}
 _PRINTED_PURCHASE_DATE = re.compile(
     r"^[ \t]*(?:purchase date|date of purchase|sale date|transaction date|date of transaction|date paid|"
     r"paid on|payment date|date of payment|receipt date|kaufdatum|zahlungsdatum|transaktionsdatum|"
     r"date d['’]achat|date de paiement|payé le|fecha de compra|fecha de pago|fecha de transacción|"
     r"data acquisto|data pagamento)(?=[ \t:\n-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?([^\n]+)$",
     re.IGNORECASE | re.MULTILINE,
+)
+_TIMESTAMP = re.compile(
+    r"(?P<day>.+?)(?:\s+|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[AP]M)?",
+    re.IGNORECASE,
+)
+_NON_PURCHASE_DATE = re.compile(
+    r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
+    r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
+    r"impression|imprim[ée]|druckdatum|druckzeit|impresi[oó]n|fecha de vencimiento)\b",
+    re.IGNORECASE,
 )
 
 
@@ -86,10 +98,12 @@ def _date(value: object) -> str:
     return ""
 
 
-def _read_printed_date(value: str) -> str:
-    text = value.strip()
-    if value := _date(text):
-        return value
+def _read_printed_date(value: object) -> str:
+    text = _text(value)
+    if timestamp := _TIMESTAMP.fullmatch(text):
+        text = timestamp["day"]
+    if normalized := _date(text):
+        return normalized
 
     match = re.fullmatch(r"(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})", text)
     if not match:
@@ -112,15 +126,69 @@ def _read_printed_date(value: str) -> str:
         return ""
 
 
+def _purchase_date_from_text(text: str, *, allow_timestamp: bool = False) -> str:
+    labelled = _PRINTED_PURCHASE_DATE.findall(text)
+    if labelled:
+        return _only({_read_printed_date(value) for value in labelled}) or ""
+    if not allow_timestamp or _NON_PURCHASE_DATE.search(text):
+        return ""
+    # A single isolated date and time is common on card slips with no date label.
+    return _only({
+        day for row in text.splitlines()
+        if _TIMESTAMP.fullmatch(row.strip()) and (day := _read_printed_date(row))
+    }) or ""
+
+
 def _purchase_date_from_pdf(path: Path) -> str:
     import pymupdf
 
     with pymupdf.open(path) as document:
-        dates = {
-            _read_printed_date(text)
-            for page in document for text in _PRINTED_PURCHASE_DATE.findall(page.get_text())
-        }
-    return _only(dates) or ""
+        if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
+            raise RuntimeError("An unlocked PDF of up to 12 pages is required for date recovery.")
+        return _purchase_date_from_text("\n\n".join(page.get_text() for page in document))
+
+
+def _photo_text_on_macos(path: Path) -> str:
+    from Foundation import NSURL
+    from objc import autorelease_pool, error as ObjCError
+    from Vision import VNImageRequestHandler, VNRecognizeTextRequest, VNRequestTextRecognitionLevelAccurate
+
+    try:
+        with Image.open(path) as image:
+            if image.width * image.height > _MAX_IMAGE_PIXELS:
+                raise ValueError("The receipt exceeds the image size limit for date recovery.")
+        with autorelease_pool():
+            request = VNRecognizeTextRequest.alloc().init()
+            request.setRecognitionLevel_(VNRequestTextRecognitionLevelAccurate)
+            request.setUsesLanguageCorrection_(False)
+            handler = VNImageRequestHandler.alloc().initWithURL_options_(NSURL.fileURLWithPath_(str(path)), {})
+            ok, _ = handler.performRequests_error_([request], None)
+            if not ok:
+                raise RuntimeError("macOS could not recognize text on this receipt.")
+            return "\n".join(
+                str(candidate.string())
+                for observation in request.results() or ()
+                if (candidates := observation.topCandidates_(1))
+                and (candidate := candidates[0]).confidence() >= 0.5
+            )
+    except (Image.DecompressionBombError, ObjCError) as exc:
+        raise RuntimeError("macOS could not recognize text on this receipt.") from exc
+
+
+def supports_purchase_date_recovery(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    return suffix == ".pdf" or (sys.platform == "darwin" and suffix in _PHOTO_EXTENSIONS)
+
+
+def recover_purchase_date(path: Path) -> str:
+    """Read printed dates only; do not use file metadata or transaction dates."""
+    if not supports_purchase_date_recovery(path):
+        return ""
+    if path.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError("The receipt exceeds the file size limit for date recovery.")
+    if path.suffix.lower() == ".pdf":
+        return PDF_RENDERER.submit(_purchase_date_from_pdf, path).result()
+    return _purchase_date_from_text(_photo_text_on_macos(path), allow_timestamp=True)
 
 
 def _currency(value: object) -> str:
@@ -138,9 +206,27 @@ def _only(values: set):
     return next(iter(values)) if len(values) == 1 else None
 
 
+def _scan_notes(result: dict) -> str:
+    missing = [label for key, label in (
+        ("vendor", "merchant"), ("receipt_date", "purchase date"),
+        ("total_amount", "total"), ("currency", "currency"),
+    ) if result.get(key) in (None, "")]
+    return (
+        f"On-device Qwen scan: verify {', '.join(missing)} manually." if missing else
+        "Scanned on this device with Qwen. Review the extracted fields before submitting."
+    )
+
+
+def with_recovered_purchase_date(receipt: dict, day: str) -> dict:
+    updated = {**receipt, "receipt_date": day}
+    if receipt.get("notes") == _scan_notes(receipt):
+        updated["notes"] = _scan_notes(updated)
+    return updated
+
+
 def _merge_pages(pages: list[dict]) -> dict:
     merchants = {vendor.casefold(): vendor for page in pages if (vendor := _text(page.get("vendor")))}
-    dates = {day for page in pages if (day := _date(page.get("receipt_date")))}
+    dates = {day for page in pages if (day := _read_printed_date(page.get("receipt_date")))}
     totals = {
         (amount, _currency(page.get("currency")))
         for page in pages if (amount := _amount(page.get("total_amount"))) is not None
@@ -162,14 +248,7 @@ def _merge_pages(pages: list[dict]) -> dict:
     charge = _only(charge_pairs)
     if charge and currency and charge[1] != currency:
         result.update(card_charged_amount=charge[0], card_charged_currency=charge[1])
-    missing = [label for key, label in (
-        ("vendor", "merchant"), ("receipt_date", "purchase date"),
-        ("total_amount", "total"), ("currency", "currency"),
-    ) if result[key] is None or result[key] == ""]
-    result["notes"] = (
-        f"On-device Qwen scan: verify {', '.join(missing)} manually." if missing else
-        "Scanned on this device with Qwen. Review the extracted fields before submitting."
-    )
+    result["notes"] = _scan_notes(result)
     return result
 
 
@@ -217,13 +296,15 @@ def analyze_receipts_locally(
             on_status(f"Scanning on this device with Qwen: {path.name}")
             try:
                 pages = _read_pages(path, picture, reader, cancel_check)
-                if path.suffix.lower() == ".pdf" and not any(_date(p.get("receipt_date")) for p in pages):
+                if supports_purchase_date_recovery(path) and not any(
+                    _read_printed_date(page.get("receipt_date")) for page in pages
+                ):
                     if cancel_check():
                         break
                     try:
-                        day = PDF_RENDERER.submit(_purchase_date_from_pdf, path).result()
-                    except (RuntimeError, ValueError):
-                        on_status(f"REVIEW REQUIRED: Could not read the purchase date from {path.name}'s PDF text.")
+                        day = recover_purchase_date(path)
+                    except (ImportError, OSError, RuntimeError, ValueError):
+                        on_status(f"REVIEW REQUIRED: Could not recover a printed purchase date from {path.name}.")
                         day = ""
                     if day and pages:
                         pages.append({"receipt_date": day})

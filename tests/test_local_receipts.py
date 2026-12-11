@@ -12,14 +12,17 @@ from unittest.mock import patch
 
 import httpx
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
-from expense_lines_cache import load_analyses_snapshot, load_receipt_line_matches, save_expense_lines_cache
+from expense_lines_cache import (
+    load_analyses_snapshot, load_receipt_line_matches, save_analyses_snapshot, save_expense_lines_cache,
+)
 from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
-from local_receipts import _merge_pages, analyze_receipts_locally
+from local_receipts import _merge_pages, _purchase_date_from_text, analyze_receipts_locally, recover_purchase_date
 from persistence.atomic_json import atomic_write_json
+from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
 
 
@@ -37,6 +40,68 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertIsNone(merged["total_amount"])
         self.assertEqual(merged["currency"], "")
         self.assertIn("verify", merged["notes"])
+
+    def test_local_scan_keeps_unambiguous_printed_dates_from_qwen(self):
+        for raw, expected in (("19.03.26 14:20", "2026-03-19"), ("03/04/26", "")):
+            with self.subTest(raw=raw):
+                self.assertEqual(_merge_pages([{**_RECEIPT, "receipt_date": raw}])["receipt_date"], expected)
+
+    def test_photo_date_recovery_does_not_mistake_print_times_for_purchases(self):
+        for text in (
+            "Print date\n03/19/2026 08:42AM",
+            "03/04/2026 08:42AM",
+            "03/19/2026 08:42AM\n03/20/2026 09:42AM",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_purchase_date_from_text(text, allow_timestamp=True), "")
+        self.assertEqual(
+            _purchase_date_from_text("03/19/2026 08:42AM", allow_timestamp=True), "2026-03-19",
+        )
+
+    @unittest.skipUnless(sys.platform == "darwin", "Uses macOS text recognition")
+    def test_recovers_printed_timestamp_from_a_photo_without_qwen(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "receipt.png"
+            image = Image.new("RGB", (1000, 450), "white")
+            ImageDraw.Draw(image).multiline_text(
+                (35, 40), "RIVER CAFE\n03/19/2026 08:42AM\nTOTAL USD 18.50",
+                font=ImageFont.load_default(size=52), fill="black", spacing=22,
+            )
+            image.save(path)
+            self.assertEqual(recover_purchase_date(path), "2026-03-19")
+
+    def test_matching_repairs_existing_scan_only_when_merchant_and_charge_agree(self):
+        for targeted in (False, True):
+            with self.subTest(targeted=targeted), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "receipt.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((55, 55), "Purchase date: 2026-03-19")
+                    pdf.save(path)
+                initial = {
+                    **_RECEIPT, "source_file": str(path), "analysis_source": "local",
+                    "receipt_date": "", "notes": "On-device Qwen scan: verify purchase date manually.",
+                }
+                unrelated = {**initial, "source_file": str(root / "other.pdf"), "vendor": "Another Store"}
+                save_analyses_snapshot(root, [initial, unrelated])
+                save_expense_lines_cache(root, [{
+                    "line_id": "match", "merchant_name": "SQ SAMPLE CAFE", "transaction_date": "2026-03-19",
+                    "amount": "18.50", "currency": "USD",
+                }])
+                service = ExpenseService(root)
+                ai = ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local")
+                with patch("local_receipts.recover_purchase_date", wraps=recover_purchase_date) as recover:
+                    result = (
+                        service.rescan_lines_for_match(["match"], ai=ai) if targeted
+                        else service.run_full_matching_pipeline(ai=ai)
+                    )
+                    recover.assert_called_once_with(path)
+                self.assertEqual((result["deterministic_updated"], result["llm_updated"]), (1, 0))
+                repaired, unchanged = load_analyses_snapshot(root)
+                self.assertEqual(repaired["receipt_date"], "2026-03-19")
+                self.assertNotIn("verify purchase date", repaired["notes"])
+                self.assertEqual(unchanged, unrelated)
+                self.assertEqual(load_receipt_line_matches(root)["match"]["best_receipt"], str(path))
 
     def test_searchable_pdf_can_recover_an_explicit_purchase_date_without_another_model_call(self):
         primary = {**_RECEIPT, "receipt_date": None}

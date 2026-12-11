@@ -100,6 +100,18 @@ class MerchantEvidenceTests(unittest.TestCase):
         )
         self.assertIsNone(generic["receipt_id"])
 
+    def test_processor_descriptor_without_asterisk_matches_only_a_corroborated_vendor(self):
+        for processor in ("SQ", "TST"):
+            with self.subTest(processor=processor):
+                line = {**self.transaction, "merchant_name": f"{processor} RIVER CAFE #123"}
+                matched, = match_transactions_to_receipts([line], [self.receipt])
+                self.assertEqual(matched["receipt_id"], "receipt-1")
+                self.assertEqual(matched["confidence_level"], "medium")
+                wrong_charge, = match_transactions_to_receipts([line], [{**self.receipt, "total_amount": 18.70}])
+                self.assertIsNone(wrong_charge["receipt_id"])
+                other_vendor, = match_transactions_to_receipts([line], [{**self.receipt, "vendor": "Oak Cafe"}])
+                self.assertIsNone(other_vendor["receipt_id"])
+
     def test_refund_amount_cannot_link_a_positive_charge(self):
         result, = match_transactions_to_receipts(
             [{**self.transaction, "amount": "(18.50) USD", "currency": ""}], [self.receipt],

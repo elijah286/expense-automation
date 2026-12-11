@@ -60,9 +60,11 @@ def scan(paths, *, on_status, cancel_check, on_each):
             raise TimeoutError("Test did not advance scan")
         if cancel_check():
             break
-        parsed = {"source_file": path, "vendor": f"Scanned {Path(path).stem}"}
+        receipt = Path(path)
+        parsed = {"source_file": path, "vendor": f"Scanned {receipt.stem}", "total_amount": 18.50, "currency": "USD"}
+        if receipt.suffix == ".png":
+            parsed["receipt_date"] = "2026-03-19"
         on_each(parsed)
-        on_status(f"Finished {Path(path).name}")
         results.append(parsed)
     return results
 
@@ -368,7 +370,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             open_terminal.click()
             expect(page).to_have_url(documents_url)
             expect(terminal).to_be_visible()
-            expect(terminal).to_contain_text("Finished receipt-")
+            expect(terminal).to_contain_text("Total: 18.50 USD")
 
             page.locator("#terminal-header .terminal-title").click()
             cancel = banner.get_by_role("button", name="Cancel", exact=True)
@@ -380,6 +382,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             self.assertTrue(page.request.post("/test/advance-scan").ok)
             expect(banner).to_be_hidden()
             page.locator("#terminal-header .terminal-title").click()
+            expect(terminal).to_contain_text("Receipt scan results: 1/2 scanned;")
             expect(terminal).to_contain_text("Receipt Rescan stopped by user")
 
     def test_rescan_banner_reopens_the_specific_receipt_and_keeps_showing_status(self):
@@ -439,8 +442,20 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             banner.get_by_role("button", name="Open Terminal").click()
             expect(page).to_have_url(documents_url)
             expect(terminal).to_be_visible()
-            expect(terminal).to_contain_text("Finished receipt-")
+            expect(terminal).to_contain_text("Total: 18.50 USD")
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)
             expect(banner).to_be_hidden()
+            expect(terminal.get_by_text(
+                "Scanned receipt-000.png: Merchant: Scanned receipt-000; "
+                "Purchase date: 2026-03-19; Total: 18.50 USD",
+                exact=True,
+            )).to_be_visible()
+            expect(terminal.locator(".terminal-warning .terminal-msg")).to_have_text(
+                "REVIEW REQUIRED: Scanned receipt-001.pdf: Merchant: Scanned receipt-001; "
+                "Total: 18.50 USD; Not found: purchase date"
+            )
+            expect(terminal).to_contain_text(
+                "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 missing key fields."
+            )
             expect(terminal).to_contain_text("Receipt Rescan complete")

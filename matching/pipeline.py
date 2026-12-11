@@ -45,6 +45,7 @@ def _to_amount(value: object) -> float | None:
 
 
 _BILLING_PREFIX = re.compile(r"^(?:(?:sq|tst|sp|card|paypal|pos)\s*\*+\s*|payment\s+)")
+_SPACE_SEPARATED_PROCESSORS = {"sq", "tst"}
 _COMPANY_SUFFIXES = {"inc", "llc", "ltd", "corp", "plc", "gmbh"}
 _GENERIC_MERCHANTS = {"cafe", "hotel", "market", "parking", "paypal", "restaurant", "square", "store", "unknown"}
 _GENERIC_MERCHANT_WORDS = _GENERIC_MERCHANTS | {
@@ -68,12 +69,16 @@ def _merchant_key(tokens: list[str]) -> str:
     return key if key not in _GENERIC_MERCHANTS and any(char.isalpha() for char in key) else ""
 
 
+def _has_distinctive_word(tokens: list[str]) -> bool:
+    return any(len(token) >= 4 and token.isalpha() and token not in _GENERIC_MERCHANT_WORDS for token in tokens)
+
+
 def _merchant_variant(first: list[str], second: list[str]) -> bool:
     short, long = sorted((first, second), key=len)
     return (
         2 <= len(short) < len(long)
         and long[:len(short)] == short
-        and any(len(token) >= 4 and token.isalpha() and token not in _GENERIC_MERCHANT_WORDS for token in short)
+        and _has_distinctive_word(short)
     )
 
 
@@ -199,6 +204,10 @@ class ReceiptMatchEvidence:
     merchant_matches: bool
     merchant_variant: bool = False
 
+    @property
+    def exact_amount(self) -> bool:
+        return self.amount_delta is not None and self.amount_delta <= _EXACT_AMOUNT_TOLERANCE
+
 
 def receipt_match_evidence(
     txn: dict[str, Any], receipt: dict[str, Any], merchant_aliases: Mapping[str, str] | None = None,
@@ -210,6 +219,11 @@ def receipt_match_evidence(
     known_vendor = (merchant_aliases or {}).get(merchant)
     same = bool(vendor and (vendor == merchant or vendor == known_vendor))
     variant = bool(merchant and vendor and not same and _merchant_variant(merchant_tokens, vendor_tokens))
+    if merchant and vendor and not same and merchant_tokens[0] in _SPACE_SEPARATED_PROCESSORS:
+        # Some Oracle card descriptors lose the asterisk after the processor code.
+        descriptor = merchant_tokens[1:]
+        if _has_distinctive_word(descriptor):
+            variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
     t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
     r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
     return ReceiptMatchEvidence(
@@ -260,7 +274,7 @@ def match_transactions_to_receipts(
             evidence = receipt_match_evidence(txn, receipt, merchant_aliases)
             delta, gap = evidence.amount_delta, evidence.date_gap
             near = gap is not None and gap <= date_window_days
-            exact = delta is not None and delta <= _EXACT_AMOUNT_TOLERANCE
+            exact = evidence.exact_amount
             close = delta is not None and delta <= amount_tolerance
             if (exact and near) or (
                 evidence.merchant_matches and ((near and (close or delta is None)) or (exact and gap is None))

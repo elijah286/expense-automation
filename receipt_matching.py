@@ -7,9 +7,12 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+from PIL import Image, ImageOps
 
 from browser_automation import build_openai_client, openai_tls_troubleshooting_hint
 from matching.pipeline import (
@@ -99,9 +102,13 @@ def normalize_best_receipt_path(raw: str | None, valid_files: set[str]) -> str:
 
 
 REVIEW_CONFIDENCE_THRESHOLD = 0.70
-_AUTO_LINK_AMOUNT_TOLERANCE = 0.05
 _AI_DATE_WINDOW_DAYS = 7
 _MAX_CANDIDATES = 6
+_PHOTO_EXTENSIONS = {".jpeg", ".jpg", ".png"}
+_RECEIPT_EVIDENCE_FIELDS = (
+    "vendor", "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
+    "subtotal", "card_charged_amount", "card_charged_currency", "line_items",
+)
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,7 @@ class _Candidate:
         e = self.evidence
         return (
             e.merchant_matches and e.date_gap is not None and e.date_gap <= _AI_DATE_WINDOW_DAYS
-            and e.amount_delta is not None and e.amount_delta <= _AUTO_LINK_AMOUNT_TOLERANCE
+            and e.exact_amount
         )
 
     @property
@@ -127,6 +134,77 @@ class _Candidate:
             e.date_gap if e.date_gap is not None else 10**6,
             e.amount_delta if e.amount_delta is not None else float("inf"),
         )
+
+
+def _photo_key(path: Path) -> tuple[tuple[int, int], bytes]:
+    with Image.open(path) as image:
+        if image.width * image.height > 32_000_000 or (
+            image.format != "MPO" and getattr(image, "n_frames", 1) != 1
+        ):
+            raise ValueError("Receipt photo cannot be compared as a single image.")
+        normalized = ImageOps.exif_transpose(image).convert("RGBA")
+        return normalized.size, sha256(normalized.tobytes()).digest()
+
+
+def distinct_matching_photos(
+    lines: list[dict[str, Any]], analyses: list[dict[str, Any]],
+    merchant_aliases: Mapping[str, str], reserved: set[str], *,
+    on_warning: Callable[[str], None], cancelled: Callable[[], bool],
+) -> list[dict[str, Any]]:
+    """Count identical photos once without deleting files or resolving conflicting scans."""
+    photos: list[tuple[str, dict[str, Any]]] = []
+    for receipt in analyses:
+        if cancelled():
+            return analyses
+        source = str(receipt.get("source_file") or "").strip()
+        if Path(source).suffix.lower() not in _PHOTO_EXTENSIONS:
+            continue
+        for line in lines:
+            evidence = receipt_match_evidence(line, receipt, merchant_aliases)
+            if (
+                evidence.merchant_matches
+                and evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
+                and evidence.amount_delta is not None and evidence.amount_delta <= DEFAULT_AMOUNT_TOLERANCE
+            ):
+                photos.append((source, receipt))
+                break
+    reserved_photos = {source for source in reserved if Path(source).suffix.lower() in _PHOTO_EXTENSIONS}
+    if not photos or (len(photos) == 1 and not reserved_photos):
+        return analyses
+
+    def photo_key(source: str) -> tuple[tuple[int, int], bytes] | None:
+        try:
+            return _photo_key(Path(source))
+        except (OSError, ValueError, Image.DecompressionBombError):
+            on_warning(f"Could not compare {Path(source).name} for duplicate receipt photos.")
+            return None
+
+    used: set[tuple[tuple[int, int], bytes]] = set()
+    for source in reserved_photos:
+        if cancelled():
+            return analyses
+        if key := photo_key(source):
+            used.add(key)
+
+    groups: dict[tuple[tuple[int, int], bytes], list[tuple[str, dict[str, Any]]]] = {}
+    for source, receipt in photos:
+        if cancelled():
+            return analyses
+        if key := photo_key(source):
+            groups.setdefault(key, []).append((source, receipt))
+
+    duplicates: set[str] = set()
+    for key, group in groups.items():
+        if key in used:
+            duplicates.update(source for source, _ in group)
+        elif len(group) > 1:
+            _, first = group[0]
+            if all(
+                receipt.get(field) == first.get(field)
+                for _, receipt in group[1:] for field in _RECEIPT_EVIDENCE_FIELDS
+            ):
+                duplicates.update(source for source, _ in group[1:])
+    return [r for r in analyses if str(r.get("source_file") or "").strip() not in duplicates]
 
 
 def _shortlist(

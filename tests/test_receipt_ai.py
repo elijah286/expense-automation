@@ -16,10 +16,15 @@ class OpenAIReceiptTests(unittest.TestCase):
         client.files.create.return_value.id = "synthetic-pdf-id"
         log = ActivityLog()
         progress_at_read = []
+        messages = []
+        receipts = iter((
+            {"vendor": "River Cafe", "receipt_date": "2026-03-19", "total_amount": 18.5, "currency": "EUR"},
+            {"vendor": None, "total_amount": 0},
+        ))
 
         def read_receipt(**_):
             progress_at_read.append(log.get_state()["progress"])
-            return Mock(output_text='{"vendor": "River Cafe", "total_amount": 18.5}')
+            return Mock(output_text=json.dumps(next(receipts)))
 
         client.responses.create.side_effect = read_receipt
         with tempfile.TemporaryDirectory() as temp, patch(
@@ -36,10 +41,21 @@ class OpenAIReceiptTests(unittest.TestCase):
             (app_dir / "settings.json").write_text('{"receipt_ai_provider": "claude"}')
             service = ExpenseService(app_dir)
             with patch.object(service, "_get_openai_key", return_value="openai-key"):
-                self.assertEqual(service.analyze_receipts(), {"analyzed": 2})
+                self.assertEqual(service.analyze_receipts(on_status=messages.append), {"analyzed": 2})
 
             self.assertEqual(progress_at_read, [0.0, 0.5])
             self.assertEqual(log.get_state()["progress"], 1.0)
+            self.assertIn(
+                "Scanned receipt.jpg: Merchant: River Cafe; Purchase date: 2026-03-19; Total: 18.50 EUR",
+                messages,
+            )
+            self.assertIn(
+                "REVIEW REQUIRED: Scanned receipt.pdf: Total: 0.00; Not found: merchant, purchase date, currency",
+                messages,
+            )
+            self.assertEqual(
+                messages[-1], "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 missing key fields.",
+            )
             build.assert_called_once_with("openai-key", http_verify_preferred=None)
             client.files.create.assert_called_once_with(
                 file=("receipt.pdf", b"%PDF-synthetic", "application/pdf"), purpose="user_data",

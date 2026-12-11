@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from PIL import Image, ImageDraw, PngImagePlugin
+
 from expense_lines_cache import (
     load_receipt_line_matches,
     save_analyses_snapshot,
@@ -153,6 +155,40 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 1))
                 saved = load_receipt_line_matches(root)
                 self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+        self.build.assert_not_called()
+
+    def test_matching_counts_only_pixel_identical_copies_once(self):
+        for identical, reserved in ((True, False), (True, True), (False, False)):
+            with self.subTest(identical=identical, reserved=reserved), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                first, second = root / "receipt.png", root / "second.png"
+                image = Image.new("RGB", (180, 120), "white")
+                ImageDraw.Draw(image).text((10, 10), "Receipt 123", fill="black")
+                image.save(first)
+                if not identical:
+                    ImageDraw.Draw(image).text((10, 30), "Receipt 124", fill="black")
+                metadata = PngImagePlugin.PngInfo()
+                metadata.add_text("Comment", "Exported separately")
+                image.save(second, pnginfo=metadata)
+                self.assertNotEqual(first.read_bytes(), second.read_bytes())
+
+                service = ExpenseService(root)
+                save_expense_lines_cache(root, [{**LINE, "transaction_date": RECEIPT["receipt_date"]}])
+                save_analyses_snapshot(root, [{**RECEIPT, "source_file": str(p)} for p in (first, second)])
+                if reserved:
+                    save_approved_matches(root, {"other-line": {"source_file": str(first), "approved": True}})
+
+                if reserved:
+                    result = service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI)
+                else:
+                    result = service.run_full_matching_pipeline(ai=LOCAL_AI)
+                matched = identical and not reserved
+                self.assertEqual(result["deterministic_updated"], int(matched))
+                match = load_receipt_line_matches(root)["line-1"]
+                self.assertEqual(match.get("best_receipt"), str(first) if matched else None)
+                if not identical:
+                    self.assertCountEqual(match["review_receipts"], [str(first), str(second)])
+                self.assertTrue(first.is_file() and second.is_file())
         self.build.assert_not_called()
 
     def test_zero_matches_explains_why_qwen_did_not_run_and_keeps_review_candidates(self):
