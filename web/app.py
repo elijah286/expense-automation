@@ -26,7 +26,7 @@ from nicegui import app, run, ui
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
-from receipt_ai import DEFAULT_GEMINI_MODEL, ReceiptAIConfig
+from receipt_ai import DEFAULT_RECEIPT_AI_MODELS, RECEIPT_AI_LABELS, RECOMMENDED_RECEIPT_AI, ReceiptAIConfig
 from web.env_paths import user_data_dir
 
 
@@ -162,6 +162,49 @@ async def _confirm_vpn(action: str, *, vpn_on: bool = False, details: str = "") 
         dialog.delete()
 
 
+async def _receipt_ai_privacy_dialog(
+    *, ai: ReceiptAIConfig | None = None, action: str = "", details: str = "",
+) -> bool:
+    with ui.dialog().props('aria-label="Receipt AI data sharing"') as dialog, ui.card().classes(
+        "w-full max-w-lg gap-4 rounded-xl p-6"
+    ):
+        ui.label("Receipt AI data sharing").classes("text-lg font-bold").style("color:var(--text-primary)")
+        if ai:
+            ui.label(f"You're about to {action} using {ai.label}.").classes("font-semibold text-sm")
+        with ui.column().classes("gap-3 text-sm").style("color:var(--text-body)"):
+            ui.label(
+                "Receipt scans send the full receipt image or PDF to your selected AI provider. "
+                "The provider reads purchase details such as the merchant, date, and amount, and can see "
+                "any time, location, or other information printed on the receipt."
+            )
+            ui.label(
+                "AI matching sends transaction details (merchant, date, amount, and currency) "
+                "and extracted receipt details, including file paths, to the same provider to suggest "
+                "which receipt goes with each transaction."
+            )
+            ui.label(
+                "Do not use Receipt AI for receipts or transactions that contain confidential or "
+                "proprietary company information, details of confidential purchases, or other sensitive data. "
+                "Only continue if your organization allows you to share the data with this provider."
+            ).classes("font-semibold")
+            if ai:
+                ui.label("Disconnect from your VPN before continuing.")
+                if details:
+                    ui.label(details).style("color:var(--text-muted)")
+        with ui.row().classes("w-full justify-end gap-2"):
+            if ai:
+                ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps")
+                ui.button(f"Continue with {ai.label}", on_click=lambda: dialog.submit(True)).props(
+                    "no-caps unelevated color=primary"
+                ).classes("action-btn")
+            else:
+                ui.button("Close", on_click=dialog.close).props("flat no-caps")
+    try:
+        return (await dialog) is True
+    finally:
+        dialog.delete()
+
+
 async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
     try:
         ai = svc.get_receipt_ai_config()
@@ -171,7 +214,7 @@ async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAICon
     if not ai.api_key:
         ui.notify(ai.missing_key_message, type="warning")
         return None
-    return ai if await _confirm_vpn(f"{action} with {ai.label}", details=details) else None
+    return ai if await _receipt_ai_privacy_dialog(ai=ai, action=action, details=details) else None
 
 
 def _read_version() -> str:
@@ -443,11 +486,11 @@ async def _start_auto_match():
     dlg.open()
 
 
-async def _confirm_oracle_vpn(action: str) -> bool:
-    details = "Keep the Oracle browser window open while automation runs."
+async def _confirm_oracle_vpn(action: str, *, details: str = "") -> bool:
+    instructions = "Keep the Oracle browser window open while automation runs."
     if not svc.get_settings()["oracle_login_saved"]:
-        details = "Sign in to Oracle in the browser window, including any two-factor prompt. " + details
-    return await _confirm_vpn(action, vpn_on=True, details=details)
+        instructions = "Sign in to Oracle in the browser window, including any two-factor prompt. " + instructions
+    return await _confirm_vpn(action, vpn_on=True, details=f"{instructions} {details}".strip())
 
 
 _keychain_notice_clients: set[str] = set()
@@ -1776,7 +1819,7 @@ def _open_about_dialog():
         "width:460px;max-width:calc(100vw - 32px)"
     ):
         ui.label("About Expense Automator").classes("text-lg font-bold")
-        ui.label("Expense Automator was written by Elijah Carey.")
+        ui.label("Expense Automator was written by Elijah Kerry.")
         with ui.column().classes("gap-1"):
             ui.link(
                 "Source code is available from here.",
@@ -1793,7 +1836,8 @@ def _open_about_dialog():
             "organization's private data. The app keeps its own data on your machine. "
             "It connects to your organization's Oracle portal to work with expense reports. "
             "If you use receipt AI, relevant receipt or expense details are sent to the provider "
-            "selected in Settings (OpenAI or Google Gemini). AI expense-type suggestions still use OpenAI."
+            "selected in Settings (OpenAI, Google Gemini, or Anthropic Claude). "
+            "Optional AI expense-type suggestions still use OpenAI."
         )
         with ui.column().classes("gap-1"):
             ui.label("AI cost per receipt").classes("font-bold")
@@ -2190,8 +2234,8 @@ def _setup_required_overlay():
                   <ul style="margin:0;padding-left:1.2rem">
                     <li style="margin:0 0 6px 0">Matches receipts to lines and fills your Oracle report using your browser.</li>
                     <li style="margin:0 0 6px 0">Optionally save Oracle sign-in in your <b>system keychain</b> in Settings. MFA still happens in the browser.</li>
-                    <li style="margin:0 0 6px 0">Your data stays on this computer.</li>
-                    <li style="margin:0">Receipt AI uses your selected provider. Only scan or match receipts you are allowed to send to that provider.</li>
+                    <li style="margin:0 0 6px 0">The app stores its own data on this computer.</li>
+                    <li style="margin:0">Receipt AI sends receipt or transaction details to your selected provider. Only share data your organization allows you to send.</li>
                   </ul>
                 </div>
                 """
@@ -4408,7 +4452,13 @@ def page_transactions(request: Request):
                             oracle=True,
                         )
 
-                    if await _confirm_oracle_vpn("scrape transactions from Oracle"):
+                    if await _confirm_oracle_vpn(
+                        "scrape transactions from Oracle",
+                        details=(
+                            "This import does not send data to AI. If you later use Receipt AI to match "
+                            "transactions, do not include confidential or proprietary information."
+                        ),
+                    ):
                         _run_after_notice()
 
                 ui.button(
@@ -6775,10 +6825,11 @@ def page_settings():
     page_frame("Settings")
 
     with ui.element("div").classes("page-container"):
-        current = svc.get_settings()
-        missing = svc.missing_credentials()
-
-        if missing:
+        @ui.refreshable
+        def _setup_notice():
+            missing = svc.missing_credentials()
+            if not missing:
+                return
             missing_html = ", ".join(f"<b>{m}</b>" for m in missing)
             ui.html(f"""
             <div style="
@@ -6793,86 +6844,107 @@ def page_settings():
                 </span>
               </div>
               <div style="color:#475569;font-size:0.9rem;line-height:1.6;padding-left:36px">
-                Fill in the fields below and click <b>Save Settings</b>.
+                Fill in the fields below and save each card separately.
                 Still needed: {missing_html}
               </div>
             </div>
             """)
 
-        ui.html('<div class="section-title">Settings</div>')
-        ui.html('<div class="section-subtitle">Credentials and configuration</div>')
+        def _notify_save(section: str, warnings: list[str]) -> None:
+            if warnings:
+                for warning in warnings:
+                    ui.notify(warning, type="warning", timeout=8000)
+            else:
+                ui.notify(f"{section} settings saved", type="positive")
 
-        with ui.card().classes("w-full mb-6").style("border-radius:16px;padding:32px;max-width:640px"):
+        @ui.refreshable
+        def _receipt_ai_settings():
+            current = svc.get_settings()
             ui.label("Receipt AI provider").classes("text-base font-bold text-slate-800")
-            providers = {"openai": "OpenAI", "gemini": "Gemini"}
+            providers = RECEIPT_AI_LABELS
+            recommended_provider, recommended_model = RECOMMENDED_RECEIPT_AI
+            ui.label(
+                "You only need one API key. Choose a provider, enter its key, and save. "
+                "Only the provider you save here scans receipts and matches transactions."
+            ).classes("text-sm text-slate-600")
+            ui.label(
+                f"Currently recommended: {providers[recommended_provider]} ({recommended_model})."
+            ).classes("text-sm font-semibold text-slate-800")
+            ui.label(
+                "Our recommendation may change as we benchmark providers and models. "
+                "Choose the tools you prefer; you can save other keys and switch providers later."
+            ).classes("text-sm text-slate-600")
+
             current_provider = current["receipt_ai_provider"]
             provider_input = ui.toggle(
-                providers, value=current_provider if current_provider in providers else None,
+                providers, value=current_provider if current_provider in tuple(providers) else None,
             ).props('no-caps aria-label="Receipt AI provider"')
-            ui.label(
-                "The selected provider reads receipt images and PDFs and helps match them to transactions. "
-                "Expense-type suggestions still use OpenAI."
-            ).classes("text-xs text-slate-500 mb-3")
+            if current_provider in tuple(providers):
+                ui.label(f"Current provider: {providers[current_provider]}").classes("text-xs text-slate-500")
 
-            ui.label("OpenAI").classes("text-sm font-bold text-slate-800")
-            with ui.column().classes("w-full mb-3 gap-2"):
-                if current["openai_key_set"]:
-                    with ui.row().classes("items-center gap-2 w-full").style(
-                        "background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;"
-                        "padding:8px 12px;margin-bottom:4px"
-                    ):
-                        ui.icon("check_circle").style("color:#16a34a;font-size:1.1rem")
-                        ui.label(f"API key saved ({current['openai_key_hint']})").style(
-                            "color:#15803d;font-size:0.85rem;font-weight:500"
-                        )
-                    openai_key_input = ui.input(
-                        label="Replace API Key",
-                        password=True,
-                        password_toggle_button=True,
-                        placeholder="Enter a new key to replace the saved one",
-                    ).classes("w-full").props('outlined dense clearable')
-                else:
-                    with ui.row().classes("items-center gap-2 w-full").style(
-                        "background:#fef2f2;border:1px solid #fecaca;border-radius:8px;"
-                        "padding:8px 12px;margin-bottom:4px"
-                    ):
-                        ui.icon("warning").style("color:#dc2626;font-size:1.1rem")
-                        ui.label("No OpenAI API key saved").style(
-                            "color:#991b1b;font-size:0.85rem;font-weight:500"
-                        )
-                    openai_key_input = ui.input(
-                        label="API Key",
-                        password=True,
-                        password_toggle_button=True,
-                        placeholder="sk-...",
-                    ).classes("w-full").props('outlined dense clearable')
-                openai_key_input.style("pointer-events:auto")
-                ui.label("Get your API key →").style(
-                    "font-size:0.8rem;color:#3b82f6;text-decoration:underline;cursor:pointer"
-                ).on("click", lambda: webbrowser.open("https://platform.openai.com/api-keys"))
+            key_urls = {
+                "openai": "https://platform.openai.com/api-keys",
+                "gemini": "https://aistudio.google.com/apikey",
+                "claude": "https://platform.claude.com/keys/api-keys",
+            }
+            key_inputs = {}
+            openai_model_input = None
+            for provider, label in providers.items():
+                with ui.column().classes("w-full gap-2").bind_visibility_from(
+                    provider_input, "value", backward=lambda value, choice=provider: value == choice,
+                ):
+                    has_key = current[f"{provider}_key_set"]
+                    if has_key:
+                        with ui.row().classes("items-center gap-2 text-sm text-green-700"):
+                            ui.icon("check_circle").props("aria-hidden=true")
+                            ui.label(f"{label} API key saved ({current[f'{provider}_key_hint']})")
+                    key_inputs[provider] = ui.input(
+                        label=f"Replace {label} API key" if has_key else f"{label} API key",
+                        password=True, password_toggle_button=True,
+                        placeholder="Leave blank to keep saved key" if has_key else "",
+                    ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
+                        "pointer-events:auto"
+                    )
+                    ui.link(f"Get an API key from {label}", key_urls[provider], new_tab=True)
+                    if provider == "openai":
+                        openai_model_input = ui.input(
+                            label="Model", value=current["openai_model"],
+                        ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
+                    else:
+                        ui.label(
+                            f"Model: {DEFAULT_RECEIPT_AI_MODELS[provider]}. Keys are saved in secure storage."
+                        ).classes("text-xs text-slate-500")
 
-            openai_model_input = ui.input(
-                label="Model",
-                value=current["openai_model"],
-            ).classes("w-full").props('outlined dense clearable')
-            openai_model_input.style("pointer-events:auto")
+            def _save_receipt_ai():
+                provider = provider_input.value
+                if provider not in key_inputs:
+                    ui.notify("Choose a receipt AI provider before saving.", type="warning")
+                    return
+                key = key_inputs[provider].value or None
+                model = openai_model_input.value if provider == "openai" and openai_model_input is not None else None
+                warnings = svc.save_settings(
+                    receipt_ai_provider=provider,
+                    openai_key=key if provider == "openai" else None,
+                    openai_model=model,
+                    gemini_key=key if provider == "gemini" else None,
+                    claude_key=key if provider == "claude" else None,
+                )
+                _notify_save("Receipt AI", warnings)
+                _receipt_ai_settings.refresh()
+                _setup_notice.refresh()
 
-            ui.label("Gemini").classes("text-sm font-bold text-slate-800 mt-3")
-            if current["gemini_key_set"]:
-                ui.label(f"Gemini API key saved ({current['gemini_key_hint']})").classes("text-sm text-green-700")
-            gemini_key_input = ui.input(
-                label="Replace Gemini API key" if current["gemini_key_set"] else "Gemini API key",
-                password=True,
-                password_toggle_button=True,
-                placeholder="Leave blank to keep saved key" if current["gemini_key_set"] else "",
-            ).classes("w-full").props('outlined dense clearable autocomplete="new-password"')
-            gemini_key_input.style("pointer-events:auto")
-            ui.label(f"Model: {DEFAULT_GEMINI_MODEL}. Gemini keys are saved only in secure storage.").classes(
-                "text-xs text-slate-500"
-            )
-            ui.link("Get a Gemini API key", "https://aistudio.google.com/apikey", new_tab=True)
+            with ui.row().classes("w-full items-center justify-between gap-2"):
+                ui.button("What is sent to AI?", on_click=_receipt_ai_privacy_dialog).props(
+                    'flat no-caps color=primary aria-haspopup="dialog"'
+                )
+                ui.button("Save Receipt AI Settings", icon="save", on_click=_save_receipt_ai).props(
+                    "no-caps unelevated color=primary"
+                ).classes("action-btn")
+            ui.label("Optional expense-type suggestions still use OpenAI.").classes("text-xs text-slate-500")
 
-        with ui.card().classes("w-full mb-6").style("border-radius:16px;padding:32px;max-width:640px"):
+        @ui.refreshable
+        def _oracle_settings():
+            current = svc.get_settings()
             ui.label("Oracle Expense Portal").classes("text-base font-bold text-slate-800 mb-4")
 
             oracle_url_input = ui.input(
@@ -6900,11 +6972,6 @@ def page_settings():
                 "Used once per browser launch on the saved HTTPS portal only. "
                 "Complete MFA or redirected SSO manually in the browser."
             ).classes("text-xs text-slate-500 mt-2")
-            if keychain_credentials.is_keychain_access_gated():
-                ui.button(
-                    "Enable secure storage", icon="vpn_key",
-                    on_click=lambda: _show_keychain_secure_storage_dialog(str(ui.context.client.id)),
-                ).props("flat no-caps")
             if current["oracle_login_error"]:
                 ui.label(current["oracle_login_error"]).classes("text-sm text-red-600")
             if current["oracle_login_rejected"]:
@@ -6928,38 +6995,46 @@ def page_settings():
                 if error:
                     ui.notify(error, type="negative", timeout=8000)
                     return
-                oracle_password_input.value = ""
                 ui.notify("Saved Oracle sign-in removed", type="positive")
-                ui.navigate.to("/settings")
+                _oracle_settings.refresh()
 
             if current["oracle_login_saved"]:
                 ui.button("Forget saved sign-in", on_click=_forget_oracle).props("flat no-caps color=negative")
 
-        def _save():
-            warnings = svc.save_settings(
-                oracle_url=oracle_url_input.value,
-                approver=approver_input.value or "",
-                openai_key=openai_key_input.value or None,
-                openai_model=openai_model_input.value,
-                receipt_ai_provider=provider_input.value,
-                gemini_key=gemini_key_input.value or None,
-                nav_menu_label=nav_label_input.value,
-                oracle_username=oracle_username_input.value or "",
-                oracle_password=oracle_password_input.value or None,
-            )
-            gemini_key_input.value = ""
-            oracle_password_input.value = ""
-            if warnings:
-                for w in warnings:
-                    ui.notify(w, type="warning", timeout=8000)
-            else:
-                ui.notify("Settings saved", type="positive")
-            # Reload the settings page so the API key status indicator updates
-            ui.timer(0.5, lambda: ui.navigate.to("/settings"), once=True)
+            def _save_oracle():
+                warnings = svc.save_settings(
+                    oracle_url=oracle_url_input.value,
+                    approver=approver_input.value or "",
+                    nav_menu_label=nav_label_input.value,
+                    oracle_username=oracle_username_input.value or "",
+                    oracle_password=oracle_password_input.value or None,
+                )
+                _notify_save("Oracle", warnings)
+                _oracle_settings.refresh()
+                _setup_notice.refresh()
 
-        ui.button("Save Settings", icon="save", on_click=_save).props(
-            "no-caps unelevated color=primary"
-        ).classes("action-btn")
+            ui.button("Save Oracle Settings", icon="save", on_click=_save_oracle).props(
+                "no-caps unelevated color=primary"
+            ).classes("action-btn self-end")
+
+        _setup_notice()
+        ui.html('<div class="section-title">Settings</div>')
+        ui.html('<div class="section-subtitle">Credentials and configuration</div>')
+        if keychain_credentials.is_keychain_access_gated():
+            ui.button(
+                "Enable secure storage", icon="vpn_key",
+                on_click=lambda: _show_keychain_secure_storage_dialog(str(ui.context.client.id)),
+            ).props("flat no-caps").classes("mb-3")
+
+        with ui.card().classes("w-full mb-6").style(
+            "border-radius:16px;padding:32px;max-width:640px"
+        ).props('role=region aria-label="Receipt AI settings"'):
+            _receipt_ai_settings()
+
+        with ui.card().classes("w-full mb-6").style(
+            "border-radius:16px;padding:32px;max-width:640px"
+        ).props('role=region aria-label="Oracle settings"'):
+            _oracle_settings()
 
         # ---- Factory reset ----
         with ui.card().classes("w-full mt-8").style(

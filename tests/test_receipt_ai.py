@@ -9,7 +9,7 @@ import httpx
 
 from browser_automation import analyze_receipts_with_llm
 from expense_lines_cache import load_receipt_line_matches, save_expense_lines_cache
-from receipt_ai import request_gemini_json
+from receipt_ai import request_claude_json, request_gemini_json
 from web.service import ExpenseService
 
 
@@ -23,8 +23,20 @@ def _gemini_response(result):
     }]})
 
 
-class GeminiReceiptTests(unittest.TestCase):
+def _claude_response(result):
+    return httpx.Response(200, json={"stop_reason": "end_turn", "content": [
+        {"type": "thinking", "thinking": "Internal thought"},
+        {"type": "text", "text": json.dumps(result)},
+    ]})
+
+
+class ReceiptProviderTests(unittest.TestCase):
     def test_selected_provider_scans_images_and_pdfs_and_matches_transactions(self):
+        for provider in ("gemini", "claude"):
+            with self.subTest(provider=provider):
+                self._exercise_provider(provider)
+
+    def _exercise_provider(self, provider):
         with tempfile.TemporaryDirectory() as temp:
             app_dir = Path(temp)
             image = app_dir / "receipt.jpg"
@@ -32,7 +44,7 @@ class GeminiReceiptTests(unittest.TestCase):
             image.write_bytes(b"synthetic-image")
             pdf.write_bytes(b"%PDF-synthetic")
             (app_dir / "state.json").write_text(json.dumps({"receipt_paths": [str(image), str(pdf)]}))
-            (app_dir / "settings.json").write_text('{"receipt_ai_provider": "gemini"}')
+            (app_dir / "settings.json").write_text(json.dumps({"receipt_ai_provider": provider}))
             save_expense_lines_cache(app_dir, [{
                 "line_id": "line-1", "merchant_name": "Billing Alias", "amount": "18.50",
                 "currency": "USD", "transaction_date": "2026-03-10",
@@ -41,23 +53,43 @@ class GeminiReceiptTests(unittest.TestCase):
             match_requests = []
 
             def handle(request):
-                self.assertEqual(request.url.host, "generativelanguage.googleapis.com")
-                self.assertEqual(request.url.path, "/v1beta/models/gemini-4-hydrogen:generateContent")
-                self.assertEqual(request.headers["x-goog-api-key"], "synthetic-gemini-key")
                 self.assertFalse(request.url.query)
                 payload = json.loads(request.content)
-                self.assertEqual(payload["generationConfig"]["responseMimeType"], "application/json")
-                parts = payload["contents"][0]["parts"]
+                if provider == "gemini":
+                    self.assertEqual(request.url.host, "generativelanguage.googleapis.com")
+                    self.assertEqual(request.url.path, "/v1beta/models/gemini-4-hydrogen:generateContent")
+                    self.assertEqual(request.headers["x-goog-api-key"], "synthetic-gemini-key")
+                    self.assertEqual(payload["generationConfig"]["responseMimeType"], "application/json")
+                    parts = payload["contents"][0]["parts"]
+                    reply = _gemini_response
+                    text = parts[0]["text"]
+                else:
+                    self.assertEqual(request.url.host, "api.anthropic.com")
+                    self.assertEqual(request.url.path, "/v1/messages")
+                    self.assertEqual(request.headers["x-api-key"], "synthetic-claude-key")
+                    self.assertEqual(request.headers["anthropic-version"], "2023-06-01")
+                    self.assertEqual(payload["model"], "claude-haiku-5-5")
+                    parts = payload["messages"][0]["content"]
+                    reply = _claude_response
+                    self.assertEqual(parts[-1]["type"], "text")
+                    text = parts[-1]["text"]
                 if len(parts) == 2:
-                    obj = parts[1]["inlineData"]
-                    documents.append((obj["mimeType"], base64.b64decode(obj["data"])))
-                    is_pdf = obj["mimeType"] == "application/pdf"
-                    return _gemini_response({
+                    if provider == "gemini":
+                        obj = parts[1]["inlineData"]
+                        mime_type = obj["mimeType"]
+                    else:
+                        obj = parts[0]["source"]
+                        mime_type = obj["media_type"]
+                        self.assertEqual(obj["type"], "base64")
+                        self.assertEqual(parts[0]["type"], "document" if mime_type == "application/pdf" else "image")
+                    documents.append((mime_type, base64.b64decode(obj["data"])))
+                    is_pdf = mime_type == "application/pdf"
+                    return reply({
                         "vendor": "River Cafe", "total_amount": 18.50 if is_pdf else 9.00,
                         "receipt_date": "2026-03-10", "currency": "USD",
                     })
-                match_requests.append(parts[0]["text"])
-                return _gemini_response({
+                match_requests.append(text)
+                return reply({
                     "best_receipt": str(pdf), "confidence": 0.9, "reason": "River Cafe receipt.pdf",
                 })
 
@@ -65,9 +97,13 @@ class GeminiReceiptTests(unittest.TestCase):
             with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch(
                 "receipt_ai.httpx.post", client.post,
             ), patch(
-                "keychain_credentials.get_keychain_gemini_key", return_value="synthetic-gemini-key",
+                f"keychain_credentials.get_keychain_{provider}_key", return_value=f"synthetic-{provider}-key",
             ), patch.object(
-                service, "_get_openai_key", side_effect=AssertionError("Gemini must not use the OpenAI key"),
+                service, "_get_openai_key", side_effect=AssertionError("Selected provider must not use the OpenAI key"),
+            ), patch(
+                "browser_automation.build_openai_client", side_effect=AssertionError("Unexpected OpenAI scan"),
+            ), patch(
+                "receipt_matching.build_openai_client", side_effect=AssertionError("Unexpected OpenAI match"),
             ):
                 self.assertEqual(service.analyze_receipts(), {"analyzed": 2})
                 self.assertEqual(service.rescan_receipts([str(pdf)]), {"rescanned": 1})
@@ -92,6 +128,27 @@ class GeminiReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Check your API key in Settings") as caught:
                 request_gemini_json(api_key="synthetic-secret", model="gemini-test", prompt="Receipt")
         self.assertNotIn("synthetic-secret", str(caught.exception))
+
+    def test_claude_rejects_unsupported_documents_before_sending(self):
+        with patch("receipt_ai.httpx.post") as post:
+            with self.assertRaisesRegex(RuntimeError, "Convert it to JPEG, PNG, or PDF"):
+                request_claude_json(
+                    api_key="synthetic-key", model="claude-test", prompt="Receipt",
+                    inline_document=("image/heic", "synthetic-data"),
+                )
+        post.assert_not_called()
+
+    def test_claude_access_errors_and_incomplete_responses_do_not_expose_payloads(self):
+        for response, message in (
+            (httpx.Response(401, text="synthetic-secret"), "Check your API key in Settings"),
+            (httpx.Response(200, json={"stop_reason": "max_tokens", "content": [
+                {"type": "text", "text": "synthetic-secret"},
+            ]}), "stopped before completing the response"),
+        ):
+            with self.subTest(message=message), patch("receipt_ai.httpx.post", return_value=response):
+                with self.assertRaisesRegex(RuntimeError, message) as caught:
+                    request_claude_json(api_key="synthetic-secret", model="claude-test", prompt="Receipt")
+                self.assertNotIn("synthetic-secret", str(caught.exception))
 
     def test_existing_openai_pdf_scan_still_uploads_and_cleans_up(self):
         client = Mock()

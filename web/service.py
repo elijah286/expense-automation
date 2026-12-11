@@ -46,7 +46,7 @@ from classification.service import choose_expense_type_with_ai, classify_transac
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from portal_expense_types import get_expense_type_options
-from receipt_ai import DEFAULT_GEMINI_MODEL, ReceiptAIConfig, ReceiptAIProvider
+from receipt_ai import DEFAULT_RECEIPT_AI_MODELS, RECEIPT_AI_LABELS, ReceiptAIConfig, ReceiptAIProvider
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -597,7 +597,7 @@ class ExpenseService:
             merchant_key,
             get_expense_type_options(),
             api_key=self._get_openai_key(),
-            model=raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
+            model=self._get_openai_model(raw),
             http_verify_preferred=raw.get("openai_http_verify"),
         )
 
@@ -2005,39 +2005,47 @@ class ExpenseService:
     def get_receipt_ai_config(self) -> ReceiptAIConfig:
         raw = self._load_settings_raw()
         provider = raw.get("receipt_ai_provider", "openai")
-        if provider == "gemini":
-            return ReceiptAIConfig("gemini", DEFAULT_GEMINI_MODEL, keychain_credentials.get_keychain_gemini_key())
         if provider == "openai":
-            model = raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
-            return ReceiptAIConfig("openai", model, self._get_openai_key())
-        raise ValueError("Invalid receipt AI provider. Choose OpenAI or Gemini in Settings.")
+            return ReceiptAIConfig(provider, self._get_openai_model(raw), self._get_openai_key())
+        if provider == "gemini":
+            return ReceiptAIConfig(
+                provider, DEFAULT_RECEIPT_AI_MODELS[provider], keychain_credentials.get_keychain_gemini_key(),
+            )
+        if provider == "claude":
+            return ReceiptAIConfig(
+                provider, DEFAULT_RECEIPT_AI_MODELS[provider], keychain_credentials.get_keychain_claude_key(),
+            )
+        raise ValueError("Invalid receipt AI provider. Select a supported provider in Settings.")
 
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
         raw = self._load_settings_raw()
-        openai_key = self._get_openai_key()
-        gemini_key = keychain_credentials.get_keychain_gemini_key()
+        ai_keys = {
+            "openai": self._get_openai_key(),
+            "gemini": keychain_credentials.get_keychain_gemini_key(),
+            "claude": keychain_credentials.get_keychain_claude_key(),
+        }
         oracle_error = ""
         try:
             oracle = keychain_credentials.get_oracle_credentials()
         except RuntimeError as exc:
             oracle = {}
             oracle_error = str(exc)
-        return {
+        settings = {
             "oracle_url": raw.get("legacy_url", ""),
             "approver": raw.get("approver", ""),
-            "openai_key_set": bool(openai_key),
-            "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
-            "openai_model": raw.get("openai_model", "gpt-4.1-mini"),
+            "openai_model": self._get_openai_model(raw),
             "receipt_ai_provider": raw.get("receipt_ai_provider", "openai"),
-            "gemini_key_set": bool(gemini_key),
-            "gemini_key_hint": f"...{gemini_key[-4:]}" if len(gemini_key) >= 4 else "",
             "nav_menu_label": raw.get("nav_menu_label", ""),
             "oracle_username": oracle.get("username", ""),
             "oracle_login_saved": bool(oracle.get("password")),
             "oracle_login_rejected": oracle.get("rejected") == "true",
             "oracle_login_error": oracle_error,
         }
+        for provider, key in ai_keys.items():
+            settings[f"{provider}_key_set"] = bool(key)
+            settings[f"{provider}_key_hint"] = f"...{key[-4:]}" if len(key) >= 4 else ""
+        return settings
 
     def credentials_ready(self) -> bool:
         """True when all required secrets/credentials have been entered."""
@@ -2045,7 +2053,7 @@ class ExpenseService:
         return bool(
             s["oracle_url"]
             and str(s.get("approver", "")).strip()
-            and s["receipt_ai_provider"] in ("openai", "gemini")
+            and s["receipt_ai_provider"] in tuple(RECEIPT_AI_LABELS)
             and s[f"{s['receipt_ai_provider']}_key_set"]
         )
 
@@ -2054,10 +2062,10 @@ class ExpenseService:
         s = self.get_settings()
         missing: list[str] = []
         provider = s["receipt_ai_provider"]
-        if provider not in ("openai", "gemini"):
+        if provider not in tuple(RECEIPT_AI_LABELS):
             missing.append("Receipt AI provider")
         elif not s[f"{provider}_key_set"]:
-            missing.append("Gemini API Key" if provider == "gemini" else "OpenAI API Key")
+            missing.append(f"{RECEIPT_AI_LABELS[provider]} API Key")
         if not s["oracle_url"]:
             missing.append("Oracle Portal URL")
         if not str(s.get("approver", "")).strip():
@@ -2076,10 +2084,11 @@ class ExpenseService:
         *,
         receipt_ai_provider: ReceiptAIProvider | None = None,
         gemini_key: str | None = None,
+        claude_key: str | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
-        if receipt_ai_provider is not None and receipt_ai_provider not in ("openai", "gemini"):
-            return ["Choose OpenAI or Gemini as the receipt AI provider."]
+        if receipt_ai_provider is not None and receipt_ai_provider not in tuple(RECEIPT_AI_LABELS):
+            return ["Select a supported receipt AI provider in Settings."]
         warnings: list[str] = []
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
@@ -2115,6 +2124,9 @@ class ExpenseService:
         if gemini_key and gemini_key.strip():
             if keychain_credentials.set_keychain_gemini_key(gemini_key):
                 warnings.append("Gemini API key was not saved. Enable or unlock secure storage and try again.")
+        if claude_key and claude_key.strip():
+            if keychain_credentials.set_keychain_claude_key(claude_key):
+                warnings.append("Claude API key was not saved. Enable or unlock secure storage and try again.")
 
         os.environ["OPENAI_API_KEY"] = openai_key.strip() if openai_key and openai_key.strip() else self._get_openai_key()
         if openai_model and openai_model.strip():
@@ -2142,6 +2154,9 @@ class ExpenseService:
         if raw.get("openai_api_key"):
             return str(raw["openai_api_key"]).strip()
         return os.environ.get("OPENAI_API_KEY", "") or ""
+
+    def _get_openai_model(self, raw: dict[str, Any]) -> str:
+        return raw.get("openai_model") or os.environ.get("OPENAI_MODEL") or DEFAULT_RECEIPT_AI_MODELS["openai"]
 
     def _set_openai_key(self, key: str) -> str | None:
         err = keychain_credentials.set_keychain_openai_key(key)

@@ -34,6 +34,7 @@ def _coerce_blob(raw: Any) -> dict[str, str] | None:
     return {
         "openai_api_key": str(raw.get("openai_api_key") or "").strip(),
         "gemini_api_key": str(raw.get("gemini_api_key") or "").strip(),
+        "claude_api_key": str(raw.get("claude_api_key") or "").strip(),
     }
 
 
@@ -159,6 +160,10 @@ def get_keychain_gemini_key() -> str:
     return _load_blob().get("gemini_api_key", "")
 
 
+def get_keychain_claude_key() -> str:
+    return _load_blob().get("claude_api_key", "")
+
+
 def get_keychain_expense_password() -> str:
     return get_oracle_credentials().get("password", "")
 
@@ -169,6 +174,10 @@ def set_keychain_openai_key(key: str) -> str | None:
 
 def set_keychain_gemini_key(key: str) -> str | None:
     return _update_ai_keys(gemini_api_key=key.strip())
+
+
+def set_keychain_claude_key(key: str) -> str | None:
+    return _update_ai_keys(claude_api_key=key.strip())
 
 
 def _update_ai_keys(**keys: str) -> str | None:
@@ -308,7 +317,7 @@ def delete_keychain_openai_key() -> None:
 def clear_keychain_ai_keys() -> str | None:
     if _keychain_gated:
         return 'Open the "Secure storage" notice and choose Continue before removing AI provider keys.'
-    if _update_ai_keys(openai_api_key="", gemini_api_key=""):
+    if _update_ai_keys(openai_api_key="", gemini_api_key="", claude_api_key=""):
         return "Could not remove AI provider keys from the system keychain."
     return None
 

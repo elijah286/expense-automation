@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import httpx
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from receipt_ai import ReceiptAIProvider, request_gemini_json
+from receipt_ai import RECEIPT_AI_LABELS, ReceiptAIProvider, request_claude_json, request_gemini_json
 
 if TYPE_CHECKING:
     from openai import OpenAI
@@ -622,6 +622,7 @@ def analyze_receipts_with_llm(
             on_status("LLM receipt parse skipped (no API key).")
         return []
 
+    provider_label = RECEIPT_AI_LABELS[provider]
     client = (
         build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
         if provider == "openai" else None
@@ -685,21 +686,22 @@ def analyze_receipts_with_llm(
         if client is not None:
             raw_text = _request_openai_receipt(client, model, prompt, path_obj, mime_type)
         else:
-            raw_text = request_gemini_json(
+            request_json = request_claude_json if provider == "claude" else request_gemini_json
+            raw_text = request_json(
                 api_key=api_key,
                 model=model,
                 prompt=prompt,
-                inline_document=_gemini_receipt_document(path_obj, mime_type),
+                inline_document=_inline_receipt_document(path_obj, mime_type, provider_label),
             )
         json_text = normalize_json_text(raw_text)
         try:
             parsed = json.loads(json_text)
         except json.JSONDecodeError:
-            if provider == "gemini":
-                raise RuntimeError(f"Gemini returned invalid receipt JSON for {path_obj.name}.") from None
+            if provider != "openai":
+                raise RuntimeError(f"{provider_label} returned invalid receipt JSON for {path_obj.name}.") from None
             parsed = {"raw_response": raw_text}
-        if provider == "gemini" and not isinstance(parsed, dict):
-            raise RuntimeError(f"Gemini did not return a receipt object for {path_obj.name}.")
+        if provider != "openai" and not isinstance(parsed, dict):
+            raise RuntimeError(f"{provider_label} did not return a receipt object for {path_obj.name}.")
         if isinstance(parsed, dict):
             _normalize_receipt_date_fields(parsed)
             _normalize_receipt_currency_root(parsed)
@@ -718,13 +720,13 @@ def analyze_receipts_with_llm(
     return analyses
 
 
-def _gemini_receipt_document(path: Path, mime_type: str) -> tuple[str, str]:
+def _inline_receipt_document(path: Path, mime_type: str, provider_label: str) -> tuple[str, str]:
     if path.suffix.lower() in {".gif", ".tiff"}:
         from PIL import Image, ImageOps
 
         with Image.open(path) as image:
             if getattr(image, "n_frames", 1) != 1:
-                raise RuntimeError(f"Convert {path.name} to a PDF before scanning it with Gemini.")
+                raise RuntimeError(f"Convert {path.name} to a PDF before scanning it with {provider_label}.")
             buffer = io.BytesIO()
             ImageOps.exif_transpose(image).convert("RGB").save(buffer, format="PNG")
         return "image/png", base64.b64encode(buffer.getvalue()).decode("ascii")
