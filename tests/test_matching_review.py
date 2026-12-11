@@ -148,6 +148,10 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.build_page()
+        self.click(self.button("Possible Receipts (1)"))
+        await asyncio.sleep(0)
+        self.assertNotIn("Second merchant", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})
+        self.build_page(b"line=one&report=__uncategorized__&filter=possible")
         self.click(self.button("Review 1 possible receipt"))
         await asyncio.sleep(0)
         self.assertIn("Possible match", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})

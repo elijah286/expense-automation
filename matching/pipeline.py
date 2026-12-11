@@ -135,11 +135,16 @@ def _is_tip_item(desc: object) -> bool:
     return bool(_TIP_RE.search(str(desc or "")))
 
 
+def _currency(value: object) -> str:
+    code = str(value or "").strip().upper()
+    return "CNY" if code == "RMB" else code
+
+
 def _txn_currency(txn: dict[str, Any]) -> str:
-    t_cur = str(txn.get("currency") or "").strip().upper()
+    t_cur = _currency(txn.get("currency"))
     if not t_cur:
         m = re.search(r"[A-Z]{3}", str(txn.get("amount") or ""))
-        t_cur = m.group(0) if m else ""
+        t_cur = _currency(m.group(0)) if m else ""
     return t_cur
 
 
@@ -151,7 +156,7 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
         return None
     deltas: list[float] = []
 
-    nat_cur = str(receipt.get("currency") or "").strip().upper()
+    nat_cur = _currency(receipt.get("currency"))
     if nat_cur == t_cur:
         for key in ("matched_amount", "total_amount", "subtotal"):
             a = _to_amount(receipt.get(key))
@@ -165,7 +170,7 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
         for item in items:
             if not isinstance(item, dict):
                 continue
-            currency = str(item.get("currency") or nat_cur).strip().upper()
+            currency = _currency(item.get("currency")) or nat_cur
             amt = _to_amount(item.get("amount"))
             if currency != t_cur or amt is None:
                 continue
@@ -180,7 +185,7 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
                 deltas.append(abs(t_amt - sum(non_tip_amts)))
 
     cc_amt = _to_amount(receipt.get("card_charged_amount"))
-    cc_cur = str(receipt.get("card_charged_currency") or "").strip().upper()
+    cc_cur = _currency(receipt.get("card_charged_currency"))
     if cc_amt is not None and cc_cur == t_cur:
         deltas.append(abs(t_amt - cc_amt))
 

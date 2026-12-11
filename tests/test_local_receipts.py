@@ -38,6 +38,29 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertEqual(merged["currency"], "")
         self.assertIn("verify", merged["notes"])
 
+    def test_searchable_pdf_can_recover_an_explicit_purchase_date_without_another_model_call(self):
+        primary = {**_RECEIPT, "receipt_date": None}
+        cases = (
+            ("Date de paiement: 19.03.26\nPrint date: 2026-03-21", "2026-03-19"),
+            ("Purchase date: 03/04/26", ""),
+            ("Print date: 2026-03-19", ""),
+            ("Date paid: 2026-03-19\nSale date: 2026-03-20", ""),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for index, (text, expected_date) in enumerate(cases):
+                path = Path(temp) / f"demo-{index}.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((50, 60), text)
+                    pdf.save(path)
+                with self.subTest(text=text), patch("local_receipts.local_reader") as factory:
+                    factory.return_value.return_value = primary
+                    receipt, = analyze_receipts_locally(
+                        [str(path)], Path(temp), on_status=lambda _: None, cancel_check=lambda: False,
+                    )
+                    self.assertEqual(receipt["receipt_date"], expected_date)
+                    self.assertEqual(receipt["total_amount"], primary["total_amount"])
+                    factory.return_value.assert_called_once()
+
     def test_multi_image_jpeg_uses_its_visible_primary_frame(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "photo.jpeg"

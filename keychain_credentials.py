@@ -21,10 +21,9 @@ ORACLE_CREDENTIALS = "oracle_credentials_v1"
 _rlock = threading.RLock()
 _blob: dict[str, str] | None = None
 _loaded = False
-_oracle_blob: dict[str, str] | None = None
+_oracle_blob: dict[str, str] | str | None = None  # A cached read error is reported without prompting again.
 
-# When True, skip all keyring access (returns empty AI keys) until the user
-# consents in the web UI. The desktop (Tk) app never enables this.
+# When True, skip keyring access until the user continues in the secure storage notice.
 _keychain_gated = False
 
 
@@ -64,18 +63,37 @@ def is_keychain_access_gated() -> bool:
     return _keychain_gated
 
 
-def grant_keychain_access_after_user_consent() -> None:
-    """Call after the user acknowledges the OS keychain prompt; loads secrets from keyring."""
+def grant_keychain_access_after_user_consent(*, preload_oracle: bool = False) -> str | None:
+    """Load secrets after the in-app notice, before allowing other reads."""
     global _keychain_gated, _loaded, _blob, _oracle_blob
     with _rlock:
-        _keychain_gated = False
+        _keychain_gated = True
         _loaded = False
         _blob = None
         _oracle_blob = None
-    warm_up()
+        _load_blob(after_consent=True, report_access_failure=preload_oracle)
+        if preload_oracle:
+            try:
+                _oracle_blob = _read_oracle_credentials()
+            except RuntimeError as exc:
+                _oracle_blob = str(exc)
+        _keychain_gated = False
+        return _oracle_blob if isinstance(_oracle_blob, str) else None
 
 
-def _load_blob() -> dict[str, str]:
+def _read_ai_keyring_entry(account: str, *, report_access_failure: bool) -> str | None:
+    import keyring
+    from keyring.errors import KeyringError
+
+    try:
+        return keyring.get_password(KEYRING_SERVICE, account)
+    except (KeyringError, OSError, RuntimeError):
+        if report_access_failure:
+            raise RuntimeError("Could not unlock saved credentials in Keychain.") from None
+        return None
+
+
+def _load_blob(*, after_consent: bool = False, report_access_failure: bool = False) -> dict[str, str]:
     """Populate _blob from Keychain (prefer single v1 entry).
 
     Each macOS Security.framework / ``security`` invocation can produce its own prompt.
@@ -86,8 +104,10 @@ def _load_blob() -> dict[str, str]:
     ``get_keychain_openai_key`` call.
     """
     global _blob, _loaded
+    if _keychain_gated and not after_consent:
+        return {"openai_api_key": ""}
     with _rlock:
-        if _keychain_gated:
+        if _keychain_gated and not after_consent:
             return {"openai_api_key": ""}
 
         if _loaded and _blob is not None:
@@ -95,11 +115,7 @@ def _load_blob() -> dict[str, str]:
 
         import keyring
 
-        v1_raw: str | None = None
-        try:
-            v1_raw = keyring.get_password(KEYRING_SERVICE, KEYRING_CREDENTIALS_V1)
-        except Exception:
-            v1_raw = None
+        v1_raw = _read_ai_keyring_entry(KEYRING_CREDENTIALS_V1, report_access_failure=report_access_failure)
 
         v1_needs_clean_persist = False
         v1_usable = False
@@ -124,10 +140,7 @@ def _load_blob() -> dict[str, str]:
 
         oa = ""
         if not v1_usable:
-            try:
-                oa = (keyring.get_password(KEYRING_SERVICE, LEGACY_OPENAI) or "").strip()
-            except Exception:
-                pass
+            oa = (_read_ai_keyring_entry(LEGACY_OPENAI, report_access_failure=report_access_failure) or "").strip()
 
         merged = {"openai_api_key": oa}
         _blob = merged
@@ -148,7 +161,7 @@ def _load_blob() -> dict[str, str]:
 
 
 def warm_up() -> None:
-    """Load credentials at startup so Keychain prompts once, early."""
+    """Populate the AI credential cache when secure storage is accessible."""
     _load_blob()
 
 
@@ -166,13 +179,13 @@ def set_keychain_openai_key(key: str) -> str | None:
 
 def _update_ai_keys(**keys: str) -> str | None:
     global _blob, _loaded
-    if _keychain_gated:
-        return (
-            'Open the "Secure storage" notice and choose Continue to save your API key in the system keychain.'
-            if any(keys.values())
-            else None
-        )
     with _rlock:
+        if _keychain_gated:
+            return (
+                'Open the "Secure storage" notice and choose Continue to save your API key in the system keychain.'
+                if any(keys.values())
+                else None
+            )
         b = {**_load_blob(), **keys}
         try:
             _persist_v1(b)
@@ -195,32 +208,41 @@ def oracle_origin(url: str) -> str:
     return f"https://{host}:{port if port is not None else 443}"
 
 
+def _read_oracle_credentials() -> dict[str, str]:
+    import keyring
+    from keyring.errors import KeyringError
+
+    try:
+        raw = keyring.get_password(KEYRING_SERVICE, ORACLE_CREDENTIALS)
+        data = json.loads(raw) if raw else {}
+        if not isinstance(data, dict) or any(not isinstance(v, str) for v in data.values()):
+            raise ValueError("Invalid Oracle credential entry")
+        if data and (
+            not data.get("username", "").strip()
+            or not data.get("password")
+            or data.get("rejected", "") not in ("", "true")
+            or oracle_origin(data.get("origin", "")) != data.get("origin")
+        ):
+            raise ValueError("Incomplete Oracle credential entry")
+    except (KeyringError, OSError, RuntimeError, ValueError):
+        raise RuntimeError(
+            "Could not read Oracle sign-in from the system keychain. "
+            "Unlock secure storage or save your credentials again in Settings."
+        ) from None
+    return data
+
+
 def get_oracle_credentials() -> dict[str, str]:
     global _oracle_blob
+    if _keychain_gated:
+        return {}
     with _rlock:
         if _keychain_gated:
             return {}
         if _oracle_blob is None:
-            import keyring
-
-            try:
-                raw = keyring.get_password(KEYRING_SERVICE, ORACLE_CREDENTIALS)
-                data = json.loads(raw) if raw else {}
-                if not isinstance(data, dict) or any(not isinstance(v, str) for v in data.values()):
-                    raise ValueError("Invalid Oracle credential entry")
-                if data and (
-                    not data.get("username", "").strip()
-                    or not data.get("password")
-                    or data.get("rejected", "") not in ("", "true")
-                    or oracle_origin(data.get("origin", "")) != data.get("origin")
-                ):
-                    raise ValueError("Incomplete Oracle credential entry")
-            except Exception:
-                raise RuntimeError(
-                    "Could not read Oracle sign-in from the system keychain. "
-                    "Unlock secure storage or save your credentials again in Settings."
-                ) from None
-            _oracle_blob = data
+            _oracle_blob = _read_oracle_credentials()
+        if isinstance(_oracle_blob, str):
+            raise RuntimeError(_oracle_blob)
         return _oracle_blob.copy()
 
 

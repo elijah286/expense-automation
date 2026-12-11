@@ -34,7 +34,9 @@ from local_qwen import LocalScanCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
+from web import startup
 from web.env_paths import user_data_dir
+from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
 
 
 def _prefs_path() -> Path:
@@ -51,16 +53,10 @@ def _save_pref(key: str, value: Any) -> None:
     atomic_write_json(_prefs_path(), prefs)
 
 
-# Only gate keychain access if user hasn't previously consented
 _prefs = _load_prefs()
-if not _prefs.get("keychain_consented"):
+# macOS can ask again even after consent, for example after an app update.
+if sys.platform == "darwin" or not _prefs.get("keychain_consented"):
     keychain_credentials.enable_keychain_access_gate()
-else:
-    # User previously consented — warm up keychain immediately
-    try:
-        keychain_credentials.warm_up()
-    except Exception:
-        pass
 
 from web.service import (
     ESTIMATED_MINUTES_PER_ASSISTED_LINE,
@@ -471,6 +467,7 @@ def _run_background(
 async def _run_receipt_scan(
     task_name: str, action: str, fn: Callable[[ReceiptAIConfig, Callable[[str], None]], dict[str, Any]], *,
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
+    on_done: Callable[[Any], None] | None = None,
 ) -> None:
     ai = await _confirm_receipt_ai(action, details=details)
     if not ai:
@@ -478,12 +475,17 @@ async def _run_receipt_scan(
     if ai.mode == "local":
         await _run_local_model(
             task_name, action, lambda on_status, _: fn(ai, on_status),
-            details=details, target=target, on_started=on_started,
+            details=details, target=target, on_started=on_started, on_done=on_done,
         )
     else:
-        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target)
+        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target, on_done=on_done)
         if worker and on_started:
             on_started()
+
+
+def _notify_matching_notice(result: dict[str, Any]) -> None:
+    if notice := result.get("notice"):
+        ui.notify(notice, type="warning", timeout=12000)
 
 
 async def _run_matching_job(
@@ -496,10 +498,13 @@ async def _run_matching_job(
     if ai.mode == "local":
         await _run_local_model(
             "Matching", action, lambda on_status, _: fn(ai, on_status),
-            target=target, on_started=on_started,
+            target=target, on_started=on_started, on_done=_notify_matching_notice,
         )
     else:
-        worker = _run_background("Matching", lambda on_status: fn(ai, on_status), success_message, target=target)
+        worker = _run_background(
+            "Matching", lambda on_status: fn(ai, on_status), success_message,
+            target=target, on_done=_notify_matching_notice,
+        )
         if worker and on_started:
             on_started()
 
@@ -560,6 +565,7 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
                     _do_scan,
                     target=target,
                     on_started=on_started,
+                    on_done=_notify_matching_notice,
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -577,96 +583,100 @@ async def _confirm_oracle_vpn(action: str, *, details: str = "") -> bool:
     return await _confirm_vpn(action, vpn_on=True, details=f"{instructions} {details}".strip())
 
 
-_keychain_notice_clients: set[str] = set()
+_keychain_notice_active = False
+_launch_keychain_offered = False
 
 
-def _finalize_keychain_notice_client(client_id: str) -> None:
-    _keychain_notice_clients.discard(client_id)
+def _offer_launch_keychain() -> bool:
+    return (
+        sys.platform == "darwin"
+        and bool(_prefs.get("keychain_consented"))
+        and not _launch_keychain_offered
+        and keychain_credentials.is_keychain_access_gated()
+    )
 
 
-def _run_keychain_unlock_then_reload() -> None:
-    done = threading.Event()
+async def _show_keychain_secure_storage_dialog(
+    *, on_continue: Callable[[], None] | None = None,
+) -> bool:
+    """Disclose the native prompt before opening the vault. Dismissal never grants access."""
+    global _keychain_notice_active
+    if _keychain_notice_active:
+        return False
+    _keychain_notice_active = True
+    is_mac = sys.platform == "darwin"
+    try:
+        with ui.dialog().props(
+            'no-backdrop-dismiss aria-labelledby="ea-keychain-title" aria-describedby="ea-keychain-detail"'
+        ) as dlg, ui.card().classes("w-full gap-3").style(
+            "max-width:30rem;border-radius:16px;padding:clamp(1rem,5vw,1.75rem)"
+        ):
+            ui.icon("lock_outline", size="sm").classes("text-primary").props("aria-hidden=true")
+            ui.html("Allow access to macOS Keychain?" if is_mac else "Enable secure storage?", tag="h2").classes(
+                "text-lg font-semibold leading-snug m-0"
+            ).props('id="ea-keychain-title"')
+            detail = (
+                "macOS may ask for your “login” Keychain password (usually the password you use to sign in "
+                "to this Mac) before Expense Automator can use your saved Oracle sign-in or AI provider keys."
+                if is_mac else
+                "Expense Automator uses your system's secure storage for AI provider keys and optional "
+                "Oracle sign-in. Your operating system may ask you to grant access."
+            )
+            ui.label(detail).classes("text-sm leading-relaxed").props('id="ea-keychain-detail"')
+            if is_mac:
+                ui.label(
+                    "Enter your Mac password only in the macOS dialog. Expense Automator never sees it."
+                ).classes("text-sm font-semibold leading-relaxed")
+            ui.label(
+                "Choose Not now to continue without Keychain access. You can unlock it later in Settings."
+                if is_mac else "You can enable secure storage later in Settings."
+            ).classes("text-sm leading-relaxed")
+            with ui.row().classes("items-center justify-end gap-2 w-full mt-2"):
+                ui.html("Not now", tag="button").props("type=button").classes("ea-keychain-action").on(
+                    "click", lambda: dlg.submit(False),
+                )
+                ui.html("Continue", tag="button").props("type=button").classes(
+                    "ea-keychain-action ea-keychain-continue",
+                ).on("click", lambda: dlg.submit(True))
 
-    def worker() -> None:
+        proceed = await dlg
+        if not dlg.is_deleted:
+            dlg.delete()
+        if not proceed:
+            return False
+        if on_continue:
+            on_continue()
         try:
-            keychain_credentials.grant_keychain_access_after_user_consent()
-            # Persist consent so we don't ask again
+            warning = await run.io_bound(
+                keychain_credentials.grant_keychain_access_after_user_consent, preload_oracle=is_mac,
+            )
+        except (ImportError, OSError, RuntimeError) as exc:
+            activity_log.emit("warning", f"Could not unlock secure storage ({type(exc).__name__}).")
+            message = "Could not unlock secure storage. Try again in Settings."
+            if on_continue:
+                startup.warn(message)
+            else:
+                ui.notify(message, type="warning", timeout=8000)
+            return False
+        if warning:
+            startup.warn(warning)
+        try:
             _save_pref("keychain_consented", True)
-        finally:
-            done.set()
-
-    threading.Thread(target=worker, daemon=True).start()
-
-    def wait_reload() -> None:
-        if done.is_set():
-            try:
-                ui.navigate.reload()
-            except Exception:
-                pass
-        else:
-            ui.timer(0.15, wait_reload, once=True)
-
-    ui.timer(0.15, wait_reload, once=True)
+        except OSError as exc:
+            activity_log.emit("warning", f"Could not save the secure storage preference: {exc}")
+            startup.warn("Secure storage was enabled, but the preference could not be saved.")
+        return True
+    finally:
+        _keychain_notice_active = False
 
 
-def _show_keychain_secure_storage_dialog(client_id: str) -> None:
-    """Explain the OS keychain prompt before keyring access (web UI only)."""
-    with ui.dialog() as dlg, ui.card().style(
-        "min-width:420px;max-width:540px;border-radius:16px;padding:28px"
-    ):
-        ui.label("Secure storage on your computer").classes("text-lg font-bold text-slate-800 mb-2")
-        ui.html(
-            """
-            <div style="font-size:0.9rem;line-height:1.55;color:#475569">
-              <p style="margin:0 0 12px 0">
-                This app uses your system's secure vault (macOS Keychain, Windows Credential Manager,
-                or similar) for <b>AI provider keys and optional Oracle sign-in</b>.
-              </p>
-              <p style="margin:0 0 12px 0">
-                Next, your <b>operating system</b> may ask for your password, Touch&nbsp;ID, or to allow
-                <b>Python</b> (or this app) to access the keychain. That dialog is from the OS so only
-                you can use the stored key—it is <b>not</b> a website or third-party login.
-              </p>
-              <p style="margin:0 0 12px 0">
-                Choose <b>Continue</b> when you are ready for that step.
-              </p>
-              <p style="margin:0;font-size:0.85rem;color:#64748b">
-                If macOS asks more than once, pick <b>Always Allow</b> (not only <b>Allow</b>)
-                so the app can reuse the stored key without a new prompt each time.
-                Saving your API key from setup may show one additional prompt to store it.
-              </p>
-            </div>
-            """
-        )
-        with ui.row().classes("items-center justify-end gap-2 w-full mt-4"):
-            dont_show = ui.checkbox("Don't show again").props("dense").classes(
-                "text-sm"
-            ).style("margin-right:auto")
-            ui.button("Not now", on_click=dlg.close).props("flat no-caps")
-
-            def _go() -> None:
-                _finalize_keychain_notice_client(client_id)
-                dlg.close()
-                _run_keychain_unlock_then_reload()
-
-            ui.button("Continue", icon="vpn_key", on_click=_go).props(
-                "no-caps unelevated color=primary"
-            ).classes("action-btn")
-
-    def _on_hide() -> None:
-        if dont_show.value:
-            # User chose not to see this again — auto-consent on next launch
-            _save_pref("keychain_consented", True)
-            keychain_credentials.grant_keychain_access_after_user_consent()
-        if keychain_credentials.is_keychain_access_gated():
-            _finalize_keychain_notice_client(client_id)
-
-    dlg.on("hide", _on_hide)
-    dlg.open()
+async def _enable_secure_storage() -> None:
+    if await _show_keychain_secure_storage_dialog():
+        ui.navigate.reload()
 
 
 def _schedule_keychain_consent_if_needed() -> None:
-    if not keychain_credentials.is_keychain_access_gated():
+    if sys.platform == "darwin" or not keychain_credentials.is_keychain_access_gated():
         return
     if svc.get_settings()["receipt_mode"] == "local":
         return
@@ -675,16 +685,9 @@ def _schedule_keychain_consent_if_needed() -> None:
     # dialog breaks keyboard focus in WKWebView.
     if not svc.credentials_ready():
         return
-    try:
-        client_id = str(ui.context.client.id)
-    except Exception:
-        return
-    if client_id in _keychain_notice_clients:
-        return
-    _keychain_notice_clients.add(client_id)
-
-    def _show() -> None:
-        _show_keychain_secure_storage_dialog(client_id)
+    async def _show() -> None:
+        if keychain_credentials.is_keychain_access_gated():
+            await _enable_secure_storage()
 
     ui.timer(0.05, _show, once=True)
 
@@ -2698,7 +2701,7 @@ _THEME_SWITCHER_HTML = """
 def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
     ui.add_head_html(_GOOGLE_FONTS_HTML)
-    ui.add_head_html(f"<style>{CUSTOM_CSS}</style>")
+    ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
     ui.add_head_html(_receipt_import_html(report_id))
     ui.add_head_html(_DARK_MODE_JS)
     nav_drawer = shared_nav(active, report_id)
@@ -2706,7 +2709,6 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
     if active not in {"Dashboard", "Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
-    _launch_splash()
     return report_select
 
 
@@ -2976,93 +2978,66 @@ def _open_update_check_dialog():
     dlg.open()
 
 
-def _launch_splash() -> None:
-    """Unified splash screen for updates and Chromium setup on launch."""
-    from web import startup
+def _launch_splash() -> bool:
+    """Show startup by itself so workspace actions and dialogs can't compete for focus."""
+    progress = startup.get_progress()
+    if progress is None and not _offer_launch_keychain():
+        return False
 
-    if not startup.splash_active():
-        return
-
-    overlay = ui.element("div").style(
-        "position:fixed;inset:0;z-index:9999;"
-        "display:flex;align-items:center;justify-content:center;"
-        "background:rgba(255,255,255,0.97);"
+    waiting_for_choice = startup.LaunchProgress(
+        "Saved credentials are locked", "You can unlock them now or later in Settings.",
     )
-    overlay.classes("launch-splash-overlay")
-    ui.add_head_html("""<style>
-    body.body--dark .launch-splash-overlay {
-        background: rgba(30,30,30,0.97) !important;
-    }
-    body.body--dark .launch-splash-overlay .splash-title { color: #e2e8f0 !important; }
-    body.body--dark .launch-splash-overlay .splash-status { color: #94a3b8 !important; }
-    body.body--dark .launch-splash-overlay .splash-hint { color: #475569 !important; }
-    </style>""")
-
-    with overlay:
-        with ui.column().classes("items-center gap-4").style("text-align:center;max-width:420px"):
-            ui.icon("receipt_long").classes("text-blue-500").style("font-size:56px")
-            ui.label("Expense Automator").classes("splash-title").style(
-                "font-size:1.5rem;font-weight:700;color:#1e293b"
+    ui.add_head_html(LAUNCH_STYLE + KEYCHAIN_STYLE)
+    ui.dark_mode(value=None)
+    with ui.element("main").classes("ea-launch"), ui.element("section").classes("ea-launch-card"):
+        ui.html(LAUNCH_BRAND)
+        with ui.element("div").classes("ea-launch-flow"):
+            with ui.element("div").classes("ea-launch-row"):
+                status = ui.label().classes("ea-launch-status").props("role=status")
+                percent_label = ui.label().classes("ea-launch-caption").props("aria-hidden=true")
+            bar = ui.element("progress").classes("ea-launch-progress").props(
+                'max=100 aria-label="Startup progress"'
             )
-            version_label = ui.label(f"v{_VERSION}").classes("splash-hint").style(
-                "font-size:0.75rem;color:#94a3b8;margin-top:-8px"
-            )
-            status_label = ui.label(startup.current_status()).classes("splash-status").style(
-                "font-size:0.95rem;color:#64748b"
-            )
-            progress_bar = ui.linear_progress(value=0, show_value=False).props(
-                "indeterminate color=primary"
-            ).style("width:280px")
-            hint_label = ui.label("").classes("splash-hint").style(
-                "font-size:0.82rem;color:#94a3b8;margin-top:4px"
-            )
+            detail = ui.label().classes("ea-launch-detail")
 
-            def _poll():
-                status_label.text = startup.current_status()
+    def render(phase: startup.LaunchProgress, *, show_progress: bool = True) -> None:
+        status.set_text(phase.message)
+        detail.set_text(phase.detail)
+        bar.set_visibility(show_progress)
+        if phase.fraction is None:
+            percent_label.set_text("")
+            bar.props(remove="value")
+        else:
+            percent = int(phase.fraction * 100)
+            percent_label.set_text(f"{percent}%")
+            bar.props(f"value={percent}")
 
-                # Show target version when available
-                info = startup.update_info()
-                if info and info.get("version"):
-                    version_label.text = f"v{_VERSION}  →  v{info['version']}"
+    def waiting_for_keychain() -> None:
+        render(startup.LaunchProgress(
+            "Waiting for macOS Keychain…", "Enter your password only if macOS asks in its own dialog.",
+        ))
 
-                # Show determinate progress during update download
-                if startup.update_downloading():
-                    pct = startup.update_progress()
-                    if pct > 0:
-                        progress_bar.value = pct
-                        try:
-                            progress_bar.props(remove="indeterminate")
-                        except Exception:
-                            pass
-                    hint_label.text = ""
-                elif startup.chromium_downloading():
-                    hint_label.text = "This only happens once and may take a minute."
-                    try:
-                        progress_bar.props("indeterminate")
-                    except Exception:
-                        pass
-                elif startup.update_applying():
-                    hint_label.text = "The app will restart automatically."
-                    try:
-                        progress_bar.props("indeterminate")
-                    except Exception:
-                        pass
+    async def poll() -> None:
+        global _launch_keychain_offered
+        phase = startup.get_progress()
+        if phase is not None:
+            render(phase)
+            return
+        timer.deactivate()
+        if _offer_launch_keychain():
+            _launch_keychain_offered = True
+            render(waiting_for_choice, show_progress=False)
+            await _show_keychain_secure_storage_dialog(on_continue=waiting_for_keychain)
+        ui.navigate.reload()
 
-                # Check for errors
-                u_err = startup.update_error()
-                c_err = startup.chromium_error()
-                if u_err:
-                    hint_label.text = f"Update skipped: {u_err}"
-                    hint_label.style("color:#d97706")
+    render(progress or waiting_for_choice, show_progress=progress is not None)
+    timer = ui.timer(0.25, poll, immediate=False)
+    return True
 
-                # Done?
-                if not startup.splash_active():
-                    timer.deactivate()
-                    overlay.delete()
-                    if c_err:
-                        ui.notify(f"Browser setup failed: {c_err}", type="negative", timeout=10000)
 
-            timer = ui.timer(0.5, _poll)
+def _notify_launch_warnings() -> None:
+    for message in startup.take_warnings():
+        ui.notify(message, type="warning", timeout=10000)
 
 
 # ---------------------------------------------------------------------------
@@ -3185,10 +3160,13 @@ def _dashboard_impact(impact: DashboardImpact | None) -> None:
 
 @ui.page("/")
 async def page_dashboard():
+    if _launch_splash():
+        return
     page_frame("Dashboard")
     if not svc.credentials_ready():
         ui.navigate.to("/settings")
         return
+    _notify_launch_warnings()
 
     def _matching_active() -> bool:
         return _is_task_running("Matching") or _is_task_running("Scan & Match")
@@ -5505,7 +5483,7 @@ def page_matching(request: Request):
         initial_line_id = (request.query_params.get("line") or "").strip()
     except Exception:
         pass
-    if initial_filter not in {"all", "review", "missing", "unmatched", "high", "approved"}:
+    if initial_filter not in {"all", "review", "possible", "missing", "unmatched", "high", "approved"}:
         initial_filter = "all"
     page_frame("Matching", report_filter_id)
 
@@ -5745,6 +5723,8 @@ def page_matching(request: Request):
                 result = list(queue)
             elif f == "review":
                 result = [q for q in queue if q.transaction.match_status in ("unmatched", "low", "medium")]
+            elif f == "possible":
+                result = [q for q in queue if q.alternatives]
             elif f == "high":
                 result = [q for q in queue if q.transaction.match_status == "high"]
             elif f == "approved":
@@ -5850,15 +5830,19 @@ def page_matching(request: Request):
 
         def _render_filter_chips():
             filter_chips_container.clear()
+            n_possible = sum(bool(q.alternatives) for q in queue)
             with filter_chips_container:
                 for fval, flabel, fcount in [
                     ("all", "All", total),
                     ("review", "Needs Review", n_review),
+                    ("possible", "Possible Receipts", n_possible),
                     ("missing", "Missing Receipts", n_missing),
                     ("unmatched", "Unmatched", n_unmatched),
                     ("high", "High Confidence", n_high),
                     ("approved", "Approved", n_approved),
                 ]:
+                    if fval == "possible" and not fcount and state["filter"] != fval:
+                        continue
                     is_active = state["filter"] == fval
                     props = "no-caps unelevated size=sm" if is_active else "no-caps flat size=sm"
                     color = "color=primary" if is_active else ""
@@ -6174,7 +6158,10 @@ def page_matching(request: Request):
                             if t.currency and t.currency != "USD":
                                 ui.label(t.currency).classes("text-xs text-slate-400")
 
-                        ui.html(_badge_html(t.match_status, t.match_confidence))
+                        if item.alternatives and not item.receipt:
+                            ui.html('<span class="confidence-badge badge-medium">Possible receipts</span>')
+                        else:
+                            ui.html(_badge_html(t.match_status, t.match_confidence))
 
                         with ui.element("div").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
@@ -7181,6 +7168,7 @@ def page_submit(request: Request):
 @ui.page("/settings")
 def page_settings():
     page_frame("Settings")
+    _notify_launch_warnings()
 
     with ui.element("div").classes("page-container"):
         @ui.refreshable
@@ -7415,6 +7403,8 @@ def page_settings():
             ).classes("text-xs text-slate-500 mt-2")
             if current["oracle_login_error"]:
                 ui.label(current["oracle_login_error"]).classes("text-sm text-red-600")
+                if sys.platform == "darwin":
+                    ui.button("Retry Keychain access", on_click=_enable_secure_storage).props("flat no-caps")
             if current["oracle_login_rejected"]:
                 ui.label(
                     "Oracle rejected the saved sign-in. Enter your current password below "
@@ -7465,7 +7455,7 @@ def page_settings():
         if keychain_credentials.is_keychain_access_gated():
             ui.button(
                 "Enable secure storage", icon="vpn_key",
-                on_click=lambda: _show_keychain_secure_storage_dialog(str(ui.context.client.id)),
+                on_click=_enable_secure_storage,
             ).props("flat no-caps").classes("mb-3")
 
         with ui.card().classes("w-full mb-6").style(

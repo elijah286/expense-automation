@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from keyring.errors import KeyringLocked
 from playwright.sync_api import sync_playwright
 
 import keychain_credentials as credentials
@@ -170,6 +171,27 @@ class CredentialStorageTests(FakeKeychainTests):
         self.assertIn("Secure storage", credentials.save_oracle_credentials(PORTAL, "employee", PASSWORD))
         self.assertIn("Secure storage", credentials.delete_oracle_credentials())
         self.assertEqual(self.vault, before)
+
+    def test_denied_startup_read_does_not_try_other_entries_or_open_the_gate(self):
+        credentials.enable_keychain_access_gate()
+        with patch("keyring.get_password", side_effect=KeyringLocked("denied")) as read:
+            with self.assertRaisesRegex(RuntimeError, "Could not unlock saved credentials"):
+                credentials.grant_keychain_access_after_user_consent(preload_oracle=True)
+            self.assertTrue(credentials.is_keychain_access_gated())
+            self.assertEqual(credentials.get_keychain_openai_key(), "")
+            self.assertEqual(credentials.get_oracle_credentials(), {})
+            read.assert_called_once_with(credentials.KEYRING_SERVICE, credentials.KEYRING_CREDENTIALS_V1)
+
+    def test_denied_oracle_read_is_reported_without_retrying_on_workspace_reads(self):
+        credentials.enable_keychain_access_gate()
+        with patch("keyring.get_password", side_effect=['{"openai_api_key":"synthetic"}', KeyringLocked("denied")]) as read:
+            warning = credentials.grant_keychain_access_after_user_consent(preload_oracle=True)
+            self.assertIn("Could not read Oracle sign-in", warning)
+            self.assertEqual(credentials.get_keychain_openai_key(), "synthetic")
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Could not read Oracle sign-in"):
+                    credentials.get_oracle_credentials()
+            self.assertEqual(read.call_count, 2)
 
     def test_keychain_failures_are_explicit_and_never_update_cache(self):
         self.save_login()

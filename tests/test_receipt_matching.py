@@ -155,6 +155,33 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
         self.build.assert_not_called()
 
+    def test_zero_matches_explains_why_qwen_did_not_run_and_keeps_review_candidates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            scanned = root / "scanned.jpg"
+            unscanned = root / "unscanned.jpg"
+            scanned.touch()
+            unscanned.touch()
+            atomic_write_json(root / "state.json", {"receipt_paths": [str(scanned), str(unscanned)]})
+            save_expense_lines_cache(root, [LINE])
+            save_analyses_snapshot(root, [{
+                **RECEIPT, "source_file": str(scanned), "receipt_date": None, "vendor": "Unrelated Vendor",
+            }])
+            messages = []
+            with patch("local_qwen.local_reader") as factory:
+                summary = service.run_full_matching_pipeline(messages.append, ai=LOCAL_AI)
+                factory.assert_not_called()
+            self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 0))
+            self.assertIn("No candidates met the evidence requirements for Qwen", summary["notice"])
+            self.assertIn("Scan the 1 unreviewed receipt", summary["notice"])
+            self.assertIn("1 scanned receipt", summary["notice"])
+            self.assertIn("REVIEW REQUIRED: " + summary["notice"], messages)
+            match = load_receipt_line_matches(root)["line-1"]
+            self.assertIsNone(match["best_receipt"])
+            self.assertEqual(match["review_receipts"], [str(scanned)])
+        self.build.assert_not_called()
+
     def test_cancelled_qwen_rescan_keeps_unfinished_lines_unchanged(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

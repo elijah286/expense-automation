@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -66,17 +67,13 @@ if __name__ == "__main__":
 
     from dotenv import load_dotenv
 
+    from web import startup
     from web.env_paths import env_file_paths, is_frozen, user_data_dir
 
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(user_data_dir() / "ms-playwright"))
 
-    def _bootstrap_playwright_browsers() -> None:
-        """Ensure Playwright Chromium is available, downloading on first launch if needed."""
-        browsers_dir = user_data_dir() / "ms-playwright"
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers_dir))
-
-        if not is_frozen():
-            return
-
+    def _prepare_playwright_browsers() -> bool:
+        """Select a bundled browser if present; return whether Chromium needs installing."""
         # Also check bundled locations (legacy installs that still ship Chromium).
         exe = Path(sys.executable).resolve()
         bundled: list[Path] = [exe.parent / "ms-playwright"]
@@ -87,57 +84,39 @@ if __name__ == "__main__":
         for p in bundled:
             if p.is_dir():
                 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(p)
-                return
+                return False
 
         # No bundled Chromium — download on demand into ~/.expense-automator/ms-playwright.
         # Check that the *correct* Chromium revision exists, not just any old one.
-        try:
-            from playwright.sync_api import sync_playwright as _sw
-            _p = _sw().start()
-            _expected_exe = Path(_p.chromium.executable_path)
-            _p.stop()
-            _need_install = not _expected_exe.exists()
-        except Exception:
-            _need_install = not any(browsers_dir.glob("chromium-*"))
+        from playwright.sync_api import sync_playwright
 
-        if _need_install:
-            log = logging.getLogger("expense_automator")
-            log.info("Chromium not found or outdated — will download in background...")
-            from web import startup as _startup
-            _startup.set_chromium_downloading(True)
+        with sync_playwright() as playwright_instance:
+            return not Path(playwright_instance.chromium.executable_path).is_file()
 
-    _bootstrap_playwright_browsers()
-
-    def _background_launch_setup() -> None:
-        """Run all first-launch tasks: check for update, download if available,
-        then download Chromium if needed.  Splash screen tracks progress."""
-        from web import startup as _st
-        from web.updater import check_for_update, download_update
+    def _run_launch_setup() -> None:
+        from web.updater import (
+            auto_update_attempts,
+            check_for_update,
+            clear_update_attempts,
+            download_update,
+            record_update_attempt,
+        )
         log = logging.getLogger("expense_automator")
 
         # --- Phase 1: Check for updates ---
-        _st.set_update_checking(True)
         try:
-            from web.app import _VERSION
             info = check_for_update(_VERSION)
-            _st.set_update_info(info)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError) as exc:
             log.warning("Update check failed: %s", exc)
+            startup.warn("Could not check for updates. Running the installed version.")
             info = None
-        finally:
-            _st.set_update_checking(False)
 
         # --- Phase 2: Download & apply update if available ---
-        from web.updater import (
-            auto_update_attempts,
-            clear_update_attempts,
-            record_update_attempt,
-        )
         if not info:
             # Up to date (this also covers a just-completed update): reset the
             # loop guard so a future update starts with a clean attempt count.
             clear_update_attempts()
-        elif getattr(sys, "frozen", False):
+        elif is_frozen():
             is_mac = sys.platform == "darwin"
             is_win = sys.platform == "win32"
             asset_url = info.get("macos_url", "") if is_mac else info.get("windows_url", "")
@@ -155,25 +134,28 @@ if __name__ == "__main__":
                         "current version. Update manually if needed.",
                         target_ver, prior_attempts,
                     )
-                    _st.set_update_error(
+                    startup.warn(
                         f"Automatic update to v{target_ver} did not complete after "
                         f"{prior_attempts} attempts. Please update manually."
                     )
                 else:
                     record_update_attempt(target_ver, _VERSION)
-                    _st.set_update_downloading(True)
+                    download_message = "Downloading update…"
+                    download_detail = f"Version {target_ver} will install automatically."
+                    startup.set_progress(download_message, download_detail)
                     try:
                         def _on_progress(downloaded, total):
                             if total > 0:
-                                _st.set_update_progress(downloaded / total)
+                                startup.set_progress(
+                                    download_message, download_detail, fraction=min(downloaded / total, 1.0),
+                                )
 
                         log.info(
                             "Downloading update v%s (attempt %d of %d)...",
                             target_ver, prior_attempts + 1, MAX_AUTO_ATTEMPTS,
                         )
                         installer_path = download_update(asset_url, on_progress=_on_progress)
-                        _st.set_update_downloading(False)
-                        _st.set_update_applying(True)
+                        startup.set_progress("Installing update…", "The app will restart automatically.")
 
                         if is_mac:
                             from web.updater import apply_macos_update
@@ -184,28 +166,35 @@ if __name__ == "__main__":
                             log.info("Applying Windows update...")
                             apply_windows_update(installer_path)
 
-                        import time; time.sleep(1)
+                        time.sleep(1)
                         os._exit(0)  # Force-quit so updater script can replace the app
-                    except Exception as exc:
+                    except (OSError, ValueError, RuntimeError) as exc:
                         log.error("Auto-update failed: %s", exc)
-                        _st.set_update_error(str(exc))
-                    finally:
-                        _st.set_update_downloading(False)
-                        _st.set_update_applying(False)
+                        startup.warn("Automatic update failed. Try checking for updates again from About.")
 
         # --- Phase 3: Download Chromium if needed ---
-        if _st.chromium_downloading():
-            try:
-                log.info("Starting Chromium download...")
-                _install_playwright_chromium()
-                log.info("Chromium download complete.")
-            except Exception as exc:
-                log.error("Chromium download failed: %s", exc)
-                _st.set_chromium_error(str(exc))
-            finally:
-                _st.set_chromium_downloading(False)
+        if is_frozen():
+            from playwright.sync_api import Error as PlaywrightError
 
-        _st.set_setup_done(True)
+            startup.set_progress("Checking the browser engine…", "Preparing the browser used for Oracle.")
+            try:
+                if _prepare_playwright_browsers():
+                    startup.set_progress(
+                        "Setting up the browser for Oracle…",
+                        "The first download can take a few minutes.",
+                    )
+                    log.info("Starting Chromium download...")
+                    _install_playwright_chromium()
+                    log.info("Chromium download complete.")
+            except (OSError, RuntimeError, PlaywrightError) as exc:
+                log.error("Chromium setup failed: %s", exc)
+                startup.warn("Browser setup failed. Oracle automation will retry when you use it.")
+
+    def _background_launch_setup() -> None:
+        try:
+            _run_launch_setup()
+        finally:
+            startup.finish_setup()
 
     _env_file, _env_example = env_file_paths()
     if is_frozen():
@@ -217,7 +206,7 @@ if __name__ == "__main__":
     load_dotenv(_env_file)
 
     _crash_write("Step: importing web.app")
-    from web.app import _kill_existing_on_port  # noqa: E402 — triggers page registration
+    from web.app import _VERSION, _kill_existing_on_port  # noqa: E402 — triggers page registration
 
     _crash_write("Step: importing macos_single_process_webview")
     from web.macos_single_process_webview import (  # noqa: E402
@@ -337,7 +326,8 @@ if __name__ == "__main__":
     }
 
     # Start background launch setup (update check + Chromium download).
-    threading.Thread(target=_background_launch_setup, daemon=True).start()
+    startup.set_progress("Checking for updates…", "Looking for the latest release.")
+    threading.Thread(target=_background_launch_setup, name="launch-setup", daemon=True).start()
 
     _crash_write(f"Step: calling ui.run (webview={use_embedded_webview()}, native={_use_native}, win_app={_win_app_mode})")
     if use_embedded_webview():

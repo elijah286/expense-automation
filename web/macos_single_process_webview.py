@@ -21,19 +21,11 @@ import time
 import traceback
 from typing import Any, Callable
 
+from web.launch_ui import native_launch_page
+
 _SERVER_RUN_PATCHED = False
 _POOL_PATCHED = False
 _STARTUP_TIMEOUT = 30.0
-
-_STARTUP_PAGE = """<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="color-scheme" content="light dark">
-<title>Expense Automator</title>
-<style>
-  body {{ font: 16px -apple-system, sans-serif; margin: 3rem; }}
-  h1 {{ font-size: 1.4rem; }}
-</style>
-<h1>Expense Automator</h1><p role="status">{message}</p></html>
-"""
 
 
 def _is_frozen() -> bool:
@@ -163,7 +155,7 @@ def patch_nicegui_server_run(
         url = f"{protocol}://{connect_host}:{port}/"
         window = webview.create_window(
             title="Expense Automator",
-            html=_STARTUP_PAGE.format(message="Starting Expense Automator…"),
+            html=native_launch_page("Starting Expense Automator…", "Opening the local workspace."),
             width=1280,
             height=800,
         )
@@ -200,9 +192,10 @@ def patch_nicegui_server_run(
             self.should_exit = True
             log_startup_error(reason)
             if not closing.is_set():
-                window.load_html(_STARTUP_PAGE.format(
-                    message="Expense Automator couldn’t start. Quit and reopen the app to try again. "
-                    "See ~/.expense-automator/crash.log for details.",
+                window.load_html(native_launch_page(
+                    "Expense Automator couldn’t start",
+                    "Quit and reopen the app to try again. See ~/.expense-automator/crash.log for details.",
+                    failed=True,
                 ))
 
         server_thread.start()

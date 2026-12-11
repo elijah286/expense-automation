@@ -107,6 +107,18 @@ class MerchantEvidenceTests(unittest.TestCase):
         self.assertIsNone(result["receipt_id"])
         self.assertEqual(result["review_receipts"], [])
 
+    def test_rmb_and_cny_are_the_same_currency_for_stated_charges(self):
+        line = {**self.transaction, "amount": "18.50 CNY", "currency": ""}
+        receipt = {**self.receipt, "currency": "RMB"}
+        matched, = match_transactions_to_receipts([line], [receipt])
+        self.assertEqual(matched["receipt_id"], self.receipt["receipt_id"])
+
+        rejected, = match_transactions_to_receipts(
+            [{**line, "amount": "18.50 USD"}], [receipt],
+        )
+        self.assertIsNone(rejected["receipt_id"])
+        self.assertEqual(rejected["review_receipts"], ["receipt-1"])
+
     def test_exact_amount_on_nearby_date_can_be_reviewed_but_not_linked_to_unrelated_merchant(self):
         plausible = {**self.receipt, "vendor": "Oak Pharmacy"}
         dated = {**plausible, "receipt_id": "stale", "receipt_date": "2025-03-10"}

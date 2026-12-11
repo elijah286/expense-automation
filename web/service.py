@@ -1330,11 +1330,21 @@ class ExpenseService:
             }
 
         provider = "Qwen" if ai.mode == "local" else ai.label
-        activity_log.emit("step", f"Phase 2 \u2014 {provider} matching ({len(unmatched)} items)")
+        activity_log.emit("step", f"Phase 2 \u2014 Checking {len(unmatched)} transactions for eligible receipt candidates")
 
         from receipt_matching import match_one_expense_line_to_receipts
 
         llm_ids: set[str] = set()
+        model_requests = 0
+
+        def _on_model_request(message: str) -> None:
+            nonlocal model_requests
+            model_requests += 1
+            if on_status:
+                on_status(message)
+            else:
+                activity_log.emit("llm", message)
+
         assessment_key = _receipt_assessment_key(analyses)
         consecutive_connection_errors = 0
         _CONNECTION_ERROR_LIMIT = 3
@@ -1346,10 +1356,7 @@ class ExpenseService:
                 break
             lid = str(line.get("line_id", "")).strip()
             merchant = str(line.get("merchant_name", "")).strip() or "unknown"
-            amount = str(line.get("amount", "")).strip()
-
             activity_log.mark_item_processing(lid)
-            activity_log.emit("llm", f"Checking with {provider}: {merchant} ({amount})")
 
             try:
                 result = match_one_expense_line_to_receipts(
@@ -1360,7 +1367,7 @@ class ExpenseService:
                     analyses=available_analyses,
                     transactions=lines,
                     merchant_aliases=aliases,
-                    on_status=lambda msg: activity_log.emit("llm", msg),
+                    on_status=_on_model_request,
                 )
                 if ai.mode == "local" and activity_log.is_cancel_requested():
                     break
@@ -1413,16 +1420,45 @@ class ExpenseService:
 
         self._save_matches_with_details(lines, analyses, matches, ai)
         llm_updated = len(llm_ids)
-        if not activity_log.is_cancel_requested():
-            activity_log.emit(
-                "success",
-                f"Pipeline complete \u2014 deterministic: {det_updated}, {provider}: {llm_updated}",
-            )
-        return {
+        summary = {
             "deterministic_updated": det_updated,
             "llm_updated": llm_updated,
             "total": len(lines),
         }
+        if not activity_log.is_cancel_requested():
+            if det_updated or llm_updated:
+                activity_log.emit(
+                    "success",
+                    f"Pipeline complete \u2014 deterministic: {det_updated}, {provider}: {llm_updated}",
+                )
+            else:
+                review_count = sum(
+                    bool(matches.get(str(line["line_id"]).strip(), {}).get("review_receipts"))
+                    for line in unmatched
+                )
+                unscanned_count = sum(not receipt.analyzed for receipt in self.get_receipts())
+                missing_dates = sum(not (r.get("receipt_date") or r.get("transaction_date")) for r in available_analyses)
+                notes = ["No receipts were linked."]
+                if not model_requests:
+                    notes.append(f"No candidates met the evidence requirements for {provider} to check.")
+                if review_count:
+                    notes.append(
+                        f"Open Possible Receipts to review {review_count} transaction{'s' if review_count != 1 else ''}."
+                    )
+                if unscanned_count:
+                    notes.append(f"Scan the {unscanned_count} unreviewed receipt{'s' if unscanned_count != 1 else ''} and match again.")
+                if missing_dates:
+                    if missing_dates == 1:
+                        notes.append("1 scanned receipt lacks a date; review or rescan it.")
+                    else:
+                        notes.append(f"{missing_dates} scanned receipts lack a date; review or rescan them.")
+                notice = " ".join(notes)
+                if on_status:
+                    on_status(f"REVIEW REQUIRED: {notice}")
+                else:
+                    activity_log.emit("warning", notice)
+                return {**summary, "notice": notice}
+        return summary
 
     def rescan_lines_for_match(
         self, line_ids: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
@@ -1502,14 +1538,13 @@ class ExpenseService:
                 or not str(matches.get(str(l.get("line_id", "")).strip(), {}).get("best_receipt") or "").strip()
             ]
             consecutive_connection_errors = 0
-            for i, line in enumerate(still_unmatched):
+            for line in still_unmatched:
                 if activity_log.is_cancel_requested():
                     activity_log.emit("info", "Cancelled by user")
                     break
                 lid = str(line.get("line_id", "")).strip()
                 merchant = str(line.get("merchant_name", "")).strip() or "unknown"
                 activity_log.mark_item_processing(lid)
-                activity_log.emit("llm", f"Rescanning {i+1}/{len(still_unmatched)}: {merchant}")
                 try:
                     result = match_one_expense_line_to_receipts(
                         ai=ai, app_dir=self.app_dir, cancel_check=activity_log.is_cancel_requested,

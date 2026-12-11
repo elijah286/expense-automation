@@ -18,6 +18,13 @@ _PIXELS = 1700
 _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
+_PRINTED_PURCHASE_DATE = re.compile(
+    r"^[ \t]*(?:purchase date|date of purchase|sale date|transaction date|date of transaction|date paid|"
+    r"paid on|payment date|date of payment|receipt date|kaufdatum|zahlungsdatum|transaktionsdatum|"
+    r"date d['’]achat|date de paiement|payé le|fecha de compra|fecha de pago|fecha de transacción|"
+    r"data acquisto|data pagamento)(?=[ \t:\n-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?([^\n]+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _pdf_images(path: Path) -> Iterator[Image.Image]:
@@ -71,12 +78,49 @@ def _date(value: object) -> str:
             return date.fromisoformat(text).isoformat()
         except ValueError:
             return ""
-    for fmt in ("%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%d %b %Y"):
+    for fmt in ("%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y"):
         try:
             return datetime.strptime(text, fmt).date().isoformat()
         except ValueError:
             continue
     return ""
+
+
+def _read_printed_date(value: str) -> str:
+    text = value.strip()
+    if value := _date(text):
+        return value
+
+    match = re.fullmatch(r"(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})", text)
+    if not match:
+        return ""
+    first, separator, second, year = match.groups()
+    a, b = int(first), int(second)
+    # Dot dates are day-first; avoid guessing the order of ambiguous slash or dash dates.
+    if separator == "." or a > 12:
+        day, month = a, b
+    elif b > 12:
+        month, day = a, b
+    elif a == b:
+        month, day = a, b
+    else:
+        return ""
+    full_year = int(year) if len(year) == 4 else 2000 + int(year)
+    try:
+        return date(full_year, month, day).isoformat()
+    except ValueError:
+        return ""
+
+
+def _purchase_date_from_pdf(path: Path) -> str:
+    import pymupdf
+
+    with pymupdf.open(path) as document:
+        dates = {
+            _read_printed_date(text)
+            for page in document for text in _PRINTED_PURCHASE_DATE.findall(page.get_text())
+        }
+    return _only(dates) or ""
 
 
 def _currency(value: object) -> str:
@@ -173,6 +217,16 @@ def analyze_receipts_locally(
             on_status(f"Scanning on this device with Qwen: {path.name}")
             try:
                 pages = _read_pages(path, picture, reader, cancel_check)
+                if path.suffix.lower() == ".pdf" and not any(_date(p.get("receipt_date")) for p in pages):
+                    if cancel_check():
+                        break
+                    try:
+                        day = PDF_RENDERER.submit(_purchase_date_from_pdf, path).result()
+                    except (RuntimeError, ValueError):
+                        on_status(f"REVIEW REQUIRED: Could not read the purchase date from {path.name}'s PDF text.")
+                        day = ""
+                    if day and pages:
+                        pages.append({"receipt_date": day})
             except LocalScanCancelled:
                 break
             if cancel_check():
