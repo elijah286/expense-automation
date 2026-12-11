@@ -167,6 +167,28 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(page.locator("#terminal-content")).to_contain_text("Test Scrape cancelled")
                         expect(page.get_by_text("Oracle automation paused", exact=True)).to_have_count(0)
                         self.assertEqual(page.locator("#terminal-content").get_by_text("Test Scrape complete").count(), 1)
+
+                        page.goto(base + "/settings")
+                        gemini = page.get_by_label("Gemini API key", exact=True)
+                        self.assertEqual(gemini.get_attribute("type"), "password")
+                        gemini.fill("synthetic-gemini-key")
+                        page.get_by_role("button", name="Gemini", exact=True).click()
+                        page.get_by_role("button", name="Save Settings", exact=True).click()
+                        expect(page.get_by_text("Gemini API key saved (...-key)", exact=True)).to_be_visible()
+                        expect(page.get_by_label("Replace Gemini API key", exact=True)).to_have_value("")
+                        settings_path = Path(temp) / "settings.json"
+                        self.assertIn('"receipt_ai_provider": "gemini"', settings_path.read_text())
+                        self.assertNotIn("synthetic-gemini-key", settings_path.read_text())
+                        page.get_by_role("button", name="OpenAI", exact=True).click()
+                        with page.expect_navigation():
+                            page.get_by_role("button", name="Save Settings", exact=True).click()
+                        expect(page.get_by_text("Gemini API key saved (...-key)", exact=True)).to_be_visible()
+                        self.assertIn('"receipt_ai_provider": "openai"', settings_path.read_text())
+                        page.get_by_role("button", name="Expense Automator", exact=True).click()
+                        about = page.get_by_role("dialog", name="About Expense Automator")
+                        expect(about).to_be_visible()
+                        expect(about.get_by_text("OpenAI or Google Gemini", exact=False)).to_be_visible()
+                        expect(about.get_by_role("button", name="Check for Updates")).to_be_visible()
                         self.assertEqual(errors, [])
                         browser.close()
                 finally:

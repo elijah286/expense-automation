@@ -38,10 +38,12 @@ class MacOSStartupTests(unittest.TestCase):
             patch.object(launcher, "use_embedded_webview", return_value=True),
             patch.object(launcher, "_SERVER_RUN_PATCHED", False),
             patch.object(launcher, "_STARTUP_TIMEOUT", timeout),
+            patch.object(launcher, "_wire_macos_about_menu") as wire_about,
         ):
             launcher.patch_nicegui_server_run(errors.append)
             with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected HTTP probe")):
                 server.run()
+            wire_about.assert_called_once_with(window, errors.append)
         self.assertTrue(server.should_exit)
         return window, errors
 

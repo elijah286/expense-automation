@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import base64
+import io
 import json
 import mimetypes
 import re
@@ -9,9 +10,16 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
+
+from receipt_ai import ReceiptAIProvider, request_gemini_json
+
+if TYPE_CHECKING:
+    from openai import OpenAI
+    from openai.types.responses import ResponseInputFileParam, ResponseInputImageParam
 
 # Longer connect timeout helps on VPN/corporate networks; read cap matches OpenAI SDK default.
 OPENAI_HTTP_TIMEOUT = httpx.Timeout(600.0, connect=30.0, pool=60.0)
@@ -44,7 +52,7 @@ def _openai_httpx_client(verify_preferred: str | None = None) -> httpx.Client:
     return httpx.Client(timeout=OPENAI_HTTP_TIMEOUT, verify=verify)
 
 
-def build_openai_client(api_key: str, http_verify_preferred: str | None = None):
+def build_openai_client(api_key: str, http_verify_preferred: str | None = None) -> OpenAI:
     """Shared OpenAI SDK client (timeouts + optional corporate TLS)."""
     from openai import OpenAI
 
@@ -602,17 +610,22 @@ def analyze_receipts_with_llm(
     http_verify_preferred: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_each: Callable[[dict], None] | None = None,
+    *,
+    provider: ReceiptAIProvider = "openai",
 ) -> list[dict]:
     if not receipt_paths:
         print("[warn] No receipt files available for LLM inspection.")
         return []
     if not api_key:
-        print("[warn] OPENAI_API_KEY is missing; skipping LLM receipt inspection.")
+        print(f"[warn] {provider.upper()} API key is missing; skipping LLM receipt inspection.")
         if on_status:
             on_status("LLM receipt parse skipped (no API key).")
         return []
 
-    client = build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
+    client = (
+        build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
+        if provider == "openai" else None
+    )
     analyses: list[dict] = []
     for path_str in receipt_paths:
         if cancel_check and cancel_check():
@@ -623,7 +636,6 @@ def analyze_receipts_with_llm(
         if on_status:
             on_status(f"LLM: waiting for model to read receipt {path_obj.name}…")
         mime_type = mimetypes.guess_type(path_obj.name)[0] or "image/jpeg"
-        encoded = base64.b64encode(path_obj.read_bytes()).decode("utf-8")
         doc_kind = "document" if mime_type == "application/pdf" else "image"
         prompt = (
             f"Inspect this receipt {doc_kind} and return strict JSON with keys: "
@@ -670,57 +682,24 @@ def analyze_receipts_with_llm(
             "so the receipt reads upright in a normal viewer (total at bottom, text horizontal). "
             "Use 0 if already upright."
         )
-        uploaded_file_id = None
-        if mime_type == "application/pdf":
-            # Upload PDFs via Files API for reliable processing.
-            uploaded = client.files.create(
-                file=(path_obj.name, path_obj.read_bytes(), mime_type),
-                purpose="user_data",
-            )
-            uploaded_file_id = uploaded.id
-            file_content = {
-                "type": "input_file",
-                "file_id": uploaded.id,
-            }
+        if client is not None:
+            raw_text = _request_openai_receipt(client, model, prompt, path_obj, mime_type)
         else:
-            file_content = {
-                "type": "input_image",
-                "image_url": f"data:{mime_type};base64,{encoded}",
-            }
-        try:
-            response = client.responses.create(
+            raw_text = request_gemini_json(
+                api_key=api_key,
                 model=model,
-                input=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": prompt},
-                            file_content,
-                        ],
-                    }
-                ],
+                prompt=prompt,
+                inline_document=_gemini_receipt_document(path_obj, mime_type),
             )
-        except Exception as exc:
-            exc_text = f"{exc!r}"
-            if any(kw in exc_text.upper() for kw in ("CONNECTION", "SSL", "CERTIFICATE", "TLS")):
-                raise RuntimeError(
-                    "OpenAI API unreachable — connection or TLS error. "
-                    "Some corporate VPNs block OpenAI API calls. "
-                    "Disconnect from VPN and try again, or verify your API key in Settings."
-                ) from exc
-            raise
-        finally:
-            if uploaded_file_id:
-                try:
-                    client.files.delete(uploaded_file_id)
-                except Exception:
-                    pass
-        raw_text = response.output_text or "{}"
         json_text = normalize_json_text(raw_text)
         try:
             parsed = json.loads(json_text)
         except json.JSONDecodeError:
+            if provider == "gemini":
+                raise RuntimeError(f"Gemini returned invalid receipt JSON for {path_obj.name}.") from None
             parsed = {"raw_response": raw_text}
+        if provider == "gemini" and not isinstance(parsed, dict):
+            raise RuntimeError(f"Gemini did not return a receipt object for {path_obj.name}.")
         if isinstance(parsed, dict):
             _normalize_receipt_date_fields(parsed)
             _normalize_receipt_currency_root(parsed)
@@ -737,6 +716,51 @@ def analyze_receipts_with_llm(
             on_status(f"LLM: finished {path_obj.name} — vendor {vendor}")
 
     return analyses
+
+
+def _gemini_receipt_document(path: Path, mime_type: str) -> tuple[str, str]:
+    if path.suffix.lower() in {".gif", ".tiff"}:
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as image:
+            if getattr(image, "n_frames", 1) != 1:
+                raise RuntimeError(f"Convert {path.name} to a PDF before scanning it with Gemini.")
+            buffer = io.BytesIO()
+            ImageOps.exif_transpose(image).convert("RGB").save(buffer, format="PNG")
+        return "image/png", base64.b64encode(buffer.getvalue()).decode("ascii")
+    return mime_type, base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def _request_openai_receipt(client: OpenAI, model: str, prompt: str, path: Path, mime_type: str) -> str:
+    uploaded_file_id = None
+    file_content: ResponseInputFileParam | ResponseInputImageParam
+    if mime_type == "application/pdf":
+        uploaded = client.files.create(file=(path.name, path.read_bytes(), mime_type), purpose="user_data")
+        uploaded_file_id = uploaded.id
+        file_content = {"type": "input_file", "file_id": uploaded.id}
+    else:
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        file_content = {"type": "input_image", "image_url": f"data:{mime_type};base64,{encoded}"}
+    try:
+        response = client.responses.create(
+            model=model,
+            input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}, file_content]}],
+        )
+        return response.output_text or "{}"
+    except Exception as exc:
+        if any(kw in repr(exc).upper() for kw in ("CONNECTION", "SSL", "CERTIFICATE", "TLS")):
+            raise RuntimeError(
+                "OpenAI API unreachable — connection or TLS error. "
+                "Some corporate VPNs block OpenAI API calls. "
+                "Disconnect from VPN and try again, or verify your API key in Settings."
+            ) from exc
+        raise
+    finally:
+        if uploaded_file_id:
+            try:
+                client.files.delete(uploaded_file_id)
+            except Exception:
+                pass
 
 
 def write_analysis_report(analyses: list[dict], output_dir: Path) -> Path | None:

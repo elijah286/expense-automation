@@ -94,6 +94,51 @@ def use_embedded_webview() -> bool:
     )
 
 
+def _wire_macos_about_menu(window: Any, log_error: Callable[[str], None]) -> None:
+    from AppKit import NSApplication, NSObject
+    from PyObjCTools import AppHelper
+    from webview.errors import WebViewException
+
+    def open_about() -> None:
+        try:
+            opened = window.evaluate_js(
+                "(() => {"
+                "const button = document.querySelector('.app-about-trigger');"
+                "if (!button) return false;"
+                "button.click(); return true;"
+                "})()"
+            )
+        except WebViewException as exc:
+            log_error(f"Could not open About Expense Automator: {exc}")
+        else:
+            if not opened:
+                log_error("Could not open About Expense Automator: the app page is not ready.")
+
+    class ExpenseAutomatorAboutTarget(NSObject):
+        def showExpenseAutomatorAbout_(self, sender):
+            # pywebview's JavaScript call waits for a callback on the main thread.
+            threading.Thread(target=open_about, name="expense-automator-about", daemon=True).start()
+
+    target = ExpenseAutomatorAboutTarget.alloc().init()
+
+    def replace_standard_about() -> None:
+        menu = NSApplication.sharedApplication().mainMenu()
+        if menu is not None and menu.numberOfItems():
+            app_menu = menu.itemAtIndex_(0).submenu()
+            if app_menu is not None:
+                for item in app_menu.itemArray():
+                    if item.action() == "orderFrontStandardAboutPanel:":
+                        item.setTarget_(target)
+                        item.setAction_(b"showExpenseAutomatorAbout:")
+                        return
+        log_error("Could not find the default About item in the macOS app menu.")
+
+    def on_window_shown() -> None:
+        AppHelper.callAfter(replace_standard_about)
+
+    window.events.shown += on_window_shown
+
+
 def patch_nicegui_server_run(
     log_startup_error: Callable[[str], None] = logging.getLogger(__name__).error,
 ) -> None:
@@ -122,6 +167,7 @@ def patch_nicegui_server_run(
             width=1280,
             height=800,
         )
+        _wire_macos_about_menu(window, log_startup_error)
 
         def run_server() -> None:
             try:

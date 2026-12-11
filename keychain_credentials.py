@@ -2,7 +2,7 @@
 Store secrets in the system keychain (macOS Keychain / Windows Credential Manager).
 
 Oracle sign-in uses a separate, portal-bound entry. Legacy v1 blobs that included
-an expense password are migrated to OpenAI-only on load.
+an expense password are migrated to API keys only on load.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ _blob: dict[str, str] | None = None
 _loaded = False
 _oracle_blob: dict[str, str] | None = None
 
-# When True, skip all keyring access (returns empty OpenAI key) until the user
+# When True, skip all keyring access (returns empty AI keys) until the user
 # consents in the web UI. The desktop (Tk) app never enables this.
 _keychain_gated = False
 
@@ -31,7 +31,10 @@ _keychain_gated = False
 def _coerce_blob(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, dict):
         return None
-    return {"openai_api_key": str(raw.get("openai_api_key") or "").strip()}
+    return {
+        "openai_api_key": str(raw.get("openai_api_key") or "").strip(),
+        "gemini_api_key": str(raw.get("gemini_api_key") or "").strip(),
+    }
 
 
 def _persist_v1(blob: dict[str, str]) -> None:
@@ -103,7 +106,6 @@ def _load_blob() -> dict[str, str]:
             try:
                 data = json.loads(v1_raw)
                 if isinstance(data, dict) and data.get("expense_portal_password"):
-                    data = {"openai_api_key": str(data.get("openai_api_key") or "").strip()}
                     v1_needs_clean_persist = True
                 got = _coerce_blob(data)
                 if got is not None:
@@ -153,21 +155,32 @@ def get_keychain_openai_key() -> str:
     return _load_blob().get("openai_api_key", "")
 
 
+def get_keychain_gemini_key() -> str:
+    return _load_blob().get("gemini_api_key", "")
+
+
 def get_keychain_expense_password() -> str:
     return get_oracle_credentials().get("password", "")
 
 
 def set_keychain_openai_key(key: str) -> str | None:
+    return _update_ai_keys(openai_api_key=key.strip())
+
+
+def set_keychain_gemini_key(key: str) -> str | None:
+    return _update_ai_keys(gemini_api_key=key.strip())
+
+
+def _update_ai_keys(**keys: str) -> str | None:
     global _blob, _loaded
-    stripped = key.strip()
     if _keychain_gated:
         return (
             'Open the "Secure storage" notice and choose Continue to save your API key in the system keychain.'
-            if stripped
+            if any(keys.values())
             else None
         )
     with _rlock:
-        b = {"openai_api_key": stripped}
+        b = {**_load_blob(), **keys}
         try:
             _persist_v1(b)
             _blob = b
@@ -290,6 +303,14 @@ def delete_oracle_credentials() -> str | None:
 
 def delete_keychain_openai_key() -> None:
     set_keychain_openai_key("")
+
+
+def clear_keychain_ai_keys() -> str | None:
+    if _keychain_gated:
+        return 'Open the "Secure storage" notice and choose Continue before removing AI provider keys.'
+    if _update_ai_keys(openai_api_key="", gemini_api_key=""):
+        return "Could not remove AI provider keys from the system keychain."
+    return None
 
 
 def delete_keychain_expense_password() -> str | None:

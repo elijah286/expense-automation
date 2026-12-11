@@ -203,13 +203,49 @@ class CredentialStorageTests(FakeKeychainTests):
             self.assertIn("not saved", warnings[0])
             self.assertNotIn(PASSWORD, service._settings_path().read_text())
 
-    def test_reset_removes_both_secrets(self):
+    def test_gemini_key_is_secure_and_openai_updates_preserve_it(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            service = ExpenseService(Path(temp))
+            self.assertEqual(service.get_receipt_ai_config().provider, "openai")
+            service.save_settings(oracle_url=PORTAL, approver="Manager", openai_key="test-openai")
+            self.assertEqual(service.save_settings(receipt_ai_provider="gemini", gemini_key="test-gemini"), [])
+            service.save_settings(openai_key="replacement-openai")
+            credentials._loaded = False
+
+            settings = service.get_settings()
+            self.assertEqual(settings["receipt_ai_provider"], "gemini")
+            self.assertEqual(settings["gemini_key_hint"], "...mini")
+            self.assertNotIn("test-gemini", json.dumps(settings))
+            self.assertNotIn("test-gemini", service._settings_path().read_text())
+            self.assertTrue(service.credentials_ready())
+            self.assertEqual(service.get_receipt_ai_config().api_key, "test-gemini")
+            self.assertEqual(credentials.get_keychain_openai_key(), "replacement-openai")
+
+    def test_failed_gemini_key_save_never_uses_saved_openai_key(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            service = ExpenseService(Path(temp))
+            service.save_settings(oracle_url=PORTAL, approver="Manager", openai_key="test-openai")
+            with patch("keyring.set_password", side_effect=RuntimeError("locked")):
+                warnings = service.save_settings(receipt_ai_provider="gemini", gemini_key="test-gemini")
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("Gemini API key was not saved", warnings[0])
+            self.assertNotIn("test-gemini", service._settings_path().read_text())
+            self.assertEqual(service.missing_credentials(), ["Gemini API Key"])
+            self.assertFalse(service.credentials_ready())
+            self.assertEqual(service.get_receipt_ai_config().api_key, "")
+            self.assertEqual(service.analyze_receipts(), {
+                "error": "Add a Gemini API key in Settings to use it for receipt AI.",
+            })
+
+    def test_reset_removes_ai_keys_and_oracle_sign_in(self):
         self.save_login()
         credentials.set_keychain_openai_key("test-api")
+        credentials.set_keychain_gemini_key("test-gemini")
         with tempfile.TemporaryDirectory() as temp:
             ExpenseService(Path(temp)).reset_all_data()
         self.assertEqual(credentials.get_oracle_credentials(), {})
         self.assertEqual(credentials.get_keychain_openai_key(), "")
+        self.assertEqual(credentials.get_keychain_gemini_key(), "")
 
 
 class SavedLoginBrowserTests(FakeKeychainTests):

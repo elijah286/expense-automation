@@ -20,6 +20,7 @@ from browser_automation import (
     openai_tls_troubleshooting_hint,
 )
 from expense_match_normalize import parse_to_iso_date
+from receipt_ai import ReceiptAIProvider, request_gemini_json
 
 
 def _normalize_json_text(raw: str) -> str:
@@ -923,6 +924,7 @@ def match_one_expense_line_to_receipts(
     analyses: list[dict[str, Any]],
     http_verify_preferred: str | None = None,
     on_status: Callable[[str], None] | None = None,
+    provider: ReceiptAIProvider = "openai",
 ) -> dict[str, Any]:
     """
     Match a single expense line to receipt analyses (one API call).
@@ -935,18 +937,22 @@ def match_one_expense_line_to_receipts(
     valid_files = {str(a.get("source_file", "")).strip() for a in analyses if str(a.get("source_file", "")).strip()}
     if not valid_files:
         return {"best_receipt": None, "confidence": 0.0, "reason": "no receipt analyses"}
-    client = build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
     prompt = build_single_line_receipt_match_prompt(line, analyses)
-    log(f"OpenAI: matching line {lid}…")
-    try:
-        response = client.responses.create(
-            model=model,
-            input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
-        )
-    except Exception as exc:
-        hint = openai_tls_troubleshooting_hint(exc)
-        raise RuntimeError(f"OpenAI match request failed: {exc}{hint}") from exc
-    raw_text = (response.output_text or "").strip()
+    if provider == "gemini":
+        log(f"Gemini: matching line {lid}…")
+        raw_text = request_gemini_json(api_key=api_key, model=model, prompt=prompt)
+    else:
+        client = build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
+        log(f"OpenAI: matching line {lid}…")
+        try:
+            response = client.responses.create(
+                model=model,
+                input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+            )
+        except Exception as exc:
+            hint = openai_tls_troubleshooting_hint(exc)
+            raise RuntimeError(f"OpenAI match request failed: {exc}{hint}") from exc
+        raw_text = (response.output_text or "").strip()
     result = _parse_single_line_match_response(
         raw_text,
         valid_files=valid_files,

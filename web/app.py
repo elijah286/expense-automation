@@ -26,6 +26,7 @@ from nicegui import app, run, ui
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
+from receipt_ai import DEFAULT_GEMINI_MODEL, ReceiptAIConfig
 from web.env_paths import user_data_dir
 
 
@@ -93,7 +94,7 @@ _GLOBAL_FILE_DROP_GUARD_JS = """<script>
 
 def _is_llm_connection_error(exc: BaseException) -> bool:
     text = f"{type(exc).__name__}: {exc}".upper()
-    return "OPENAI API UNREACHABLE" in text or any(
+    return "API UNREACHABLE" in text or any(
         kw in text for kw in ("CONNECTION", "SSL", "CERTIFICATE", "TLS", "TIMEOUT", "NETWORK")
     )
 
@@ -109,7 +110,7 @@ def _is_llm_task(task_name: str) -> bool:
 def _open_llm_connection_dialog(message: str = "") -> None:
     detail = (
         "The app could not connect to the LLM service. This often happens when a "
-        "corporate VPN or network filter blocks the OpenAI API."
+        "corporate VPN or network filter blocks the selected AI provider."
     )
     with ui.dialog() as dlg, ui.card().style(
         "min-width:420px;max-width:540px;border-radius:16px;padding:28px"
@@ -159,6 +160,18 @@ async def _confirm_vpn(action: str, *, vpn_on: bool = False, details: str = "") 
         return (await dialog) is True
     finally:
         dialog.delete()
+
+
+async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
+    try:
+        ai = svc.get_receipt_ai_config()
+    except ValueError as exc:
+        ui.notify(str(exc), type="warning")
+        return None
+    if not ai.api_key:
+        ui.notify(ai.missing_key_message, type="warning")
+        return None
+    return ai if await _confirm_vpn(f"{action} with {ai.label}", details=details) else None
 
 
 def _read_version() -> str:
@@ -313,6 +326,8 @@ def _run_background(
                 _write_run_log("stopped", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
             else:
+                if _is_llm_task(task_name) and isinstance(result, dict) and result.get("error"):
+                    raise RuntimeError(result["error"])
                 status_lines.append(f"Done: {result}")
                 activity_log.emit("success", f"{task_name} complete")
                 _write_run_log("complete", result)
@@ -362,10 +377,18 @@ def _run_background(
 
 async def _start_auto_match():
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
+    async def _match():
+        ai = await _confirm_receipt_ai("match receipts")
+        if ai:
+            _run_background(
+                "Matching",
+                lambda on_status: svc.run_full_matching_pipeline(on_status=on_status, ai=ai),
+                "Matching complete",
+            )
+
     unscanned = [r for r in svc.get_receipts() if not r.analyzed]
     if not unscanned:
-        if await _confirm_vpn("match receipts with OpenAI"):
-            _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
+        await _match()
         return
 
     count = len(unscanned)
@@ -390,19 +413,21 @@ async def _start_auto_match():
         with ui.row().classes("items-center justify-end gap-2 w-full mt-4"):
             async def _skip():
                 dlg.close()
-                if await _confirm_vpn("match receipts with OpenAI"):
-                    _run_background("Matching", svc.run_full_matching_pipeline, "Matching complete")
+                await _match()
 
             async def _scan_first():
                 dlg.close()
-                if not await _confirm_vpn("scan and match receipts with OpenAI"):
+                ai = await _confirm_receipt_ai("scan and match receipts")
+                if not ai:
                     return
 
                 def _do_scan(on_status):
-                    svc.analyze_receipts(on_status=on_status)
+                    result = svc.analyze_receipts(on_status=on_status, ai=ai)
+                    if result.get("error"):
+                        return result
                     if activity_log.is_cancel_requested():
                         return {"cancelled": True}
-                    return svc.run_full_matching_pipeline(on_status=on_status)
+                    return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
                 _run_background(
                     "Scan & Match",
@@ -467,8 +492,8 @@ def _show_keychain_secure_storage_dialog(client_id: str) -> None:
             """
             <div style="font-size:0.9rem;line-height:1.55;color:#475569">
               <p style="margin:0 0 12px 0">
-                This app stores your <b>OpenAI API key and optional Oracle sign-in</b> in your system's secure vault
-                (macOS Keychain, Windows Credential Manager, or similar), not as plain text in a file.
+                This app uses your system's secure vault (macOS Keychain, Windows Credential Manager,
+                or similar) for <b>AI provider keys and optional Oracle sign-in</b>.
               </p>
               <p style="margin:0 0 12px 0">
                 Next, your <b>operating system</b> may ask for your password, Touch&nbsp;ID, or to allow
@@ -1747,7 +1772,7 @@ def _open_about_dialog():
         dlg.close()
         _open_update_check_dialog()
 
-    with ui.dialog() as dlg, ui.card().classes("gap-4 p-6").style(
+    with ui.dialog().props('aria-label="About Expense Automator"') as dlg, ui.card().classes("gap-4 p-6").style(
         "width:460px;max-width:calc(100vw - 32px)"
     ):
         ui.label("About Expense Automator").classes("text-lg font-bold")
@@ -1767,13 +1792,13 @@ def _open_about_dialog():
             "Expense Automator has no central service that collects or stores your "
             "organization's private data. The app keeps its own data on your machine. "
             "It connects to your organization's Oracle portal to work with expense reports. "
-            "If you use AI features, relevant receipt or expense details are sent to OpenAI "
-            "for processing."
+            "If you use receipt AI, relevant receipt or expense details are sent to the provider "
+            "selected in Settings (OpenAI or Google Gemini). AI expense-type suggestions still use OpenAI."
         )
         with ui.column().classes("gap-1"):
             ui.label("AI cost per receipt").classes("font-bold")
             ui.label(
-                "The app is free. OpenAI bills API usage to the account tied to your API key. "
+                "The app is free. API charges depend on your selected provider and plan. "
                 "As a rough estimate with the default GPT-4.1 mini model, scanning a single "
                 "receipt photo costs about $0.002 USD (about $0.20 for 100 similar receipts)."
             )
@@ -1814,7 +1839,7 @@ def shared_header(nav_drawer=None):
             ui.icon("receipt_long").classes("text-2xl").style("color: #3b82f6")
             ui.button("Expense Automator", on_click=_open_about_dialog).props(
                 'flat dense no-caps aria-haspopup="dialog"'
-            ).classes("text-lg font-bold tracking-tight header-title")
+            ).classes("text-lg font-bold tracking-tight header-title app-about-trigger")
             ui.html(
                 '<div id="global-activity" class="global-activity">'
                 '<span class="ga-spinner"></span>'
@@ -2166,7 +2191,7 @@ def _setup_required_overlay():
                     <li style="margin:0 0 6px 0">Matches receipts to lines and fills your Oracle report using your browser.</li>
                     <li style="margin:0 0 6px 0">Optionally save Oracle sign-in in your <b>system keychain</b> in Settings. MFA still happens in the browser.</li>
                     <li style="margin:0 0 6px 0">Your data stays on this computer.</li>
-                    <li style="margin:0">OpenAI reads receipt images for matching—do <b>not</b> use with receipts you cannot send to OpenAI.</li>
+                    <li style="margin:0">Receipt AI uses your selected provider. Only scan or match receipts you are allowed to send to that provider.</li>
                   </ul>
                 </div>
                 """
@@ -3110,15 +3135,16 @@ def page_documents(request: Request):
             n = len(paths)
             if not n:
                 return
-            if not await _confirm_vpn(
-                f"rescan {n} receipt{'s' if n != 1 else ''} with OpenAI",
+            ai = await _confirm_receipt_ai(
+                f"rescan {n} receipt{'s' if n != 1 else ''}",
                 details="Rescanning replaces any existing analysis for the selected files.",
-            ):
+            )
+            if not ai:
                 return
             state["selected"] = set()
             _run_background(
                 "Receipt Rescan",
-                lambda on_status: svc.rescan_receipts(paths, on_status=on_status),
+                lambda on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
                 f"Finished rescanning {n} receipt{'s' if n != 1 else ''}",
                 on_done=lambda _: _render_documents(),
             )
@@ -3139,11 +3165,12 @@ def page_documents(request: Request):
 
         def _make_rescan_single(path):
             async def _do():
-                if not await _confirm_vpn("rescan this receipt with OpenAI"):
+                ai = await _confirm_receipt_ai("rescan this receipt")
+                if not ai:
                     return
                 _run_background(
                     "Receipt Rescan",
-                    lambda on_status: svc.rescan_receipts([path], on_status=on_status),
+                    lambda on_status: svc.rescan_receipts([path], on_status=on_status, ai=ai),
                     "Finished rescanning receipt",
                     on_done=lambda _: _render_documents(),
                 )
@@ -3268,7 +3295,8 @@ def page_documents(request: Request):
                             if not cnt:
                                 ui.notify("All receipts already reviewed", type="info")
                                 return
-                            if not await _confirm_vpn("scan unreviewed receipts with OpenAI"):
+                            ai = await _confirm_receipt_ai("scan unreviewed receipts")
+                            if not ai:
                                 return
                             ui.notify(f"Starting LLM review of {cnt} receipt(s)...", type="info")
                             # Activate page-level refresh timer
@@ -3282,7 +3310,7 @@ def page_documents(request: Request):
 
                             _run_background(
                                 "Receipt Analysis",
-                                lambda on_status: svc.analyze_receipts(on_status=on_status),
+                                lambda on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
                                 f"Finished analyzing receipts",
                                 on_done=_on_analysis_done,
                             )
@@ -3749,11 +3777,12 @@ def page_documents(request: Request):
                         ).props("no-caps outline size=sm").classes("action-btn")
 
                         async def _rescan_this(sf=doc.source_file):
-                            if not await _confirm_vpn("rescan this receipt with OpenAI"):
+                            ai = await _confirm_receipt_ai("rescan this receipt")
+                            if not ai:
                                 return
                             _run_background(
                                 "Receipt Rescan",
-                                lambda on_status: svc.rescan_receipts([sf], on_status=on_status),
+                                lambda on_status: svc.rescan_receipts([sf], on_status=on_status, ai=ai),
                                 "Rescan complete",
                             )
 
@@ -5343,11 +5372,12 @@ def page_matching(request: Request):
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            if not await _confirm_vpn("match the selected transactions with OpenAI"):
+            ai = await _confirm_receipt_ai("match the selected transactions")
+            if not ai:
                 return
             _run_background(
                 "Matching",
-                lambda on_status: svc.rescan_lines_for_match(sel, on_status=on_status),
+                lambda on_status: svc.rescan_lines_for_match(sel, on_status=on_status, ai=ai),
                 "Rescan complete",
             )
             _was_matching[0] = True
@@ -5830,11 +5860,12 @@ def page_matching(request: Request):
                         _open_manual_pick_dialog(lid, all_receipts, _on_picked)
 
                     async def _rescan_single(lid=lid):
-                        if not await _confirm_vpn("match this transaction with OpenAI"):
+                        ai = await _confirm_receipt_ai("match this transaction")
+                        if not ai:
                             return
                         _run_background(
                             "Matching",
-                            lambda on_status, _lid=lid: svc.rescan_lines_for_match([_lid], on_status=on_status),
+                            lambda on_status: svc.rescan_lines_for_match([lid], on_status=on_status, ai=ai),
                             "Rescan complete",
                         )
                         _was_matching[0] = True
@@ -6772,8 +6803,18 @@ def page_settings():
         ui.html('<div class="section-subtitle">Credentials and configuration</div>')
 
         with ui.card().classes("w-full mb-6").style("border-radius:16px;padding:32px;max-width:640px"):
-            ui.label("OpenAI").classes("text-base font-bold text-slate-800 mb-4")
+            ui.label("Receipt AI provider").classes("text-base font-bold text-slate-800")
+            providers = {"openai": "OpenAI", "gemini": "Gemini"}
+            current_provider = current["receipt_ai_provider"]
+            provider_input = ui.toggle(
+                providers, value=current_provider if current_provider in providers else None,
+            ).props('no-caps aria-label="Receipt AI provider"')
+            ui.label(
+                "The selected provider reads receipt images and PDFs and helps match them to transactions. "
+                "Expense-type suggestions still use OpenAI."
+            ).classes("text-xs text-slate-500 mb-3")
 
+            ui.label("OpenAI").classes("text-sm font-bold text-slate-800")
             with ui.column().classes("w-full mb-3 gap-2"):
                 if current["openai_key_set"]:
                     with ui.row().classes("items-center gap-2 w-full").style(
@@ -6796,7 +6837,7 @@ def page_settings():
                         "padding:8px 12px;margin-bottom:4px"
                     ):
                         ui.icon("warning").style("color:#dc2626;font-size:1.1rem")
-                        ui.label("No API key saved — required for receipt analysis").style(
+                        ui.label("No OpenAI API key saved").style(
                             "color:#991b1b;font-size:0.85rem;font-weight:500"
                         )
                     openai_key_input = ui.input(
@@ -6815,6 +6856,21 @@ def page_settings():
                 value=current["openai_model"],
             ).classes("w-full").props('outlined dense clearable')
             openai_model_input.style("pointer-events:auto")
+
+            ui.label("Gemini").classes("text-sm font-bold text-slate-800 mt-3")
+            if current["gemini_key_set"]:
+                ui.label(f"Gemini API key saved ({current['gemini_key_hint']})").classes("text-sm text-green-700")
+            gemini_key_input = ui.input(
+                label="Replace Gemini API key" if current["gemini_key_set"] else "Gemini API key",
+                password=True,
+                password_toggle_button=True,
+                placeholder="Leave blank to keep saved key" if current["gemini_key_set"] else "",
+            ).classes("w-full").props('outlined dense clearable autocomplete="new-password"')
+            gemini_key_input.style("pointer-events:auto")
+            ui.label(f"Model: {DEFAULT_GEMINI_MODEL}. Gemini keys are saved only in secure storage.").classes(
+                "text-xs text-slate-500"
+            )
+            ui.link("Get a Gemini API key", "https://aistudio.google.com/apikey", new_tab=True)
 
         with ui.card().classes("w-full mb-6").style("border-radius:16px;padding:32px;max-width:640px"):
             ui.label("Oracle Expense Portal").classes("text-base font-bold text-slate-800 mb-4")
@@ -6885,10 +6941,13 @@ def page_settings():
                 approver=approver_input.value or "",
                 openai_key=openai_key_input.value or None,
                 openai_model=openai_model_input.value,
+                receipt_ai_provider=provider_input.value,
+                gemini_key=gemini_key_input.value or None,
                 nav_menu_label=nav_label_input.value,
                 oracle_username=oracle_username_input.value or "",
                 oracle_password=oracle_password_input.value or None,
             )
+            gemini_key_input.value = ""
             oracle_password_input.value = ""
             if warnings:
                 for w in warnings:
@@ -6913,7 +6972,7 @@ def page_settings():
                 )
             ui.label(
                 "Delete all documents, transactions, matches, settings, and "
-                "cached data. Your OpenAI API key and saved Oracle sign-in will also be removed from "
+                "cached data. Your AI provider keys and saved Oracle sign-in will also be removed from "
                 "the system keychain. This cannot be undone."
             ).classes("text-xs text-slate-500 mb-4")
 
@@ -6936,7 +6995,11 @@ def page_settings():
 
                         def _do_reset():
                             confirm_dlg.close()
-                            svc.reset_all_data()
+                            try:
+                                svc.reset_all_data()
+                            except RuntimeError as exc:
+                                ui.notify(str(exc), type="negative", timeout=8000)
+                                return
                             ui.notify(
                                 "All data has been reset.",
                                 type="positive",

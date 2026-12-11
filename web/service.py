@@ -46,6 +46,7 @@ from classification.service import choose_expense_type_with_ai, classify_transac
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from portal_expense_types import get_expense_type_options
+from receipt_ai import DEFAULT_GEMINI_MODEL, ReceiptAIConfig, ReceiptAIProvider
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -1117,7 +1118,7 @@ class ExpenseService:
         log(f"Updated {updated} matches")
         return {"updated": updated, "total": len(lines)}
 
-    def run_full_matching_pipeline(self, on_status=None) -> dict[str, Any]:
+    def run_full_matching_pipeline(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
         """Full matching pipeline: deterministic pass then LLM for remaining items."""
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
@@ -1173,17 +1174,9 @@ class ExpenseService:
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
 
         # -- Phase 2: LLM for remaining --
-        api_key = self._get_openai_key() or os.environ.get("OPENAI_API_KEY", "")
-        raw_settings = self._load_settings_raw()
-        model = (
-            raw_settings.get("openai_model")
-            or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
-        )
-
-        if not api_key:
-            activity_log.emit(
-                "info", "No API key configured \u2014 skipping LLM matching"
-            )
+        ai = ai or self.get_receipt_ai_config()
+        if not ai.api_key:
+            activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
             return {
                 "deterministic_updated": det_updated,
                 "llm_updated": 0,
@@ -1235,8 +1228,9 @@ class ExpenseService:
 
             try:
                 result = match_one_expense_line_to_receipts(
-                    api_key=api_key,
-                    model=model,
+                    api_key=ai.api_key,
+                    model=ai.model,
+                    provider=ai.provider,
                     line=line,
                     analyses=analyses,
                     on_status=lambda msg: activity_log.emit("llm", msg),
@@ -1271,12 +1265,12 @@ class ExpenseService:
                     activity_log.emit(
                         "error",
                         f"Stopping — {_CONNECTION_ERROR_LIMIT} consecutive connection "
-                        "failures. Some corporate VPNs block OpenAI API calls. "
+                        f"failures. Some corporate VPNs block {ai.label} API calls. "
                         "Disconnect from VPN and try again, or verify your API key "
                         "is valid in Settings.",
                     )
                     raise RuntimeError(
-                        f"OpenAI API unreachable ({_CONNECTION_ERROR_LIMIT} consecutive failures). "
+                        f"{ai.label} API unreachable ({_CONNECTION_ERROR_LIMIT} consecutive failures). "
                         "Your VPN may be blocking the connection. Disconnect from VPN "
                         "and try again, or check your API key in Settings."
                     ) from exc
@@ -1298,7 +1292,9 @@ class ExpenseService:
             "total": len(lines),
         }
 
-    def rescan_lines_for_match(self, line_ids: list[str], on_status=None) -> dict[str, Any]:
+    def rescan_lines_for_match(
+        self, line_ids: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
+    ) -> dict[str, Any]:
         """Re-run deterministic + LLM matching for specific line IDs only."""
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
@@ -1354,12 +1350,10 @@ class ExpenseService:
             }
             det_updated += 1
 
-        api_key = self._get_openai_key() or os.environ.get("OPENAI_API_KEY", "")
-        raw_settings = self._load_settings_raw()
-        model = raw_settings.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+        ai = ai or self.get_receipt_ai_config()
 
         llm_updated = 0
-        if api_key:
+        if ai.api_key:
             still_unmatched = [
                 l for l in target_lines
                 if str(l.get("line_id", "")).strip() not in matches
@@ -1376,7 +1370,8 @@ class ExpenseService:
                 activity_log.emit("llm", f"Rescanning {i+1}/{len(still_unmatched)}: {merchant}")
                 try:
                     result = match_one_expense_line_to_receipts(
-                        api_key=api_key, model=model, line=line, analyses=available_analyses,
+                        api_key=ai.api_key, model=ai.model, provider=ai.provider,
+                        line=line, analyses=available_analyses,
                         on_status=lambda msg: activity_log.emit("llm", msg),
                     )
                     consecutive_connection_errors = 0
@@ -1397,12 +1392,14 @@ class ExpenseService:
                     if consecutive_connection_errors >= 3:
                         activity_log.mark_item_done(lid)
                         raise RuntimeError(
-                            "OpenAI API unreachable (3 consecutive failures). "
+                            f"{ai.label} API unreachable (3 consecutive failures). "
                             "Your VPN may be blocking the connection. Disconnect "
                             "from VPN and try again, or check your API key in Settings."
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
+        else:
+            activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
         save_receipt_line_matches(self.app_dir, matches)
         classified = self._auto_classify_unclassified(target_lines)
@@ -1412,15 +1409,14 @@ class ExpenseService:
         return {"deterministic_updated": det_updated, "llm_updated": llm_updated}
 
     def run_llm_matching(self, on_status=None) -> dict[str, Any]:
-        """Run LLM matching for unmatched items. Requires OPENAI_API_KEY."""
+        """Run matching for unmatched items using the selected receipt AI provider."""
         from receipt_matching import match_one_expense_line_to_receipts
         from web.activity_log import activity_log
 
         log = on_status or (lambda s: None)
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        model = os.environ.get("OPENAI_MODEL", "gpt-4o")
-        if not api_key:
-            return {"error": "OPENAI_API_KEY not set"}
+        ai = self.get_receipt_ai_config()
+        if not ai.api_key:
+            return {"error": ai.missing_key_message}
 
         lines, _ = load_expense_lines_cache(self.app_dir)
         analyses = load_analyses_snapshot(self.app_dir)
@@ -1448,8 +1444,9 @@ class ExpenseService:
             log(f"Matching {i+1}/{len(unmatched)}: {line.get('merchant_name', 'unknown')}")
             try:
                 result = match_one_expense_line_to_receipts(
-                    api_key=api_key,
-                    model=model,
+                    api_key=ai.api_key,
+                    model=ai.model,
+                    provider=ai.provider,
                     line=line,
                     analyses=analyses,
                     on_status=log,
@@ -1471,7 +1468,7 @@ class ExpenseService:
                 log(f"Error matching {lid}: {exc}")
                 if consecutive_connection_errors >= 3:
                     raise RuntimeError(
-                        "OpenAI API unreachable (3 consecutive failures). "
+                        f"{ai.label} API unreachable (3 consecutive failures). "
                         "Your VPN may be blocking the connection. Disconnect "
                         "from VPN and try again, or check your API key in Settings."
                     ) from exc
@@ -1479,16 +1476,14 @@ class ExpenseService:
         save_receipt_line_matches(self.app_dir, matches)
         return {"updated": updated, "attempted": len(unmatched)}
 
-    def analyze_receipts(self, on_status=None) -> dict[str, Any]:
+    def analyze_receipts(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
         """Run LLM vision analysis on un-analyzed receipt files."""
         from browser_automation import analyze_receipts_with_llm
 
         log = on_status or (lambda s: None)
-        api_key = self._get_openai_key() or os.environ.get("OPENAI_API_KEY", "")
-        raw = self._load_settings_raw()
-        model = raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
-        if not api_key:
-            return {"error": "OPENAI_API_KEY not set"}
+        ai = ai or self.get_receipt_ai_config()
+        if not ai.api_key:
+            return {"error": ai.missing_key_message}
 
         state_path = self.app_dir / "state.json"
         state: dict[str, Any] = {}
@@ -1508,7 +1503,7 @@ class ExpenseService:
 
         from web.activity_log import activity_log
 
-        activity_log.emit("step", f"Analyzing {len(new_paths)} receipts with {model}")
+        activity_log.emit("step", f"Analyzing {len(new_paths)} receipts with {ai.label} ({ai.model})")
         try:
             # Save incrementally after each receipt so the UI can show progress
             def _save_incremental(parsed: dict) -> None:
@@ -1517,7 +1512,7 @@ class ExpenseService:
                 save_analyses_snapshot(self.app_dir, existing)
 
             new_analyses = analyze_receipts_with_llm(
-                new_paths, model, api_key, on_status=log,
+                new_paths, ai.model, ai.api_key, provider=ai.provider, on_status=log,
                 cancel_check=activity_log.is_cancel_requested,
                 on_each=_save_incremental,
             )
@@ -1615,25 +1610,25 @@ class ExpenseService:
 
         return removed
 
-    def rescan_receipts(self, source_files: list[str], on_status=None) -> dict[str, Any]:
+    def rescan_receipts(
+        self, source_files: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
+    ) -> dict[str, Any]:
         """Force re-analyze specific receipt files with the LLM."""
         from browser_automation import analyze_receipts_with_llm
 
         log = on_status or (lambda s: None)
-        api_key = self._get_openai_key() or os.environ.get("OPENAI_API_KEY", "")
-        raw = self._load_settings_raw()
-        model = raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
-        if not api_key:
-            return {"error": "OPENAI_API_KEY not set"}
+        ai = ai or self.get_receipt_ai_config()
+        if not ai.api_key:
+            return {"error": ai.missing_key_message}
 
         valid = [p for p in source_files if Path(p).is_file()]
         if not valid:
             return {"rescanned": 0, "message": "No valid files to rescan"}
 
-        log(f"Rescanning {len(valid)} receipt(s)...")
+        log(f"Rescanning {len(valid)} receipt(s) with {ai.label} ({ai.model})...")
         try:
             new_analyses = analyze_receipts_with_llm(
-                valid, model, api_key, on_status=log
+                valid, ai.model, ai.api_key, provider=ai.provider, on_status=log,
             )
         except Exception as exc:
             return {"error": str(exc)}
@@ -2007,10 +2002,21 @@ class ExpenseService:
     def _get_oracle_approver(self) -> str:
         return str(self._load_settings_raw().get("approver") or "").strip()
 
+    def get_receipt_ai_config(self) -> ReceiptAIConfig:
+        raw = self._load_settings_raw()
+        provider = raw.get("receipt_ai_provider", "openai")
+        if provider == "gemini":
+            return ReceiptAIConfig("gemini", DEFAULT_GEMINI_MODEL, keychain_credentials.get_keychain_gemini_key())
+        if provider == "openai":
+            model = raw.get("openai_model") or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+            return ReceiptAIConfig("openai", model, self._get_openai_key())
+        raise ValueError("Invalid receipt AI provider. Choose OpenAI or Gemini in Settings.")
+
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
         raw = self._load_settings_raw()
         openai_key = self._get_openai_key()
+        gemini_key = keychain_credentials.get_keychain_gemini_key()
         oracle_error = ""
         try:
             oracle = keychain_credentials.get_oracle_credentials()
@@ -2023,6 +2029,9 @@ class ExpenseService:
             "openai_key_set": bool(openai_key),
             "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
             "openai_model": raw.get("openai_model", "gpt-4.1-mini"),
+            "receipt_ai_provider": raw.get("receipt_ai_provider", "openai"),
+            "gemini_key_set": bool(gemini_key),
+            "gemini_key_hint": f"...{gemini_key[-4:]}" if len(gemini_key) >= 4 else "",
             "nav_menu_label": raw.get("nav_menu_label", ""),
             "oracle_username": oracle.get("username", ""),
             "oracle_login_saved": bool(oracle.get("password")),
@@ -2036,15 +2045,19 @@ class ExpenseService:
         return bool(
             s["oracle_url"]
             and str(s.get("approver", "")).strip()
-            and s["openai_key_set"]
+            and s["receipt_ai_provider"] in ("openai", "gemini")
+            and s[f"{s['receipt_ai_provider']}_key_set"]
         )
 
     def missing_credentials(self) -> list[str]:
         """Return human-readable list of credentials still needed."""
         s = self.get_settings()
         missing: list[str] = []
-        if not s["openai_key_set"]:
-            missing.append("OpenAI API Key")
+        provider = s["receipt_ai_provider"]
+        if provider not in ("openai", "gemini"):
+            missing.append("Receipt AI provider")
+        elif not s[f"{provider}_key_set"]:
+            missing.append("Gemini API Key" if provider == "gemini" else "OpenAI API Key")
         if not s["oracle_url"]:
             missing.append("Oracle Portal URL")
         if not str(s.get("approver", "")).strip():
@@ -2060,8 +2073,13 @@ class ExpenseService:
         nav_menu_label: str | None = None,
         oracle_username: str | None = None,
         oracle_password: str | None = None,
+        *,
+        receipt_ai_provider: ReceiptAIProvider | None = None,
+        gemini_key: str | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
+        if receipt_ai_provider is not None and receipt_ai_provider not in ("openai", "gemini"):
+            return ["Choose OpenAI or Gemini as the receipt AI provider."]
         warnings: list[str] = []
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
@@ -2082,6 +2100,8 @@ class ExpenseService:
                 raw["approver"] = approver.strip()
             if openai_model is not None:
                 raw["openai_model"] = openai_model.strip()
+            if receipt_ai_provider is not None:
+                raw["receipt_ai_provider"] = receipt_ai_provider
             if nav_menu_label is not None:
                 raw["nav_menu_label"] = nav_menu_label.strip()
             raw.pop("expense_username", None)
@@ -2092,6 +2112,9 @@ class ExpenseService:
             w = self._set_openai_key(openai_key.strip())
             if w:
                 warnings.append(w)
+        if gemini_key and gemini_key.strip():
+            if keychain_credentials.set_keychain_gemini_key(gemini_key):
+                warnings.append("Gemini API key was not saved. Enable or unlock secure storage and try again.")
 
         os.environ["OPENAI_API_KEY"] = openai_key.strip() if openai_key and openai_key.strip() else self._get_openai_key()
         if openai_model and openai_model.strip():
@@ -2144,10 +2167,9 @@ class ExpenseService:
         oracle_error = keychain_credentials.delete_oracle_credentials()
         if oracle_error:
             raise RuntimeError(oracle_error)
-        try:
-            keychain_credentials.delete_keychain_openai_key()
-        except Exception:
-            pass
+        ai_error = keychain_credentials.clear_keychain_ai_keys()
+        if ai_error:
+            raise RuntimeError(ai_error)
 
         # Remove every file and subdirectory inside app_dir
         if self.app_dir.is_dir():
