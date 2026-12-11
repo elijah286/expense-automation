@@ -170,9 +170,9 @@ class ManualExpenseStoreTests(unittest.TestCase):
             "transaction_date": "2026-07-12", "currency": "USD",
         }])
         service.assign_transactions_to_report(["card-1"], group.id)
-        service.set_vendor_classification("parking", "Transportation (Gas, Parking, Cabs & Other)")
+        service._settings_path().write_text('{"portal_expense_types":["Parking"]}')
         save_receipt_line_matches(self.root, {
-            "card-1": {"best_receipt": str(receipt), "confidence": 0.99},
+            "card-1": {"best_receipt": str(receipt), "confidence": 0.99, "suggested_expense_type": "Parking"},
         })
         save_approved_matches(self.root, {
             "card-1": {"source_file": str(receipt), "approved": True},
@@ -211,8 +211,14 @@ class ReceiptMissingReadinessTests(unittest.TestCase):
                 "transaction_date": "2026-07-12", "currency": "USD",
             }])
             service.assign_transactions_to_report(["card-1"], group.id)
-            service.set_vendor_classification("parking", "Transportation (Gas, Parking, Cabs & Other)")
+            service._settings_path().write_text('{"portal_expense_types":["Parking"]}')
             service.mark_receipt_missing("card-1")
+            save_receipt_line_matches(root, {
+                "card-1": {
+                    "best_receipt": None, "confidence": 0.0, "suggested_expense_type": "Parking",
+                    "reason": "Marked as receipt missing by user.",
+                },
+            })
 
             readiness = service.get_report_readiness(group.id)
             self.assertTrue(readiness.ready)

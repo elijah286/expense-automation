@@ -37,7 +37,10 @@ class ReportHistoryTests(unittest.TestCase):
         }])
         self.svc.assign_transactions_to_report(["one"], self.report.id)
         save_receipt_line_matches(self.root, {
-            "one": {"best_receipt": str(self.receipt), "confidence": 0.99, "reason": "exact"},
+            "one": {
+                "best_receipt": str(self.receipt), "confidence": 0.99,
+                "reason": "exact", "suggested_expense_type": "Hotel",
+            },
         })
         save_approved_matches(self.root, {"one": {"source_file": str(self.receipt)}})
         self.svc.assign_receipts_to_report([str(self.pdf)], self.report.id)
@@ -48,6 +51,7 @@ class ReportHistoryTests(unittest.TestCase):
         atomic_write_json(self.root / "vendor_expense_types.json", {
             "hotel one": "Hotel",
         })
+        atomic_write_json(self.svc._settings_path(), {"portal_expense_types": ["Hotel"]})
 
     def expire(self):
         pending = load_pending_deletions(self.root)

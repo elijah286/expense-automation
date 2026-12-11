@@ -3,7 +3,7 @@ Headless Oracle transaction scraper.
 
 Launches Chromium via Playwright CDP, navigates Oracle iExpenses,
 creates a temporary expense report, scrapes all credit-card rows from
-Step 2, cancels the wizard, and persists to the shared expense-lines cache.
+Step 2, and cancels the wizard before returning the verified snapshot.
 
 Designed to be called from the web server without any Tk dependency.
 """
@@ -17,6 +17,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +28,7 @@ from typing import Any, TypeVar
 from playwright.sync_api import (
     Browser,
     BrowserContext,
+    Error as PlaywrightError,
     Frame,
     Page,
     Playwright,
@@ -34,13 +36,15 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
-from browser.reliability import OracleOperationCancelled, OracleRecovery, RetryPolicy, execute_with_retry
-from browser.runtime import ensure_chromium_executable
-from browser_automation import normalize_currency_code
-from expense_lines_cache import (
-    prune_receipt_sidecars_after_step2_scrape,
-    save_expense_lines_cache,
+from browser.reliability import (
+    OracleOperationCancelled,
+    OracleRecovery,
+    RetryPolicy,
+    execute_with_retry,
+    is_transient_error,
 )
+from browser.runtime import BrowserWindow, ensure_chromium_executable
+from browser_automation import normalize_currency_code
 
 APP_DIR = Path.home() / ".expense-automator"
 CHROMIUM_USER_DATA = APP_DIR / "chromium-profile"
@@ -113,10 +117,14 @@ class TransactionScraper:
         self, *, on_status: StatusCallback | None = None, nav_menu_label: str = "",
         on_recovery: OracleRecovery | None = None,
         get_approver: Callable[[], str] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        browser_window: BrowserWindow | None = None,
     ) -> None:
         self._on_status = on_status or (lambda _msg: None)
         self._on_recovery = on_recovery
         self._get_approver = get_approver
+        self._cancel_check = cancel_check
+        self._browser_window = browser_window
         self._approver_search_cleared = False
         self._nav_menu_label = nav_menu_label or "iExpenses"
         self.playwright: Playwright | None = None
@@ -144,6 +152,8 @@ class TransactionScraper:
 
     def _oracle_checkpoint(self, step: str, action: Callable[[], T]) -> T:
         while True:
+            if self._cancel_check and self._cancel_check():
+                raise OracleOperationCancelled("Oracle operation cancelled.")
             try:
                 return action()
             except OracleOperationCancelled:
@@ -178,6 +188,7 @@ class TransactionScraper:
     # Connectivity check
     # ------------------------------------------------------------------
 
+    _CHROMIUM_ATTACH_TIMEOUT_MS = 10_000
     _UNREACHABLE_INDICATORS = (
         "ERR_NAME_NOT_RESOLVED",
         "ERR_CONNECTION_REFUSED",
@@ -193,29 +204,33 @@ class TransactionScraper:
         "Unable to connect",
     )
 
-    def _verify_portal_reachable(self, portal_url: str) -> None:
-        """Check for a Chromium network error without closing the page."""
-        if not self.browser_page:
-            raise RuntimeError("Browser page not available.")
-        # Give the page a moment to settle after launch
-        self.browser_page.wait_for_timeout(3000)
+    def _oracle_document_loaded(self, page: Page) -> bool:
+        if not page.url.startswith(("https://", "http://")):
+            return False
+        body = page.text_content("body", timeout=5000) or ""
+        return not any(indicator in body for indicator in self._UNREACHABLE_INDICATORS)
+
+    def _ensure_oracle_page_loaded(self, portal_url: str) -> None:
+        page = self.browser_page
+        if page is None or page.is_closed():
+            raise RuntimeError("Chromium closed before Oracle opened. Choose Try Again to reopen it.")
+        message = (
+            "Could not load Oracle in Chromium. Check your VPN and the portal URL in Settings, "
+            "then choose Try Again."
+        )
         try:
-            body_text = self.browser_page.text_content("body", timeout=5000) or ""
-        except Exception:
-            body_text = ""
-        try:
-            page_url = self.browser_page.url or ""
-        except Exception:
-            page_url = ""
-        # Check for Chromium error page indicators
-        is_error = any(ind in body_text for ind in self._UNREACHABLE_INDICATORS)
-        is_error = is_error or any(ind in page_url for ind in ("chrome-error://",))
-        if is_error:
-            raise RuntimeError(
-                f"Could not reach {portal_url}. "
-                "Please check that your VPN is connected and the portal URL "
-                "in Settings is correct. Reload Oracle in Chromium, then try again."
-            )
+            if self._oracle_document_loaded(page):
+                return
+            self.set_status("Opening the Oracle portal in Chromium…")
+            page.goto(portal_url, wait_until="domcontentloaded", timeout=20_000)
+            if self._oracle_document_loaded(page):
+                return
+        except PlaywrightError as exc:
+            if page.is_closed():
+                raise RuntimeError("Chromium closed before Oracle opened. Choose Try Again to reopen it.") from exc
+            detail = exc.message.partition("\n")[0]
+            raise RuntimeError(f"{message} {detail}") from exc
+        raise RuntimeError(message)
 
     # ------------------------------------------------------------------
     # Page-readiness helpers (Oracle EBS is slow / iframe-heavy)
@@ -334,6 +349,7 @@ class TransactionScraper:
         if not self.playwright:
             self.playwright = sync_playwright().start()
         exe = ensure_chromium_executable(self.playwright.chromium.executable_path)
+        bounds = self._browser_window.bounds if self._browser_window else None
         args = [
             exe,
             f"--remote-debugging-port={port}",
@@ -344,6 +360,10 @@ class TransactionScraper:
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
             "--disable-extensions",
+            *(
+                (f"--window-position={bounds.left},{bounds.top}", f"--window-size={bounds.width},{bounds.height}")
+                if bounds is not None else ()
+            ),
             *(
                 ()
                 if os.environ.get("AUTOMATED_EXPENSES_CHROMIUM_ENABLE_GPU", "").strip() in ("1", "true", "yes")
@@ -413,13 +433,21 @@ class TransactionScraper:
 
         def _connect() -> Browser:
             assert self.playwright is not None
-            return self.playwright.chromium.connect_over_cdp(http_base, slow_mo=0, is_local=True)
+            return self.playwright.chromium.connect_over_cdp(
+                http_base, timeout=self._CHROMIUM_ATTACH_TIMEOUT_MS, slow_mo=0, is_local=True,
+            )
 
-        self.browser = execute_with_retry(_connect, policy=RetryPolicy(max_attempts=5, initial_backoff_s=0.6))
+        self.browser = execute_with_retry(
+            _connect,
+            policy=RetryPolicy(max_attempts=5, initial_backoff_s=0.6),
+            transient_predicate=lambda exc: not isinstance(exc, PlaywrightTimeoutError) and is_transient_error(exc),
+        )
         ctx = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
         self.browser_context = ctx
         pages = ctx.pages
-        page = pages[0] if pages else ctx.new_page()
+        page = next((p for p in pages if p.url.rstrip("/") == target_url.rstrip("/")), None)
+        if page is None:
+            page = pages[0] if pages else ctx.new_page()
         self.browser_page = page
         for p in list(ctx.pages):
             if p != page:
@@ -428,31 +456,80 @@ class TransactionScraper:
                         p.close()
                 except Exception:
                     pass
-        # Navigate only if the page isn't already on the target URL
-        # (Chromium was launched with the URL directly).
+        self._present_browser_window(position=True)
+
+    def _present_browser_window(self, *, position: bool = False) -> None:
+        window, page, context = self._browser_window, self.browser_page, self.browser_context
+        if window is None or page is None or context is None:
+            return
+        window.focus_requested.clear()
+
         try:
-            current = page.url or ""
-        except Exception:
-            current = ""
-        if not current.startswith(target_url.rstrip("/")):
-            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            session = context.new_cdp_session(page)
+            try:
+                target = session.send("Browser.getWindowForTarget")
+                window_id = target["windowId"]
+                state = target["bounds"].get("windowState")
+                bounds = window.bounds if position else None
+                if state == "minimized" or (bounds is not None and state != "normal"):
+                    session.send(
+                        "Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "normal"}}
+                    )
+                if bounds is not None:
+                    session.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": bounds._asdict()})
+            finally:
+                session.detach()
+        except PlaywrightError as exc:
+            detail = exc.message.partition("\n")[0]
+            self.set_status(f"Could not adjust the Chromium window: {detail}")
+
+        try:
+            page.bring_to_front()
+        except PlaywrightError as exc:
+            detail = exc.message.partition("\n")[0]
+            self.set_status(f"Could not bring Chromium forward: {detail}")
+        self._activate_macos_chromium()
+
+    def _activate_macos_chromium(self) -> None:
+        if sys.platform != "darwin" or self._chromium_proc is None:
+            return
+        try:
+            from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+        except ImportError as exc:
+            self.set_status(f"macOS window activation unavailable: {exc}. Select Chromium in the Dock.")
+            return
+        chromium = NSRunningApplication.runningApplicationWithProcessIdentifier_(self._chromium_proc.pid)
+        if chromium is None or chromium.isActive():
+            return
+        chromium.unhide()
+        if not chromium.activateWithOptions_(NSApplicationActivateIgnoringOtherApps):
+            self.set_status("macOS did not bring Chromium forward. Select Chromium in the Dock.")
 
     def open_browser(self, url: str) -> None:
         http_base = self._spawn_chromium(initial_url=url)
-        self._attach_to_cdp(http_base, url)
+        try:
+            self._attach_to_cdp(http_base, url)
+        except PlaywrightTimeoutError:
+            # CDP can be reachable while Playwright is still waiting for the first page to commit.
+            self.set_status("Chromium's startup page did not initialize. Restarting Chromium once…")
+            self.close_browser()
+            self._attach_to_cdp(self._spawn_chromium(), url)
+        self._ensure_oracle_page_loaded(url)
 
     def _open_oracle_browser(self, url: str) -> None:
-        self._cdp_http_url = None
+        def open_or_retry() -> None:
+            if self.browser_page is None or self.browser_page.is_closed():
+                proc = self._chromium_proc
+                if self._cdp_http_url and proc is not None and proc.poll() is None:
+                    self._attach_to_cdp(self._cdp_http_url, url)
+                else:
+                    self.close_browser()
+                    self.set_status(f"Launching Chromium → {url}")
+                    self.open_browser(url)
+                    return
+            self._ensure_oracle_page_loaded(url)
 
-        def open_or_reconnect() -> None:
-            if self._cdp_http_url and self._reconnect_to_cdp(self._cdp_http_url):
-                return
-            if self._chromium_proc is not None:
-                self.close_browser()
-            self.set_status(f"Launching Chromium → {url}")
-            self.open_browser(url)
-
-        self._oracle_checkpoint("Open Chromium", open_or_reconnect)
+        self._oracle_checkpoint("Open Oracle in Chromium", open_or_retry)
 
     def _reconnect_to_cdp(self, http_base: str) -> bool:
         """Reconnect Playwright to an existing Chromium CDP endpoint.
@@ -514,15 +591,14 @@ class TransactionScraper:
             self.playwright = None
         proc = self._chromium_proc
         if proc is not None:
+            proc.terminate()
             try:
-                proc.terminate()
                 proc.wait(timeout=4)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=4)
             self._chromium_proc = None
+        self._cdp_http_url = None
 
     # ------------------------------------------------------------------
     # Login
@@ -556,17 +632,26 @@ class TransactionScraper:
                 timeout_s = 1200.0
         timeout_s = max(60.0, float(timeout_s))
 
-        self.set_status(
-            "Waiting for Oracle sign-in (complete MFA in the browser if prompted)…"
-        )
-        login = None if self._oracle_login_started else SavedOracleLogin(portal_url, self.set_status)
-        self._oracle_login_started = True
+        waiting = False
+        login: SavedOracleLogin | None = None
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            if self._cancel_check and self._cancel_check():
+                raise OracleOperationCancelled("Oracle operation cancelled.")
             if self._oracle_shell_ready():
                 self._wait_for_oracle_page_stable(settle_ms=500)
                 self.set_status("Oracle session detected — continuing automation…")
                 return
+            if not waiting:
+                self.set_status(
+                    "[LOGIN_REQUIRED] Waiting for Oracle sign-in (complete MFA in Chromium if prompted)…"
+                )
+                if not self._oracle_login_started:
+                    login = SavedOracleLogin(portal_url, self.set_status)
+                    self._oracle_login_started = True
+                waiting = True
+            if self._browser_window and self._browser_window.focus_requested.is_set():
+                self._present_browser_window()
             if login is not None:
                 login.poll(self.browser_page)
             self.browser_page.wait_for_timeout(400)
@@ -574,6 +659,34 @@ class TransactionScraper:
         raise RuntimeError(
             "Timed out waiting for Oracle login. Sign in in the Chromium window, then try again."
         )
+
+    def _oracle_scrape_scope(self, portal_url: str) -> str:
+        """Identify the authenticated Oracle account, not the optional saved login."""
+        accounts: set[str] = set()
+        if self.browser_page:
+            for frame in self.browser_page.frames:
+                try:
+                    values = frame.evaluate(r"""
+() => {
+  const pattern = /^\s*logged\s+in\s+as(?:\s*:\s*|\s+)([^\t\n:]{1,100})\s*$/i;
+  const matches = Array.from(document.querySelectorAll('span, td, tr, div, p, label'))
+    .filter(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')
+    .map(el => [el, (el.innerText || '').match(pattern)])
+    .filter(([, match]) => match && match[1].trim());
+  return matches.filter(([el]) => !matches.some(([other]) => el !== other && el.contains(other)))
+    .map(([, match]) => match[1]);
+}
+""")
+                except PlaywrightError:
+                    continue
+                accounts.update(" ".join(value.split()).casefold() for value in values)
+        if len(accounts) != 1:
+            raise RuntimeError(
+                "Could not verify the signed-in Oracle account. Open Expenses Home in Chromium "
+                "so that Oracle shows 'Logged In As', then retry."
+            )
+        scope = (portal_url, " ".join(self._nav_menu_label.split()).casefold(), accounts.pop())
+        return hashlib.sha256(json.dumps(scope).encode("utf-8")).hexdigest()
 
     # ------------------------------------------------------------------
     # Generic Oracle frame helpers
@@ -1385,9 +1498,9 @@ class TransactionScraper:
 }
 """
 
-    _STEP2_CREDIT_TABLE_SNAPSHOT_JS = """
+    _STEP2_CREDIT_TABLE_SNAPSHOT_JS = r"""
 () => {
-  const clean = (v) => (v || '').replace(/\\s+/g, ' ').trim();
+  const clean = (v) => (v || '').replace(/\s+/g, ' ').trim();
   const norm = (v) => clean(v).toLowerCase();
   const isVisible = (el) => {
     if (!el) return false;
@@ -1396,87 +1509,80 @@ class TransactionScraper:
     return style.visibility !== 'hidden' && style.display !== 'none'
       && rect.width > 2 && rect.height > 2;
   };
+  const noCards = /^(?:(?:there are|you have) )?no credit card transactions(?: (?:are )?(?:available(?: for expense reporting)?|found|to display))?\.?$/i;
+  const noResults = /^no (?:results|data|records) found\.?$|^no rows to display\.?$/i;
+  const creditEmpty = Array.from(document.querySelectorAll('div, span, p, td'))
+    .some(el => isVisible(el) && noCards.test(clean(el.innerText)));
   let best = null;
   let bestScore = -1;
   const tables = Array.from(document.querySelectorAll('table'));
   for (const table of tables) {
-    const headerRow = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!headerRow) continue;
-    const headerCells = Array.from(headerRow.querySelectorAll('th, td'));
+    const headerRow = table.tHead?.rows[0] || table.rows[0];
+    if (!headerRow || !isVisible(table)) continue;
+    const headerCells = Array.from(headerRow.cells);
     const ht = headerCells.map((c) => norm(c.textContent || ''));
     const mi = ht.findIndex((t) =>
       t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier'));
     const di = ht.findIndex((t) =>
-      /\\bdate\\b/.test(t) || t.includes('trans date') || t.includes('transaction date')
+      /\bdate\b/.test(t) || t.includes('trans date') || t.includes('transaction date')
       || t.includes('posting date') || t.includes('post date'));
     const ci = ht.findIndex((t) =>
-      t.includes('currency') || /^curr/.test(t) || /\\bccy\\b/.test(t));
+      t.includes('currency') || /^curr/.test(t) || /\bccy\b/.test(t));
     const ai = ht.findIndex((t) =>
-      /\\bamount\\b/.test(t) || t.includes('trans amt') || t.includes('txn amt')
-      || t.includes('transaction amt') || /\\bamt\\b/.test(t));
-    let score = 0;
-    if (mi >= 0) score += 4;
-    if (di >= 0) score += 2;
-    if (ci >= 0) score += 1;
-    if (ai >= 0) score += 3;
+      /\bamount\b/.test(t) || t.includes('trans amt') || t.includes('txn amt')
+      || t.includes('transaction amt') || /\bamt\b/.test(t));
+    if (mi < 0 || di < 0 || ai < 0) continue;
+    let score = ci >= 0 ? 1 : 0;
     if (table.querySelector('input[type="checkbox"]')) score += 1;
-    if (score > bestScore) { bestScore = score; best = { table, mi, di, ci, ai }; }
+    if (score > bestScore) { bestScore = score; best = { table, headerRow, mi, di, ci, ai }; }
   }
-  if (!best || best.mi < 0) return { ok: false };
-  const { table, mi, di, ci, ai } = best;
-  const rect = table.getBoundingClientRect();
-  const visibleArea = isVisible(table) ? Math.round(rect.width * rect.height) : 0;
-  let pageRange = null;
-  /* Search for a small VISIBLE element near the table that shows "X - Y of Z".
-     Walk up a few levels from the table and look for compact elements
-     (spans, tds, divs) whose text matches the page-range pattern.
-     Skip anything inside the data table itself and hidden elements. */
+  if (!best) return creditEmpty ? { ok: true, empty: true, rows: [] } : { ok: false };
+  const { table, headerRow, mi, di, ci, ai } = best;
   const tableRect = table.getBoundingClientRect();
-  let prContainer = table;
+  const visibleArea = Math.round(tableRect.width * tableRect.height);
+  let pageRange = null;
+  let hasPager = false;
+  let container = table;
   let bestPrDist = Infinity;
-  for (let depth = 0; depth < 5 && prContainer; depth++) {
-    prContainer = prContainer.parentElement;
-    if (!prContainer) break;
-    const elems = prContainer.querySelectorAll('span, td, div, select, th, li');
+  for (let depth = 0; depth < 5 && container; depth++, container = container.parentElement) {
+    const elems = container.querySelectorAll('span, td, div, select, th, li, a, button, [role="link"]');
     for (const pg of elems) {
-      if (table.contains(pg)) continue;
+      if (!isVisible(pg)) continue;
+      const pgText = clean(pg.matches('select') ? pg.selectedOptions[0]?.textContent : pg.innerText);
+      const pagerLabel = clean(pg.getAttribute('aria-label') || pg.getAttribute('title')
+        || pg.querySelector('img[alt]')?.alt || pgText);
+      if (pg.matches('a, button, [role="link"]') && !pg.matches(':disabled, [aria-disabled="true"]')
+          && (/^(?:next|previous)\s+(?:\d+|[a-z]+)$/i.test(pagerLabel)
+              || (pg.matches('a, [role="link"]') && /^(?:next|previous)$/i.test(pagerLabel)))) {
+        hasPager = true;
+      }
+      if (pgText.length > 50) continue;
+      const pm = pgText.match(/^(\d+)\s*[-\u2013\u2014]\s*(\d+)\s+of\s+(\d+)$/i);
+      if (!pm) continue;
       const pgr = pg.getBoundingClientRect();
-      if (pgr.width > 350 || pgr.height > 60) continue;
-      if (pgr.width === 0 || pgr.height === 0) continue;
-      const pgs = window.getComputedStyle(pg);
-      if (pgs.display === 'none' || pgs.visibility === 'hidden') continue;
-      const pgText = (pg.innerText || pg.textContent || '').trim();
-      if (pgText.length > 50 || pgText.length < 5) continue;
-      const pm = pgText.match(/(\d+)\s*[-\u2013\u2014]\s*(\d+)\s+of\s+(\d+)/i);
-      if (pm) {
-        const dist = Math.abs(pgr.top - tableRect.top) + Math.abs(pgr.left - tableRect.left);
-        if (dist < bestPrDist) {
-          bestPrDist = dist;
-          pageRange = [Number(pm[1]), Number(pm[2]), Number(pm[3])];
-        }
+      const dist = Math.abs(pgr.top - tableRect.top) + Math.abs(pgr.left - tableRect.left);
+      if (dist < bestPrDist) {
+        bestPrDist = dist;
+        pageRange = [Number(pm[1]), Number(pm[2]), Number(pm[3])];
       }
     }
     if (pageRange) break;
   }
-  let bodyRows = [];
-  if (table.tBodies && table.tBodies.length > 0) {
-    bodyRows = Array.from(table.tBodies[0].querySelectorAll('tr'));
-  } else {
-    const withTd = Array.from(table.querySelectorAll('tr')).filter((tr) => tr.querySelector('td'));
-    bodyRows = withTd.length ? withTd : Array.from(table.querySelectorAll('tr')).slice(1);
-  }
+  const bodyRows = table.tBodies.length
+    ? Array.from(table.tBodies[0].querySelectorAll('tr')) : Array.from(table.rows);
   const rows = [];
+  let empty = creditEmpty || Boolean(pageRange && pageRange.every(value => value === 0));
+  let unreadableRows = 0;
   bodyRows.forEach((tr, rowIndex) => {
-    const cells = Array.from(tr.querySelectorAll('td'));
-    if (!cells.length) return;
-    const merchant = mi < cells.length ? clean(cells[mi].innerText || cells[mi].textContent) : '';
-    if (!merchant) return;
-    const dateStr = di >= 0 && di < cells.length ? clean(cells[di].innerText || cells[di].textContent) : '';
-    const cur = ci >= 0 && ci < cells.length ? clean(cells[ci].innerText || cells[ci].textContent) : '';
-    const amt = ai >= 0 && ai < cells.length ? clean(cells[ai].innerText || cells[ai].textContent) : '';
+    if (tr === headerRow || tr.closest('table') !== table || !isVisible(tr)) return;
+    if (noResults.test(clean(tr.innerText))) { empty = true; return; }
+    if (tr.cells.length <= 1 && !tr.querySelector('input[type="checkbox"]')) return;
+    const field = (idx) => clean(tr.cells[idx]?.innerText);
+    const merchant = field(mi), dateStr = field(di), cur = field(ci), amt = field(ai);
+    if (!merchant || !dateStr || !amt || (ci >= 0 && !cur)) { unreadableRows++; return; }
     rows.push({ row_index: rowIndex, merchant_name: merchant, transaction_date: dateStr, currency: cur, amount: amt });
   });
-  return { ok: true, visibleArea, pageRange, rows };
+  return { ok: true, visibleArea, pageRange, rows, empty, hasPager, unreadableRows };
 }
 """
 
@@ -1491,7 +1597,7 @@ class TransactionScraper:
                     continue
                 rows = data.get("rows") or []
                 pr = data.get("pageRange")
-                if not rows and not pr:
+                if not rows and not pr and not data.get("empty") and not data.get("unreadableRows"):
                     continue
                 va = int(data.get("visibleArea") or 0)
                 ranked.append((frame, data, va, len(rows)))
@@ -1517,13 +1623,15 @@ class TransactionScraper:
 
     def get_step2_credit_table_page_range_in_any_frame(self) -> tuple[int, int, int] | None:
         picked = self._step2_pick_best_credit_snapshot()
-        if not picked:
-            return self._get_transactions_page_range_in_any_frame()
-        _, data = picked
+        page_range = self._credit_snapshot_page_range(picked[1]) if picked else None
+        return page_range or self._get_transactions_page_range_in_any_frame()
+
+    @staticmethod
+    def _credit_snapshot_page_range(data: dict) -> tuple[int, int, int] | None:
         pr = data.get("pageRange")
         if pr and isinstance(pr, (list, tuple)) and len(pr) == 3:
             return (int(pr[0]), int(pr[1]), int(pr[2]))
-        return self._get_transactions_page_range_in_any_frame()
+        return None
 
     def _get_transactions_page_range_in_any_frame(self) -> tuple[int, int, int] | None:
         if not self.browser_page:
@@ -1557,15 +1665,6 @@ class TransactionScraper:
         max_total = max(t[2] for t in triples)
         best = [t for t in triples if t[2] == max_total]
         return max(best, key=lambda t: t[1])
-
-    @staticmethod
-    def _step2_paging_fully_done(
-        page_range: tuple[int, int, int] | None, lines_scraped_total: int
-    ) -> bool:
-        if not page_range or page_range[2] <= 0:
-            return False
-        _start, end, total = page_range
-        return end >= total and lines_scraped_total >= total
 
     # ------------------------------------------------------------------
     # Table pagination
@@ -1885,33 +1984,16 @@ class TransactionScraper:
     # Row ingestion
     # ------------------------------------------------------------------
 
-    def _ingest_scraped_credit_row(self, raw: dict, page_idx: int) -> None:
-        ri = int(raw.get("row_index", 0))
-        merchant = str(raw.get("merchant_name", "")).strip()
-        if not merchant:
-            return
-        date_s = str(raw.get("transaction_date", "") or "").strip()
-        cur = normalize_currency_code(raw.get("currency"))
-        amt = str(raw.get("amount", "") or "").strip()
-        fp = hashlib.sha256(f"{merchant}|{date_s}|{cur}|{amt}".encode("utf-8")).hexdigest()[:20]
-        line_id = f"p{page_idx}:r{ri}"
-        self._scraped_expense_lines.append(
-            {
-                "line_id": line_id,
-                "merchant_name": merchant,
-                "transaction_date": date_s,
-                "currency": cur,
-                "amount": amt,
-                "fingerprint": fp,
-                "page_index": page_idx,
-                "row_index": ri,
-            }
-        )
-
-    def _persist_scraped_lines(self) -> Path:
-        path = save_expense_lines_cache(APP_DIR, self._scraped_expense_lines, source="step2_credit_card")
-        prune_receipt_sidecars_after_step2_scrape(APP_DIR, self._scraped_expense_lines)
-        return path
+    @staticmethod
+    def _scraped_credit_row(raw: dict, page_idx: int) -> dict[str, Any]:
+        return {
+            "merchant_name": raw["merchant_name"],
+            "transaction_date": raw["transaction_date"],
+            "currency": normalize_currency_code(raw["currency"]),
+            "amount": raw["amount"],
+            "page_index": page_idx,
+            "row_index": int(raw["row_index"]),
+        }
 
     # ------------------------------------------------------------------
     # Complete Step 2 scrape (paginated)
@@ -1922,15 +2004,15 @@ class TransactionScraper:
         self._step2_credit_card_frame = None
         max_pages = 150
         self.set_status("Step 2: moving to first page of credit card transactions…")
+
         def go_to_first_page() -> None:
             self.wait_for_step2_credit_card_transactions()
             self.expense_table_go_to_first_page_in_any_frame()
+            self._wait_for_oracle_page_stable(settle_ms=500)
 
         self._oracle_checkpoint("Transactions: first page", go_to_first_page)
-        if self.browser_page:
-            self.browser_page.wait_for_timeout(500)
 
-        def scrape_page(page_idx: int) -> tuple[int, int, int] | None:
+        def scrape_page(page_idx: int, previous_range: tuple[int, int, int] | None) -> tuple[int, int, int] | None:
             page = self.browser_page
             if page is None or page.is_closed():
                 raise RuntimeError("Open the credit card transactions table in Chromium before retrying.")
@@ -1940,116 +2022,97 @@ class TransactionScraper:
             credit_frame, snap = locate
             self._step2_credit_card_frame = credit_frame
 
-            page_range: tuple[int, int, int] | None = None
-            pr = snap.get("pageRange")
-            if pr and isinstance(pr, (list, tuple)) and len(pr) == 3:
-                page_range = (int(pr[0]), int(pr[1]), int(pr[2]))
+            page_range = self._credit_snapshot_page_range(snap)
             scraped = list(snap.get("rows") or [])
+            if snap.get("unreadableRows"):
+                raise RuntimeError("Could not read every credit-card transaction on this page.")
+            if snap.get("empty"):
+                if page_idx or scraped or snap.get("hasPager") or page_range not in (None, (0, 0, 0)):
+                    raise RuntimeError("Oracle showed conflicting results for an empty transaction table.")
+                self._check_oracle_validation()
+                return None
+            if not scraped:
+                raise RuntimeError("Oracle did not confirm that the credit-card transaction table was empty.")
+
             if page_range:
                 start, end, total = page_range
+                if (
+                    start != len(self._scraped_expense_lines) + 1
+                    or not start <= end <= total
+                    or len(scraped) != end - start + 1
+                    or (previous_range and total != previous_range[2])
+                ):
+                    raise RuntimeError(
+                        "Could not verify the transaction page range or row count. "
+                        "Return to the expected page in Chromium and retry."
+                    )
                 self.set_status(f"Selecting credit card transactions {start}-{end} of {total}...")
             else:
+                if page_idx or snap.get("hasPager"):
+                    raise RuntimeError("Could not verify Oracle's pagination for the credit-card transactions.")
                 self.set_status("Selecting all transactions on current page...")
 
+            lines = [self._scraped_credit_row(raw, page_idx) for raw in scraped]
             if not self.select_transactions_header_checkbox_in_any_frame(credit_frame):
                 raise RuntimeError("Could not apply transaction row selection on this page.")
             page.wait_for_timeout(400)
-
-            picked = self._step2_pick_best_credit_snapshot()
-            if not picked:
-                raise RuntimeError("Could not read the credit card transactions table after selecting rows.")
-            credit_frame, snap = picked
-            self._step2_credit_card_frame = credit_frame
-
-            self.set_status(
-                f"Step 2 scrape page {page_idx + 1}: {len(scraped)} row(s) from visible credit table."
-            )
-            self._scraped_expense_lines[:] = [
-                row for row in self._scraped_expense_lines if row["page_index"] != page_idx
-            ]
-            for raw in scraped:
-                self._ingest_scraped_credit_row(raw, page_idx)
-
-            # Persist after each page so the UI can show incremental progress
-            self._persist_scraped_lines()
-
+            self.set_status(f"Read {len(lines)} transaction(s) from page {page_idx + 1}.")
+            self._scraped_expense_lines.extend(lines)
             return page_range
 
-        def page_advanced(previous_range: tuple[int, int, int] | None) -> bool:
+        def page_advanced(previous_range: tuple[int, int, int]) -> bool:
             current = self.get_step2_credit_table_page_range_in_any_frame()
-            return bool(previous_range and current and current[0] > previous_range[0])
+            return bool(current and current[0] > previous_range[0])
 
         def save_page(previous_range: tuple[int, int, int] | None) -> None:
-            if page_advanced(previous_range):
-                return
             page = self.browser_page
             if page is None or page.is_closed():
                 raise RuntimeError("The Oracle transaction table is no longer open.")
+            if previous_range and page_advanced(previous_range):
+                self._check_oracle_validation()
+                return
             self.set_status("Saving selected transactions for current page...")
             if not self.click_text_in_any_frame("Save"):
                 raise RuntimeError("Could not click Save while processing transactions.")
             self._wait_for_oracle_page_stable(settle_ms=900)
             self._check_oracle_validation()
 
-        def advance_page(page_idx: int, previous_range: tuple[int, int, int] | None) -> bool:
+        def advance_page(previous_range: tuple[int, int, int]) -> None:
             page = self.browser_page
             if page is None or page.is_closed():
                 raise RuntimeError("The Oracle transaction table is no longer open.")
             if page_advanced(previous_range):
-                return False
-            page_range = self.get_step2_credit_table_page_range_in_any_frame()
-            have = len(self._scraped_expense_lines)
-            if self._step2_paging_fully_done(page_range, have):
-                return True
+                return
 
             self.set_status("Moving to next page of transactions (table pagination)...")
-            clicked_next = self.click_expense_table_pagination_next_in_any_frame(
+            if self.click_expense_table_pagination_next_in_any_frame(
                 preferred_frame=self._step2_credit_card_frame,
-            )
-            if clicked_next:
+            ):
                 page.wait_for_timeout(900)
-                return False
-
-            self.set_status(f"Retrying page {page_idx + 1} (table pagination)…")
-            clicked_next = self.click_expense_table_pagination_next_in_any_frame(
-                preferred_frame=self._step2_credit_card_frame,
-            )
-            if clicked_next:
-                page.wait_for_timeout(900)
-                return False
-
-            page_range = self.get_step2_credit_table_page_range_in_any_frame()
-            have2 = len(self._scraped_expense_lines)
-            if self._step2_paging_fully_done(page_range, have2):
-                return True
-            can_adv = self._credit_card_table_pagination_can_advance(
-                preferred_frame=self._step2_credit_card_frame,
-            )
-            if not can_adv:
-                self.set_status("On last transaction page — continuing…")
-                return True
-            if page_range and page_range[1] < page_range[2]:
+            if not page_advanced(previous_range):
                 raise RuntimeError(
-                    "Could not click table pagination but more transactions remain. "
-                    "Fix the browser and retry."
+                    "Oracle did not advance to the next transaction page. "
+                    "Open the next page in Chromium and retry."
                 )
-            return True
 
+        previous_range = None
         for page_idx in range(max_pages):
             previous_range = self._oracle_checkpoint(
-                f"Transactions: read page {page_idx + 1}", lambda: scrape_page(page_idx),
+                f"Transactions: read page {page_idx + 1}", lambda: scrape_page(page_idx, previous_range),
             )
+            if not self._scraped_expense_lines:
+                return
             self._oracle_checkpoint(
                 f"Transactions: save page {page_idx + 1}", lambda: save_page(previous_range),
             )
-            if self._oracle_checkpoint(
+            if previous_range is None or previous_range[1] == previous_range[2]:
+                return
+            if page_idx + 1 == max_pages:
+                raise RuntimeError(f"Oracle has more than {max_pages} transaction pages; the scrape is incomplete.")
+            self._oracle_checkpoint(
                 f"Transactions: advance from page {page_idx + 1}",
-                lambda: advance_page(page_idx, previous_range),
-            ):
-                break
-
-        path = self._persist_scraped_lines()
-        self.set_status(f"Scraped {len(self._scraped_expense_lines)} transaction(s) -> {path}")
+                lambda page_range=previous_range: advance_page(page_range),
+            )
 
     def _cancel_wizard_step2(self) -> None:
         page = self.browser_page
@@ -2082,10 +2145,10 @@ class TransactionScraper:
         approver: str,
         *,
         keep_browser_on_error: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], str]:
         """Full scraping flow: launch browser, sign in, navigate, scrape, cancel, close.
 
-        Returns the list of scraped expense line dicts.
+        Returns the complete transaction list and its verified Oracle scope.
         When *keep_browser_on_error* is True (default), Chromium stays open on
         failure so the user can inspect the Oracle page state.
         """
@@ -2098,19 +2161,13 @@ class TransactionScraper:
         try:
             self._open_oracle_browser(portal_url)
 
-            # ------ Connectivity / VPN check ------
-            self.set_status("Checking portal connectivity…")
-            self._oracle_checkpoint("Oracle connectivity", lambda: self._verify_portal_reachable(portal_url))
-
-            self.set_status(
-                "[LOGIN_REQUIRED] Signing in to Oracle…"
-            )
             self._oracle_checkpoint("Oracle sign-in", lambda: self.wait_for_oracle_login(portal_url))
             assert self.browser_page is not None
             self.browser_page.wait_for_timeout(500)
 
             self.set_status("[AUTOMATING] Expanding iExpenses in Navigator…")
             self._oracle_checkpoint("Open iExpenses", self._oracle_expand_nic_iexpenses_menu)
+            scope = self._oracle_checkpoint("Verify Oracle account", lambda: self._oracle_scrape_scope(portal_url))
 
             def open_report() -> None:
                 if self._wizard_any_frame_on_step(1) or self._wizard_any_frame_on_step(2):
@@ -2140,9 +2197,12 @@ class TransactionScraper:
             self._scrape_credit_card_transactions()
 
             self._oracle_checkpoint("Close scrape wizard", self._cancel_wizard_step2)
+            self._wait_for_oracle_page_stable(settle_ms=500)
 
+            if self._oracle_scrape_scope(portal_url) != scope:
+                raise RuntimeError("The Oracle account changed during the scrape. Start a fresh scrape.")
             succeeded = True
-            return list(self._scraped_expense_lines)
+            return self._scraped_expense_lines, scope
         except OracleOperationCancelled:
             cancelled = True
             raise

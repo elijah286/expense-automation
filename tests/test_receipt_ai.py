@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from browser_automation import analyze_receipts_with_llm
+from web.activity_log import ActivityLog
 from web.service import ExpenseService
 
 
@@ -13,21 +14,32 @@ class OpenAIReceiptTests(unittest.TestCase):
     def test_scans_images_and_pdfs_with_openai_and_cleans_up_upload(self):
         client = Mock()
         client.files.create.return_value.id = "synthetic-pdf-id"
-        client.responses.create.return_value.output_text = '{"vendor": "River Cafe", "total_amount": 18.5}'
+        log = ActivityLog()
+        progress_at_read = []
+
+        def read_receipt(**_):
+            progress_at_read.append(log.get_state()["progress"])
+            return Mock(output_text='{"vendor": "River Cafe", "total_amount": 18.5}')
+
+        client.responses.create.side_effect = read_receipt
         with tempfile.TemporaryDirectory() as temp, patch(
             "browser_automation.build_openai_client", return_value=client,
-        ) as build:
+        ) as build, patch("web.activity_log.activity_log", log):
             app_dir = Path(temp)
             image = app_dir / "receipt.jpg"
             pdf = app_dir / "receipt.pdf"
             image.write_bytes(b"synthetic-image")
             pdf.write_bytes(b"%PDF-synthetic")
-            (app_dir / "state.json").write_text(json.dumps({"receipt_paths": [str(image), str(pdf)]}))
+            (app_dir / "state.json").write_text(json.dumps({
+                "receipt_paths": [str(image), str(app_dir / "missing.pdf"), str(pdf)],
+            }))
             (app_dir / "settings.json").write_text('{"receipt_ai_provider": "claude"}')
             service = ExpenseService(app_dir)
             with patch.object(service, "_get_openai_key", return_value="openai-key"):
                 self.assertEqual(service.analyze_receipts(), {"analyzed": 2})
 
+            self.assertEqual(progress_at_read, [0.0, 0.5])
+            self.assertEqual(log.get_state()["progress"], 1.0)
             build.assert_called_once_with("openai-key", http_verify_preferred=None)
             client.files.create.assert_called_once_with(
                 file=("receipt.pdf", b"%PDF-synthetic", "application/pdf"), purpose="user_data",
@@ -53,6 +65,7 @@ class OpenAIReceiptTests(unittest.TestCase):
             "card_charged_amount": 35.30,
             "card_charged_currency": "USD",
             "card_charge_label": "Actual card charge",
+            "purchase_facts": ["  Munich ", "2 room nights", "Munich"],
             "estimated_usd_total": 60,
             "line_items": [{"amount": 31.25, "description": "Fare", "estimated_usd": 60}],
         })
@@ -68,6 +81,7 @@ class OpenAIReceiptTests(unittest.TestCase):
             self.assertEqual(receipt["matched_amount"], 31.25)
             self.assertEqual(receipt["payable_total_label"], "Paid")
             self.assertEqual(receipt["card_charged_amount"], 35.30)
+            self.assertEqual(receipt["purchase_facts"], ["Munich", "2 room nights"])
             self.assertNotIn("estimated_usd_total", receipt)
             self.assertNotIn("estimated_usd", receipt["line_items"][0])
             self.assertTrue(client.responses.create.call_args.kwargs["text"]["format"]["strict"])

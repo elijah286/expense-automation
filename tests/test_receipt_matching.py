@@ -11,6 +11,8 @@ from expense_lines_cache import (
     save_expense_lines_cache,
     save_receipt_line_matches,
 )
+from matching.receipt_details import suggest_receipt_details
+from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from receipt_matching import match_one_expense_line_to_receipts
 from web.service import ExpenseService
@@ -119,3 +121,108 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.assertIsNone(saved["line-1"]["best_receipt"])
             self.assertIn("Review needed", saved["line-1"]["reason"])
             self.assertEqual(saved["line-2"], initial["line-2"])
+
+
+class MatchedExpenseDetailsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.service = ExpenseService(self.root)
+        self.client = MagicMock()
+        self.responses = self.client.__enter__.return_value.responses
+        factory = patch("browser_automation.build_openai_client", return_value=self.client)
+        factory.start()
+        self.addCleanup(factory.stop)
+        self.options = ["Corporate lodging", "Employee meals"]
+
+    def test_matching_categorizes_two_charges_at_the_same_merchant_from_the_receipt(self):
+        atomic_write_json(self.service._settings_path(), {"portal_expense_types": self.options})
+        atomic_write_json(self.root / "vendor_expense_types.json", {"marriott": "Corporate lodging"})
+        room = {**LINE, "line_id": "room", "merchant_name": "Marriott", "amount": "250.00"}
+        dinner = {**room, "line_id": "dinner", "amount": "46.00"}
+        save_expense_lines_cache(self.root, [room, dinner])
+        save_analyses_snapshot(self.root, [
+            {
+                **RECEIPT, "source_file": "/sample/room.pdf", "vendor": "Marriott", "total_amount": 250,
+                "receipt_date": LINE["transaction_date"], "purchase_facts": ["2 room nights", "Munich"],
+            },
+            {
+                **RECEIPT, "source_file": "/sample/dinner.pdf", "vendor": "Marriott", "total_amount": 46,
+                "receipt_date": LINE["transaction_date"], "notes": "private text",
+                "purchase_facts": ["3 entrees", "19:15 local", "Munich"],
+            },
+        ])
+
+        def model(**request):
+            payload = json.loads(request["input"])
+            self.assertEqual(payload["transaction"]["merchant_name"], "Marriott")
+            self.assertNotIn("/sample", request["input"])
+            self.assertNotIn("private text", request["input"])
+            self.assertIn("city or county", request["instructions"])
+            result = (
+                {"expense_type": "Employee meals", "description": "Dinner with 3 entrees in Munich"}
+                if "3 entrees" in payload["purchase_facts"] else
+                {"expense_type": "Corporate lodging", "description": "2-night stay at Marriott in Munich"}
+            )
+            response = MagicMock()
+            response.output_text = json.dumps(result)
+            return response
+
+        self.responses.create.side_effect = model
+        ai = ReceiptAIConfig("test-model", "test-key", generate_rich_descriptions=True)
+        result = self.service.run_full_matching_pipeline(ai=ai)
+        self.assertEqual(result["deterministic_updated"], 2)
+        saved = load_receipt_line_matches(self.root)
+        self.assertEqual(saved["room"]["suggested_expense_type"], "Corporate lodging")
+        self.assertEqual(saved["dinner"]["suggested_expense_type"], "Employee meals")
+        self.assertEqual(saved["dinner"]["rich_description"], "Dinner with 3 entrees in Munich")
+        self.assertEqual(self.responses.create.call_count, 2)
+
+    def test_description_limit_and_exact_oracle_category_are_validated_independently(self):
+        receipt = {**RECEIPT, "purchase_facts": ["Restaurant purchase at 19:00"]}
+        ai = ReceiptAIConfig("test-model", "test-key", generate_rich_descriptions=True)
+        warnings = []
+        for size in (299, 300):
+            with self.subTest(size=size):
+                self.responses.create.return_value.output_text = json.dumps({
+                    "expense_type": "Invented category", "description": "X" * size,
+                })
+                details = suggest_receipt_details(
+                    LINE, receipt, self.options, ai, self.root,
+                    cancel_check=lambda: False, on_warning=warnings.append,
+                )
+                self.assertNotIn("suggested_expense_type", details)
+                self.assertEqual(len(details.get("rich_description", "")), 299 if size == 299 else 0)
+        self.assertTrue(any("unavailable expense type" in warning for warning in warnings))
+        self.assertTrue(any("under 300 characters" in warning for warning in warnings))
+
+    def test_category_only_when_rich_descriptions_are_off(self):
+        self.responses.create.return_value.output_text = '{"expense_type":"Employee meals"}'
+        details = suggest_receipt_details(
+            LINE, {**RECEIPT, "purchase_facts": ["Dinner at 19:00"]}, self.options,
+            ReceiptAIConfig("test-model", "test-key"), self.root,
+            cancel_check=lambda: False, on_warning=self.fail,
+        )
+        self.assertEqual(details, {"suggested_expense_type": "Employee meals"})
+        request = self.responses.create.call_args.kwargs
+        self.assertNotIn("description", request["text"]["format"]["schema"]["properties"])
+
+    def test_receipt_rejected_during_inference_does_not_get_its_suggestion_back(self):
+        atomic_write_json(self.service._settings_path(), {"portal_expense_types": self.options})
+        save_expense_lines_cache(self.root, [LINE])
+        save_analyses_snapshot(self.root, [{
+            **RECEIPT, "receipt_date": LINE["transaction_date"], "purchase_facts": ["3 entrees"],
+        }])
+
+        def model(**_):
+            self.service.reject_match(LINE["line_id"])
+            response = MagicMock()
+            response.output_text = '{"expense_type":"Employee meals"}'
+            return response
+
+        self.responses.create.side_effect = model
+        self.service.run_full_matching_pipeline(ai=ReceiptAIConfig("test-model", "test-key"))
+        match = load_receipt_line_matches(self.root)[LINE["line_id"]]
+        self.assertIsNone(match["best_receipt"])
+        self.assertNotIn("suggested_expense_type", match)

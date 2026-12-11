@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import httpx
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from matching.receipt_details import purchase_facts
 from receipt_ai import json_object_schema, structured_json_format
 
 if TYPE_CHECKING:
@@ -520,6 +521,7 @@ _RECEIPT_SCAN_FORMAT = structured_json_format("receipt_scan", {
         "description": {"type": "string"},
         "currency": {"type": ["string", "null"]},
     })},
+    "purchase_facts": {"type": "array", "items": {"type": "string"}},
     "notes": {"type": ["string", "null"]},
     "display_rotation_quarter_turns": {"type": "integer", "enum": [0, 1, 2, 3]},
 })
@@ -573,6 +575,11 @@ def analyze_receipts_with_llm(
             "Include separately charged fare, tip, or other explicitly itemized payable components in line_items; "
             "do not invent splits or return ordinary merchandise rows as separate charges. "
             "Use [] if none and null for a line currency inherited from the receipt. "
+            "Separately, in purchase_facts, copy short factual details of what was bought: item names and "
+            "quantities, the printed purchase or service time, lodging dates or nights, venue city or county, and "
+            "named trip endpoints. Include an item's printed price and currency when it identifies a "
+            "separate payable charge. Omit unreadable details, street addresses, names of people, "
+            "room numbers, contact details, account identifiers and card data. Do not infer business purpose. "
             "Use notes to briefly explain uncertainty without copying personal or payment identifiers. "
             "display_rotation_quarter_turns is the number of clockwise quarter turns needed for upright viewing."
         )
@@ -587,6 +594,7 @@ def analyze_receipts_with_llm(
         _normalize_receipt_currency_root(parsed)
         _normalize_receipt_line_items(parsed)
         _normalize_receipt_card_charge(parsed)
+        parsed["purchase_facts"] = purchase_facts(parsed.get("purchase_facts"))
         parsed.pop("estimated_usd_total", None)
         parsed.pop("estimated_usd_fx_note", None)
         parsed["matched_amount"] = parsed.get("total_amount")

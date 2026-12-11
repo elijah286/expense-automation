@@ -294,8 +294,13 @@ def delete_oracle_credentials() -> str | None:
         return None
 
 
-def delete_keychain_openai_key() -> None:
-    set_keychain_openai_key("")
+def delete_keychain_openai_key() -> str | None:
+    with _rlock:
+        if _keychain_gated:
+            return 'Open the "Secure storage" notice and choose Continue before removing the OpenAI API key.'
+        if get_keychain_openai_key() and set_keychain_openai_key("") is not None:
+            return "Could not remove the saved OpenAI API key from the system keychain."
+        return None
 
 
 def clear_keychain_ai_keys() -> str | None:

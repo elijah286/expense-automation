@@ -18,6 +18,7 @@ class ReceiptAIConfig:
     model: str
     api_key: str = field(repr=False)
     mode: ReceiptMode = "openai"
+    generate_rich_descriptions: bool = False
     missing_key_message: ClassVar[str] = "Add an OpenAI API key in Settings to use receipt AI."
 
     @property

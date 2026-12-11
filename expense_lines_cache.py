@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 
@@ -85,6 +87,7 @@ def save_expense_lines_cache(
     lines: list[dict[str, Any]],
     *,
     source: str = "step2_credit_card",
+    oracle_scope: str | None = None,
 ) -> Path:
     path = expense_lines_cache_path(app_dir)
     app_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +97,8 @@ def save_expense_lines_cache(
         "source": source,
         "lines": lines,
     }
+    if oracle_scope is not None:
+        doc["oracle_scope"] = oracle_scope
     atomic_write_json(path, doc, indent=2, ensure_ascii=False)
     return path
 
@@ -109,6 +114,68 @@ def load_expense_lines_cache(app_dir: Path) -> tuple[list[dict[str, Any]], dict[
     if not isinstance(lines, list):
         return [], raw
     return [x for x in lines if isinstance(x, dict)], raw
+
+
+def _credit_transaction_key(row: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(str(row.get(field) or "").strip() for field in (
+        "merchant_name", "transaction_date", "currency", "amount",
+    ))
+
+
+def reconcile_scraped_transactions(
+    app_dir: Path, rows: list[dict[str, Any]], *, oracle_scope: str, confirm_legacy_scope: bool,
+) -> dict[str, int]:
+    """Replace the active list with a complete, same-scope Oracle snapshot."""
+    before, meta = load_expense_lines_cache(app_dir)
+    previous_scope = meta.get("oracle_scope")
+    if before and previous_scope is None and not confirm_legacy_scope:
+        raise RuntimeError(
+            "Confirm that the previous transactions came from this Oracle account before updating the list."
+        )
+    if before and previous_scope is not None and previous_scope != oracle_scope:
+        raise RuntimeError(
+            "The existing transactions came from a different Oracle account or responsibility. "
+            "Use the original account and responsibility to refresh them. No transactions were removed."
+        )
+
+    old_rows: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+    for row in before:
+        old_rows[_credit_transaction_key(row)].append(row)
+    old_counts = Counter({key: len(group) for key, group in old_rows.items()})
+    new_counts = Counter(map(_credit_transaction_key, rows))
+    overlap = old_counts & new_counts
+
+    active = []
+    for row in rows:
+        key = _credit_transaction_key(row)
+        # A row position cannot distinguish two otherwise identical charges.
+        old = old_rows[key][0] if old_counts[key] == new_counts[key] == 1 else {}
+        active.append({**old, **row, "line_id": old.get("line_id") or uuid4().hex})
+
+    save_expense_lines_cache(app_dir, active, oracle_scope=oracle_scope)
+    prune_receipt_sidecars_after_step2_scrape(app_dir, active)
+    valid_ids = {row["line_id"] for row in active}
+    reports = load_expense_report_groups(app_dir)
+    reports_changed = False
+    for report in reports.values():
+        line_ids = report.get("line_ids")
+        if isinstance(line_ids, list):
+            kept = [lid for lid in line_ids if str(lid) in valid_ids]
+            if kept != line_ids:
+                report["line_ids"] = kept
+                reports_changed = True
+    if reports_changed:
+        save_expense_report_groups(app_dir, reports)
+
+    retained = sum(overlap.values())
+    return {
+        "scraped": len(rows),
+        "before": len(before),
+        "after": len(active),
+        "new": len(active) - retained,
+        "removed": len(before) - retained,
+        "ambiguous": sum(count for key, count in overlap.items() if old_counts[key] > 1 or new_counts[key] > 1),
+    }
 
 
 def remove_expense_lines_by_ids(app_dir: Path, line_ids: set[str]) -> tuple[int, int]:
@@ -140,7 +207,7 @@ def remove_expense_lines_by_ids(app_dir: Path, line_ids: set[str]) -> tuple[int,
         return 0, len(lines)
 
     source = str(meta.get("source", "") or "step2_credit_card")
-    save_expense_lines_cache(app_dir, kept, source=source)
+    save_expense_lines_cache(app_dir, kept, source=source, oracle_scope=meta.get("oracle_scope"))
 
     matches = load_receipt_line_matches(app_dir)
     for lid in ids:
@@ -450,7 +517,7 @@ def persist_expense_line_derived_fields(
         row["cached_match_confidence"] = conf if conf is not None else ""
         row["cached_match_reason"] = str(blk.get("reason") or "").strip()[:500]
     source = str(meta.get("source") or "step2_credit_card")
-    return save_expense_lines_cache(app_dir, lines, source=source)
+    return save_expense_lines_cache(app_dir, lines, source=source, oracle_scope=meta.get("oracle_scope"))
 
 
 # ---------------------------------------------------------------------------
@@ -713,11 +780,11 @@ def soft_delete_report(
     save_expense_report_groups(app_dir, reports)
 
     if line_id_set:
-        lines, _meta = load_expense_lines_cache(app_dir)
+        lines, meta = load_expense_lines_cache(app_dir)
 
         hidden_lines = [l for l in lines if str(l.get("line_id", "")).strip() in line_id_set]
         kept = [l for l in lines if str(l.get("line_id", "")).strip() not in line_id_set]
-        save_expense_lines_cache(app_dir, kept)
+        save_expense_lines_cache(app_dir, kept, oracle_scope=meta.get("oracle_scope"))
 
         pending[report_id]["cached_lines"] = hidden_lines
 
@@ -793,13 +860,13 @@ def restore_pending_deletion(app_dir: Path, report_id: str) -> dict[str, Any]:
     save_expense_report_groups(app_dir, reports)
 
     if cached_lines:
-        lines, _meta = load_expense_lines_cache(app_dir)
+        lines, meta = load_expense_lines_cache(app_dir)
         existing_ids = {str(l.get("line_id", "")).strip() for l in lines}
         for cl in cached_lines:
             lid = str(cl.get("line_id", "")).strip()
             if lid and lid not in existing_ids:
                 lines.append(cl)
-        save_expense_lines_cache(app_dir, lines)
+        save_expense_lines_cache(app_dir, lines, oracle_scope=meta.get("oracle_scope"))
 
     if cached_matches:
         matches = load_receipt_line_matches(app_dir)

@@ -23,7 +23,10 @@ class ActivityLog:
         self._lock = threading.Lock()
         self._entries: list[LogEntry] = []
         self._active_task: str = ""
-        self._progress: float = 0.0
+        self._active_target: str = ""
+        self._active_worker: threading.Thread | None = None
+        self._active_status: str = ""
+        self._progress: float | None = None
         self._progress_label: str = ""
         self._processing_items: set[str] = set()
         self._cancel_requested: bool = False
@@ -31,6 +34,8 @@ class ActivityLog:
 
     def emit(self, category: str, message: str, task_name: str = "") -> None:
         with self._lock:
+            if self._active_worker is threading.current_thread():
+                self._active_status = message
             self._entries.append(LogEntry(
                 timestamp=time.time(),
                 category=category,
@@ -38,24 +43,39 @@ class ActivityLog:
                 task_name=task_name or self._active_task,
             ))
 
-    def set_active_task(self, name: str, *, cancel_event: threading.Event | None = None) -> None:
+    def set_active_task(
+        self, name: str, target: str = "", *, worker: threading.Thread | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         with self._lock:
             self._active_task = name
-            self._progress = 0.0
+            self._active_target = target
+            self._active_worker = worker
+            self._active_status = ""
+            self._progress = None
             self._progress_label = ""
+            self._cancel_requested = False
             self._cancel_event = cancel_event
 
     def clear_active_task(self) -> None:
         with self._lock:
+            if self._active_worker not in (None, threading.current_thread()):
+                return
             self._active_task = ""
-            self._progress = 0.0
+            self._active_target = ""
+            self._active_worker = None
+            self._active_status = ""
+            self._progress = None
             self._progress_label = ""
             self._processing_items.clear()
+            self._cancel_requested = False
             self._cancel_event = None
 
-    def set_progress(self, progress: float, label: str = "") -> None:
+    def set_progress(self, progress: float | None, label: str = "") -> None:
         with self._lock:
-            self._progress = min(max(progress, 0.0), 1.0)
+            if self._active_worker not in (None, threading.current_thread()):
+                return
+            self._progress = min(max(progress, 0.0), 1.0) if progress is not None else None
             self._progress_label = label
 
     def mark_item_processing(self, item_id: str) -> None:
@@ -74,6 +94,10 @@ class ActivityLog:
         with self._lock:
             return {
                 "active_task": self._active_task,
+                "active_target": self._active_target,
+                "active_status": self._active_status,
+                "local_model": self._cancel_event is not None,
+                "cancel_requested": self._cancel_requested,
                 "progress": self._progress,
                 "progress_label": self._progress_label,
                 "total_entries": len(self._entries),

@@ -11272,7 +11272,7 @@ class ReceiptAutomationUI:
                     lines_changed += 1
             if lines_changed:
                 source = str(meta.get("source", "") or "step2_credit_card")
-                save_expense_lines_cache(APP_DIR, lines, source=source)
+                save_expense_lines_cache(APP_DIR, lines, source=source, oracle_scope=meta.get("oracle_scope"))
 
         if match_changed:
             persist_expense_line_derived_fields(APP_DIR, matches=matches)

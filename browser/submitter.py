@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import re
 import shutil
-from collections import Counter
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import Frame
+from playwright.sync_api import Error as PlaywrightError, Frame
 
 from browser.reliability import OracleOperationCancelled
 from browser.scraper import TransactionScraper, _blob_shows_wizard_step
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
+from expense_match_normalize import normalize_date_for_match, normalize_merchant
+from matching.receipt_details import valid_rich_description
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -41,6 +43,9 @@ class SubmissionLine:
     expense_type: str
     receipt_path: str | None = None
     receipt_missing: bool = False
+    page_index: int | None = None
+    row_index: int | None = None
+    description: str = ""
 
 
 @dataclass
@@ -51,6 +56,37 @@ class SubmissionPayload:
     approver: str
     lines: list[SubmissionLine] = field(default_factory=list)
     manual_lines: list[ManualSubmissionLine] = field(default_factory=list)
+
+
+def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
+    codes = re.findall(r"[A-Za-z]+", value)
+    if len(codes) > 1 or (codes and len(codes[0]) != 3):
+        return None
+    embedded = codes[0].upper() if codes else ""
+    currency = currency.strip().upper()
+    if currency and (not re.fullmatch(r"[A-Z]{3}", currency) or (embedded and embedded != currency)):
+        return None
+    text = re.sub(r"^[A-Za-z]{3}\s*|\s*[A-Za-z]{3}$", "", value.strip())
+    text = re.sub(r"[$\u00a3\u20ac\u00a5]|\s+", "", text).replace("\u2212", "-")
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1]
+    if re.fullmatch(r"[+-]?\d+,\d{1,2}", text):
+        text = text.replace(",", ".")
+    if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
+        return None
+    return Decimal(text.replace(",", "")), currency or embedded
+
+
+def _is_step3_transaction(row: dict, line: SubmissionLine) -> bool:
+    if normalize_merchant(row["merchant"]) != normalize_merchant(line.merchant_name):
+        return False
+    actual = _card_amount(row["amount"], row["currency"])
+    expected = _card_amount(line.amount, line.currency)
+    if not actual or not expected or actual[0] != expected[0]:
+        return False
+    if actual[1] and expected[1] and actual[1] != expected[1]:
+        return False
+    return not row["date"] or normalize_date_for_match(row["date"]) == normalize_date_for_match(line.transaction_date)
 
 
 class ReportSubmitter(TransactionScraper):
@@ -256,8 +292,10 @@ class ReportSubmitter(TransactionScraper):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _parse_step2_line_locator(line_id: str) -> tuple[int | None, int | None]:
-        m = re.match(r"^p(\d+):r(\d+)$", str(line_id or "").strip())
+    def _step2_line_locator(line: SubmissionLine) -> tuple[int | None, int | None]:
+        if line.page_index is not None and line.row_index is not None:
+            return (line.page_index, line.row_index)
+        m = re.fullmatch(r"p(\d+):r(\d+)", line.line_id)
         if not m:
             return (None, None)
         return (int(m.group(1)), int(m.group(2)))
@@ -752,7 +790,7 @@ class ReportSubmitter(TransactionScraper):
 
         targets = []
         for i, ln in enumerate(lines):
-            page_idx, row_idx = self._parse_step2_line_locator(ln.line_id)
+            page_idx, row_idx = self._step2_line_locator(ln)
             targets.append({
                 "target_id": i,
                 "merchant": ln.merchant_name.lower().strip(),
@@ -1051,7 +1089,7 @@ class ReportSubmitter(TransactionScraper):
 
         targets = []
         for ln in lines:
-            page_idx, row_idx = self._parse_step2_line_locator(ln.line_id)
+            page_idx, row_idx = self._step2_line_locator(ln)
             targets.append({
                 "merchant": ln.merchant_name.lower().strip(),
                 "date": ln.transaction_date.strip(),
@@ -1133,175 +1171,53 @@ class ReportSubmitter(TransactionScraper):
 }
 """
 
-    _FILL_EMPTY_JUSTIFICATIONS_JS = """
-() => {
-  const clean = (v) => (v || '').replace(/\\s+/g, ' ').trim();
-  const norm = (v) => clean(v).toLowerCase();
-    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    const setInputValue = (el, value) => {
-        if (!el) return;
-        if (el instanceof HTMLTextAreaElement && textAreaSetter) {
-            textAreaSetter.call(el, value);
-            return;
-        }
-        if (el instanceof HTMLInputElement && inputSetter) {
-            inputSetter.call(el, value);
-            return;
-        }
-        el.value = value;
-    };
-  let filled = 0;
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('tr');
-    if (!hr) continue;
-    const hc = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    const ei = hc.findIndex(t => t.includes('expense type'));
-    const ji = hc.findIndex(t => t.includes('justification'));
-    if (ei < 0 || ji < 0) continue;
-    const rows = Array.from(table.querySelectorAll('tr')).slice(1);
-    for (const tr of rows) {
-      const cells = Array.from(tr.querySelectorAll('td'));
-      if (ei >= cells.length || ji >= cells.length) continue;
-      const justInput = cells[ji].querySelector('input, textarea');
-      if (!justInput || justInput.value.trim()) continue;
-      const sel = cells[ei].querySelector('select');
-    if (!sel || sel.selectedIndex < 0) continue;
-    const opt = sel.options[sel.selectedIndex] || null;
-      const label = clean(opt ? opt.textContent : '') || sel.value;
-      if (!label || /^select/i.test(label)) continue;
-      justInput.focus();
-    setInputValue(justInput, label);
-      justInput.dispatchEvent(new Event('input', { bubbles: true }));
-    justInput.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'End' }));
-      justInput.dispatchEvent(new Event('change', { bubbles: true }));
-      justInput.dispatchEvent(new Event('blur', { bubbles: true }));
-      filled++;
-    }
-  }
-  return filled;
-}
-"""
+    _APPLY_EXPENSE_TYPE_JS = r"""
+([row, label, description]) => {
+  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const table = document.querySelectorAll('table')[row.tableIndex];
+  if (!table || !table.rows[0]) return null;
+  const headers = Array.from(table.rows[0].cells, c => clean(c.textContent).toLowerCase());
+  const cells = table.rows[row.rowIndex + 1]?.cells;
+  const text = (idx) => clean(cells?.[idx]?.innerText);
+  if (Number(text(row.lineColumn)) !== row.lineNo || text(row.merchantColumn) !== row.merchant ||
+      text(row.amountColumn) !== row.amount || text(row.dateColumn) !== row.date ||
+      text(row.currencyColumn) !== row.currency) return null;
 
-    _APPLY_EXPENSE_TYPE_JS = """
-([rowKey, selectedLabel]) => {
-  const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
-  const normalize = (value) => clean(value).toLowerCase();
-    const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    const setInputValue = (el, value) => {
-        if (!el) return;
-        if (el instanceof HTMLTextAreaElement && textAreaSetter) {
-            textAreaSetter.call(el, value);
-            return;
-        }
-        if (el instanceof HTMLInputElement && inputSetter) {
-            inputSetter.call(el, value);
-            return;
-        }
-        el.value = value;
-    };
-  const pickOption = (select, label) => {
-    const want = normalize(label);
-    const opts = Array.from(select.options);
-    const valid = opts.filter(o => {
-      const ot = normalize(o.textContent || '');
-      return ot && !/^select/i.test(ot);
-    });
-    if (!want) return valid[0] || null;
-    // 1) exact text match
-    let opt = opts.find(o => normalize(o.textContent || '') === want);
-    if (opt) return opt;
-    // 2) substring match in either direction — handles verbose Oracle labels
-    //    such as 'Entertainment:Non-NI(...)' vs the short 'Entertainment'.
-    opt = valid.find(o => {
-      const ot = normalize(o.textContent || '');
-      return ot.includes(want) || want.includes(ot);
-    });
-    if (opt) return opt;
-    // 3) headword match — compare the leading category word(s) before any
-    //    '(' or ':'. This lets 'Transportation (Gas, Parking, Cabs & Other)'
-    //    still match a differently-worded Oracle transportation option
-    //    instead of falling through to an arbitrary (wrong) choice.
-    const headword = want.split(/[(:]/)[0].trim();
-    if (headword && headword.length >= 4) {
-      opt = valid.find(o => {
-        const oh = normalize(o.textContent || '').split(/[(:]/)[0].trim();
-        return oh && (oh === headword || oh.startsWith(headword) || headword.startsWith(oh));
-      });
-      if (opt) return opt;
-      opt = valid.find(o => normalize(o.textContent || '').includes(headword));
-      if (opt) return opt;
-      // significant single keyword (e.g. 'transportation', 'lodging', 'airfare')
-      const keyword = headword.split(' ').filter(w => w.length >= 5)[0];
-      if (keyword) {
-        opt = valid.find(o => normalize(o.textContent || '').includes(keyword));
-        if (opt) return opt;
-      }
-    }
-    // 4) Never silently pick the first option (that produced wrong 'Airfare'
-    //    assignments). Prefer a miscellaneous / other catch-all if present.
-    opt = valid.find(o => {
-      const ot = normalize(o.textContent || '');
-      return ot.includes('miscellaneous') || ot.includes('other') || ot.includes('general');
-    });
-    if (opt) return opt;
-    // 5) give up rather than mis-assign an unrelated category.
-    return null;
-  };
-  const tables = Array.from(document.querySelectorAll('table'));
-  for (let tableIndex = 0; tableIndex < tables.length; tableIndex++) {
-    const table = tables[tableIndex];
-    const headerRow = table.querySelector('tr');
-    if (!headerRow) continue;
-    const headerCells = Array.from(headerRow.querySelectorAll('th, td'));
-    const headerTexts = headerCells.map(cell => normalize(cell.textContent || ''));
-    const expenseIdx = headerTexts.findIndex(txt => txt.includes('expense type'));
-    const justificationIdx = headerTexts.findIndex(txt => txt.includes('justification'));
-    if (expenseIdx < 0 || justificationIdx < 0) continue;
-    const bodyRows = Array.from(table.querySelectorAll('tr')).slice(1);
-    for (let rowIndex = 0; rowIndex < bodyRows.length; rowIndex++) {
-      if (`${tableIndex}:${rowIndex}` !== String(rowKey)) continue;
-      const tr = bodyRows[rowIndex];
-      try { tr.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
-      const cells = Array.from(tr.querySelectorAll('td'));
-      const expenseCell = cells[expenseIdx];
-      const justificationCell = cells[justificationIdx];
-      if (!expenseCell || !justificationCell) return false;
-      const select = expenseCell.querySelector('select');
-      const justInput = justificationCell.querySelector('input, textarea');
-      if (!select || !justInput) return false;
-      const option = pickOption(select, selectedLabel);
-      if (!option) return false;
-      if (select.value === option.value) {
-        // Expense type already correct — just ensure justification is filled
-        if (justInput.value.trim()) return true;
-        const appliedLabel = clean(option.textContent || '') || selectedLabel;
-        justInput.focus();
-                setInputValue(justInput, appliedLabel);
-        justInput.dispatchEvent(new Event('input', { bubbles: true }));
-                justInput.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'End' }));
-        justInput.dispatchEvent(new Event('change', { bubbles: true }));
-        justInput.dispatchEvent(new Event('blur', { bubbles: true }));
-        return true;
-      }
-      const appliedLabel = clean(option.textContent || '') || selectedLabel;
-            if (selectSetter) selectSetter.call(select, option.value);
-            else select.value = option.value;
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      select.dispatchEvent(new Event('input', { bubbles: true }));
-      select.dispatchEvent(new Event('blur', { bubbles: true }));
-      justInput.focus();
-            setInputValue(justInput, appliedLabel);
-      justInput.dispatchEvent(new Event('input', { bubbles: true }));
-            justInput.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'End' }));
-      justInput.dispatchEvent(new Event('change', { bubbles: true }));
-      justInput.dispatchEvent(new Event('blur', { bubbles: true }));
-      return true;
-    }
+  const ei = headers.findIndex(t => t.includes('expense type'));
+  const ji = headers.findIndex(t => t.includes('justification'));
+  const select = cells?.[ei]?.querySelector('select');
+  const input = cells?.[ji]?.querySelector('input, textarea');
+  if (!select || !input || select.disabled) return null;
+  const options = Array.from(select.options).filter(
+    o => !o.disabled && !o.closest('optgroup')?.disabled && clean(o.textContent) === label
+  );
+  if (options.length !== 1) return {error: 'The exact expense type is not available in Oracle.'};
+  const option = options[0];
+  const previous = clean(select.selectedOptions[0]?.textContent);
+  const existing = input.value;
+  const preserve = existing.trim() && clean(existing) !== previous && clean(existing) !== label;
+  const tooLong = Boolean(description && input.maxLength >= 0 && description.length > input.maxLength);
+  const wanted = preserve ? existing : (description && !tooLong ? description : label);
+  if (wanted !== existing && (input.readOnly || input.disabled ||
+      (input.maxLength >= 0 && wanted.length > input.maxLength))) {
+    return {error: 'Oracle could not accept the justification.'};
   }
-  return false;
+
+  if (select.selectedOptions[0] !== option) {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex').set.call(select, option.index);
+    for (const event of ['change', 'input', 'blur']) select.dispatchEvent(new Event(event, {bubbles: true}));
+  }
+  if (!input.isConnected || select.selectedOptions[0] !== option) return null;
+  if (input.value !== wanted) {
+    const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    input.focus();
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, wanted);
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    input.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true, key: 'End'}));
+    for (const event of ['change', 'blur']) input.dispatchEvent(new Event(event, {bubbles: true}));
+  }
+  if (!input.isConnected || input.value !== wanted) return null;
+  return {description: input.value, descriptionTooLong: tooLong && !preserve};
 }
 """
 
@@ -1337,143 +1253,6 @@ class ReportSubmitter(TransactionScraper):
             except Exception:
                 continue
         return None, []
-
-    def _apply_expense_types_on_current_page(
-        self,
-        merchant_to_type: dict[str, str],
-    ) -> int:
-        """Set expense type dropdowns on the currently visible Step 3 page."""
-        assert self.browser_page is not None
-
-        frame, rows = self._extract_step3_rows()
-        if not frame or not rows:
-            return 0
-
-        preferred_types = [
-            et for et, _count in Counter(
-                et.strip() for et in merchant_to_type.values() if et and et.strip()
-            ).most_common()
-        ]
-
-        self._nudge_step3_table(frame)
-        self.browser_page.wait_for_timeout(400)
-        frame, rows = self._extract_step3_rows()
-        if not frame or not rows:
-            return 0
-
-        applied = 0
-        for row in rows:
-            merchant = re.sub(r"\s+", " ", str(row.get("merchant_name", ""))).lower().strip()
-            expense_type = merchant_to_type.get(merchant)
-            if not expense_type:
-                for mk, et in merchant_to_type.items():
-                    if mk in merchant or merchant in mk:
-                        expense_type = et
-                        break
-            if not expense_type:
-                # Keyword-based fallback for common merchant categories
-                expense_type = self._guess_expense_type_from_merchant(
-                    merchant, row.get("options") or []
-                )
-            if not expense_type:
-                # Hard fallback: pick a valid dropdown option so the row is
-                # never left blank when Oracle requires an expense type.
-                expense_type = self._pick_required_expense_type_from_options(
-                    row.get("options") or [],
-                    preferred_types,
-                )
-            selected_label = str(row.get("selected_label") or "").strip()
-            target_label = str(expense_type or selected_label).strip()
-
-            row_key = row.get("row_key", "")
-            try:
-                ok = frame.evaluate(self._APPLY_EXPENSE_TYPE_JS, [row_key, target_label])
-                if ok:
-                    applied += 1
-                    shown = target_label or "[auto]"
-                    self.set_status(f"Step 3: set '{shown}' for {row.get('merchant_name', '')}")
-                    self.browser_page.wait_for_timeout(250)
-            except Exception:
-                continue
-
-        # Cleanup pass: fill any remaining empty justifications with the
-        # label of whatever expense type is currently selected.
-        try:
-            frame.evaluate(self._FILL_EMPTY_JUSTIFICATIONS_JS)
-        except Exception:
-            pass
-
-        return applied
-
-    @staticmethod
-    def _guess_expense_type_from_merchant(
-        merchant: str, available_options: list[str]
-    ) -> str | None:
-        """Return a likely expense type for *merchant* by keyword matching
-        against the dropdown options available on the Oracle page."""
-        opts_lower = {o.lower(): o for o in available_options}
-
-        # Keyword → preferred option substrings (first match wins)
-        keyword_map = [
-            (["uber", "lyft", "taxi", "cab ", "grab", "didi"],
-             ["travel", "transport", "ground", "miscellaneous"]),
-            (["hotel", "inn ", "suites", "marriott", "hilton", "hyatt",
-              "sheraton", "westin", "omni", "conrad", "airbnb", "vrbo"],
-             ["hotel", "lodging", "accommodation"]),
-            (["airline", "flight", "delta", "united", "american air",
-              "southwest", "jetblue"],
-             ["airfare", "air ", "flight", "travel"]),
-            (["restaurant", "cafe", "coffee", "starbuck", "bakery",
-              "pizza", "grill", "diner", "osteria", "bistro", "taco",
-              "burger", "sushi", "ramen", "bar ", " bar", "pub ",
-              "brewery", "oyster", "moon", "sangam", "collin street"],
-             ["meals", "food", "dining"]),
-        ]
-
-        for keywords, option_hints in keyword_map:
-            if not any(kw in merchant for kw in keywords):
-                continue
-            for hint in option_hints:
-                for ol, original in opts_lower.items():
-                    if hint in ol:
-                        return original
-            break  # matched keywords but no option found
-
-        # Last resort: pick a generic/miscellaneous option if available
-        for opt in available_options:
-            ol = opt.lower()
-            if any(w in ol for w in ["miscellaneous", "other", "general"]):
-                return opt
-        return None
-
-    @staticmethod
-    def _pick_required_expense_type_from_options(
-        available_options: list[str],
-        preferred_types: list[str],
-    ) -> str | None:
-        """Pick a deterministic fallback option from the row dropdown.
-
-        Preference order:
-        1) Options matching already-used categories in the same report.
-        2) The first non-placeholder option in this row's dropdown.
-        """
-        opts = [o.strip() for o in available_options if o and o.strip()]
-        if not opts:
-            return None
-
-        opts_lc = [(o.lower(), o) for o in opts]
-        for preferred in preferred_types:
-            p = preferred.strip().lower()
-            if not p:
-                continue
-            for ol, original in opts_lc:
-                if ol == p or ol in p or p in ol:
-                    return original
-
-        for original in opts:
-            if not re.match(r"(?i)^\s*select", original):
-                return original
-        return None
 
     def _step3_table_can_advance(self) -> bool:
         """Check if the Step 3 Business Expenses table has a clickable
@@ -1539,91 +1318,62 @@ class ReportSubmitter(TransactionScraper):
                 best = deduped
         return best
 
+    def _apply_step3_card_details(self, frame: Frame, row: dict, line: SubmissionLine) -> dict[str, str]:
+        line_no = row["lineNo"]
+        if not _is_step3_transaction(row, line):
+            raise RuntimeError(f"Oracle line {line_no} no longer matches the original transaction.")
+        result = frame.evaluate(
+            self._APPLY_EXPENSE_TYPE_JS, [row, line.expense_type, valid_rich_description(line.description)],
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"Could not verify the expense type and justification on Oracle line {line_no}.")
+        if error := result.get("error"):
+            raise RuntimeError(f"Oracle line {line_no}: {error}")
+        if result.get("descriptionTooLong"):
+            self.set_status(f"Oracle line {line_no}: the description did not fit; used the expense type label.")
+        return {"expense_type": line.expense_type, "description": result["description"]}
+
     def _apply_expense_types_step3(
-        self,
-        lines: list[SubmissionLine],
-    ) -> int:
-        """Set expense type dropdowns on Step 3, paging through all pages.
-
-        After filling each page, clicks Save so Oracle persists the
-        dropdown values before navigating to the next table page.
-
-        Uses the same pagination strategy proven on Step 2: check for a
-        visible 'Next N' link rather than trusting parsed page-range text
-        (Oracle often has hidden full-range strings in other iframes that
-        cause false last-page detection).
-        """
-        if not self.browser_page:
-            raise RuntimeError("Browser page not available.")
-
-        merchant_to_type: dict[str, str] = {}
-        for ln in lines:
-            if ln.expense_type:
-                key = re.sub(r"\s+", " ", ln.merchant_name).lower().strip()
-                merchant_to_type[key] = ln.expense_type
-
-        if not merchant_to_type:
-            self.set_status("Step 3: no expense types to assign, skipping.")
-            return 0
-
-        frame, rows = self._extract_step3_rows()
-        if not frame:
-            self.set_status("Step 3: could not find Business Expenses table — nudging…")
-            for fr in self.browser_page.frames:
-                self._nudge_step3_table(fr)
-            self.browser_page.wait_for_timeout(500)
-            frame, rows = self._extract_step3_rows()
-
-        if not frame or not rows:
-            self.set_status("Step 3: Business Expenses table not found — skipping type assignment.")
-            return 0
-
-        # Capture the portal's real expense-type option labels so future
-        # classification and matching use this Oracle instance's exact
-        # strings rather than the app's generic defaults.
-        try:
-            scraped = self._scrape_expense_type_options()
-            if scraped:
-                self.scraped_expense_type_options = scraped
-                self.set_status(
-                    f"Step 3: captured {len(scraped)} portal expense-type option(s)."
+        self, lines: list[SubmissionLine],
+    ) -> tuple[dict[int, SubmissionLine], dict[str, dict[str, str]]]:
+        if not lines:
+            return {}, {}
+        self.scraped_expense_type_options = self._scrape_expense_type_options()
+        all_rows = self._step3_scan_line_numbers()
+        assignments: dict[int, SubmissionLine] = {}
+        for line in lines:
+            candidates = [row["lineNo"] for row in all_rows if _is_step3_transaction(row, line)]
+            if len(candidates) != 1 or candidates[0] in assignments:
+                raise RuntimeError(
+                    "Could not uniquely identify a transaction in Oracle Business Expenses. "
+                    "No categories or descriptions were applied; check the rows in Oracle."
                 )
-        except Exception:
-            pass
+            assignments[candidates[0]] = line
 
-        total_applied = 0
-        max_pages = 80
-
-        for page_idx in range(max_pages):
-            self.set_status(
-                f"Step 3: setting expense types (page {page_idx + 1})…"
-            )
-
-            n = self._apply_expense_types_on_current_page(merchant_to_type)
-            total_applied += n
-
-            self.set_status(
-                f"Step 3: set {n} type(s) on page {page_idx + 1} "
-                f"({total_applied} total so far)."
-            )
-
-            if not self._step3_table_can_advance():
-                self.set_status(
-                    f"Step 3: no more pages (filled {total_applied} row(s) "
-                    f"across {page_idx + 1} page(s))."
-                )
+        self._step3_go_to_first_table_page()
+        applied: dict[str, dict[str, str]] = {}
+        for page_index in range(80):
+            frame, rows = self._step3_visible_lines()
+            if not frame:
                 break
-
-            self.set_status(
-                f"Step 3: advancing to page {page_idx + 2}…"
-            )
-            clicked = self.click_expense_table_pagination_next_in_any_frame()
-            if not clicked:
-                self.set_status("Step 3: pagination click failed — stopping.")
+            self._nudge_step3_table(frame)
+            self._wait_for_oracle_page_stable(settle_ms=400)
+            frame, rows = self._step3_visible_lines()
+            if not frame:
+                break
+            if not self.scraped_expense_type_options:
+                self.scraped_expense_type_options = self._scrape_expense_type_options()
+            self.set_status(f"Step 3: setting expense details (page {page_index + 1})...")
+            for row in rows:
+                line = assignments.get(row["lineNo"])
+                if line and line.line_id not in applied:
+                    applied[line.line_id] = self._apply_step3_card_details(frame, row, line)
+            if len(applied) == len(assignments):
+                return assignments, applied
+            if not self._step3_table_can_advance() or not self.click_expense_table_pagination_next_in_any_frame():
                 break
             self._wait_for_oracle_page_stable(settle_ms=600)
-
-        return total_applied
+        raise RuntimeError("Not all Oracle lines could be reached to set their expense details.")
 
     # ------------------------------------------------------------------
     # Step 3 — receipt missing checkbox
@@ -1637,26 +1387,31 @@ class ReportSubmitter(TransactionScraper):
   const results = [];
   for (let ti = 0; ti < tables.length; ti++) {
     const table = tables[ti];
-    const hr = table.querySelector('tr');
-    if (!hr) continue;
-    const hc = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
+    const hr = table.rows[0];
+    if (!hr || !table.getClientRects().length || getComputedStyle(table).visibility === 'hidden') continue;
+    const hc = Array.from(hr.cells, c => norm(c.textContent));
     const mi = hc.findIndex(t => t.includes('merchant'));
     let li = hc.findIndex(t => {
       if (t === 'line' || t === 'line #' || t === 'ln') return true;
       if (t.includes('airline') || t.includes('deadline')) return false;
       return /^line\\b/.test(t);
     });
-    const ai = hc.findIndex(t => t.includes('amount') && !t.includes('reimbursable'));
-    if (mi < 0 || li < 0) continue;
-    const bodyRows = Array.from(table.querySelectorAll('tr')).slice(1);
+    let ai = hc.findIndex(t => /^(original|receipt|transaction|expense) amount\\b/.test(t));
+    if (ai < 0) ai = hc.findIndex(t => t === 'amount');
+    const di = hc.findIndex(t => t === 'date' || /^(receipt|transaction|expense) date\\b/.test(t));
+    const ci = hc.findIndex(t => t === 'currency' || /^(receipt|transaction|expense) currency\\b/.test(t));
+    if (mi < 0 || li < 0 || ai < 0 || !hc.some(t => t.includes('expense type'))) continue;
+    const bodyRows = Array.from(table.rows).slice(1);
     for (let ri = 0; ri < bodyRows.length; ri++) {
-      const cells = Array.from(bodyRows[ri].querySelectorAll('td'));
-      if (li >= cells.length || mi >= cells.length) continue;
-      const lineNo = parseInt((cells[li].innerText || '').replace(/\\s/g, ''), 10);
-      if (!lineNo || lineNo < 1) continue;
-      const merchant = clean(cells[mi].innerText || cells[mi].textContent || '');
-      const amount = (ai >= 0 && ai < cells.length) ? clean(cells[ai].innerText || '') : '';
-      results.push({ lineNo, merchant, amount });
+      const cells = bodyRows[ri].cells;
+      const text = (idx) => clean(cells[idx]?.innerText);
+      const lineNo = Number(text(li));
+      if (!Number.isInteger(lineNo) || lineNo < 1) continue;
+      results.push({
+        lineNo, merchant: text(mi), amount: text(ai), date: text(di), currency: text(ci),
+        tableIndex: ti, rowIndex: ri, lineColumn: li, merchantColumn: mi,
+        amountColumn: ai, dateColumn: di, currencyColumn: ci
+      });
     }
     if (results.length) break;
   }
@@ -1718,29 +1473,40 @@ class ReportSubmitter(TransactionScraper):
 }
 """
 
-    def _step3_scan_line_numbers(self) -> list[dict]:
-        """Scan all pages of the Step 3 table and return a list of
-        ``{lineNo, merchant, amount}`` dicts for every row."""
+    def _step3_visible_lines(self) -> tuple[Frame | None, list[dict]]:
         if not self.browser_page:
-            return []
+            return None, []
+        for frame in self.browser_page.frames:
+            try:
+                rows = frame.evaluate(self._STEP3_LINE_NUMBERS_JS)
+            except PlaywrightError:
+                continue
+            if rows:
+                return frame, rows
+        return None, []
+
+    def _step3_scan_line_numbers(self) -> list[dict]:
+        """Read every Business Expenses row before assigning any transaction to it."""
         self._step3_go_to_first_table_page()
         self._wait_for_oracle_page_stable(settle_ms=500)
 
         all_lines: list[dict] = []
+        seen: set[int] = set()
         for _ in range(80):
-            for fr in self.browser_page.frames:
-                try:
-                    rows = fr.evaluate(self._STEP3_LINE_NUMBERS_JS)
-                    if rows:
-                        all_lines.extend(rows)
-                        break
-                except Exception:
-                    continue
+            _, rows = self._step3_visible_lines()
+            numbers = {row["lineNo"] for row in rows}
+            if not rows or len(numbers) != len(rows) or seen & numbers:
+                raise RuntimeError("Could not read unique Oracle Business Expenses rows. Check the browser.")
+            if any(not row["merchant"] or not row["amount"] for row in rows):
+                raise RuntimeError("An Oracle Business Expenses row is missing its merchant or transaction amount.")
+            seen.update(numbers)
+            all_lines.extend(rows)
             if not self._step3_table_can_advance():
+                return all_lines
+            if not self.click_expense_table_pagination_next_in_any_frame():
                 break
-            self.click_expense_table_pagination_next_in_any_frame()
             self._wait_for_oracle_page_stable(settle_ms=500)
-        return all_lines
+        raise RuntimeError("Could not read all pages of Oracle Business Expenses.")
 
     def _step3_check_receipt_missing_on_detail(self) -> bool:
         """On the currently open detail form, tick 'Original Receipt Missing'."""
@@ -1755,7 +1521,7 @@ class ReportSubmitter(TransactionScraper):
         return False
 
     def _step3_mark_receipt_missing_lines(
-        self, lines: list[SubmissionLine]
+        self, assignments: dict[int, SubmissionLine],
     ) -> int:
         """For every SubmissionLine with receipt_missing=True, navigate to
         its row in the Step 3 table, open Details, tick the 'Original
@@ -1763,54 +1529,8 @@ class ReportSubmitter(TransactionScraper):
         if not self.browser_page:
             return 0
 
-        missing_merchants: list[tuple[str, str]] = []
-        for ln in lines:
-            if ln.receipt_missing:
-                m = re.sub(r"\s+", " ", ln.merchant_name).lower().strip()
-                a = self._normalize_amount(ln.amount)
-                missing_merchants.append((m, a))
-
-        if not missing_merchants:
-            return 0
-
-        self.set_status(
-            f"Step 3: {len(missing_merchants)} line(s) to mark receipt missing. "
-            "Scanning table for line numbers…"
-        )
-
-        table_rows = self._step3_scan_line_numbers()
-        if not table_rows:
-            self.set_status("Step 3: could not read line numbers — skipping receipt missing.")
-            return 0
-
-        target_line_nos: list[int] = []
-        used: list[bool] = [False] * len(missing_merchants)
-        for tr in table_rows:
-            tm = re.sub(r"\s+", " ", str(tr.get("merchant", ""))).lower().strip()
-            ta = self._normalize_amount(str(tr.get("amount", "")))
-            for i, (mm, ma) in enumerate(missing_merchants):
-                if used[i]:
-                    continue
-                if mm == tm or self._fuzzy_merchant_match(mm, tm):
-                    if ma and ta and ma == ta:
-                        target_line_nos.append(int(tr["lineNo"]))
-                        used[i] = True
-                        break
-                    elif not ma or not ta:
-                        target_line_nos.append(int(tr["lineNo"]))
-                        used[i] = True
-                        break
-            else:
-                for i, (mm, _) in enumerate(missing_merchants):
-                    if used[i]:
-                        continue
-                    if mm == tm or self._fuzzy_merchant_match(mm, tm):
-                        target_line_nos.append(int(tr["lineNo"]))
-                        used[i] = True
-                        break
-
+        target_line_nos = [line_no for line_no, line in assignments.items() if line.receipt_missing]
         if not target_line_nos:
-            self.set_status("Step 3: no matching lines found for receipt missing.")
             return 0
 
         self.set_status(
@@ -2337,7 +2057,7 @@ class ReportSubmitter(TransactionScraper):
         return shifted
 
     def _step3_fix_banner_errors(
-        self, merchant_to_type: dict[str, str]
+        self, assignments: dict[int, SubmissionLine], applied: dict[str, dict[str, str]],
     ) -> int:
         """Parse Step 3 banner errors and fix them in order.
 
@@ -2354,11 +2074,6 @@ class ReportSubmitter(TransactionScraper):
         fixed_total = 0
         fail_streak = 0
         max_rounds = 40
-        preferred_types = [
-            et for et, _count in Counter(
-                et.strip() for et in merchant_to_type.values() if et and et.strip()
-            ).most_common()
-        ]
 
         for _ in range(max_rounds):
             errs = self._scrape_step3_banner_errors()
@@ -2388,51 +2103,13 @@ class ReportSubmitter(TransactionScraper):
                     frame, row_key
                 )
             else:
-                merchant = ""
-                row_options: list[str] = []
-                row_selected_label = ""
-                _, rows = self._extract_step3_rows()
-                for r in (rows or []):
-                    if str(r.get("row_key", "")).strip() == row_key:
-                        merchant = re.sub(
-                            r"\s+", " ",
-                            str(r.get("merchant_name", ""))
-                        ).lower().strip()
-                        row_options = list(r.get("options") or [])
-                        row_selected_label = str(r.get("selected_label") or "").strip()
-                        break
-
-                expense_type = merchant_to_type.get(merchant, "")
-                if not expense_type:
-                    for mk, et in merchant_to_type.items():
-                        if mk in merchant or merchant in mk:
-                            expense_type = et
-                            break
-                if not expense_type:
-                    expense_type = self._guess_expense_type_from_merchant(
-                        merchant,
-                        row_options,
-                    ) or ""
-                if not expense_type:
-                    expense_type = self._pick_required_expense_type_from_options(
-                        row_options,
-                        preferred_types,
-                    ) or ""
-
-                target_label = expense_type or row_selected_label
-                try:
-                    ok = frame.evaluate(
-                        self._APPLY_EXPENSE_TYPE_JS,
-                        [row_key, target_label],
-                    )
-                    fixed = bool(ok)
-                    if fixed:
-                        shown = target_label or "[auto]"
-                        self.set_status(
-                            f"Step 3: fixed '{shown}' for line {line_no}"
-                        )
-                except Exception:
-                    pass
+                line = assignments.get(line_no)
+                row_frame, rows = self._step3_visible_lines()
+                row = next((candidate for candidate in rows if candidate["lineNo"] == line_no), None)
+                if not line or not row_frame or not row:
+                    raise RuntimeError(f"No verified transaction was found for Oracle line {line_no}.")
+                applied[line.line_id] = self._apply_step3_card_details(row_frame, row, line)
+                fixed = True
 
             if fixed:
                 fixed_total += 1
@@ -2453,8 +2130,7 @@ class ReportSubmitter(TransactionScraper):
         return fixed_total
 
     def _step3_advance_with_error_recovery(
-        self,
-        lines: list[SubmissionLine],
+        self, assignments: dict[int, SubmissionLine], applied: dict[str, dict[str, str]],
     ) -> None:
         """Save, click Next on Step 3, and handle validation errors.
 
@@ -2463,12 +2139,6 @@ class ReportSubmitter(TransactionScraper):
         offending rows, saves, and retries Next — up to a reasonable limit.
         """
         assert self.browser_page is not None
-
-        merchant_to_type: dict[str, str] = {}
-        for ln in lines:
-            if ln.expense_type:
-                key = re.sub(r"\s+", " ", ln.merchant_name).lower().strip()
-                merchant_to_type[key] = ln.expense_type
 
         max_rounds = 15
         for round_idx in range(max_rounds):
@@ -2503,7 +2173,7 @@ class ReportSubmitter(TransactionScraper):
                 f"({', '.join(sorted(kinds))}). Fixing…"
             )
 
-            n_fixed = self._step3_fix_banner_errors(merchant_to_type)
+            n_fixed = self._step3_fix_banner_errors(assignments, applied)
             self.set_status(
                 f"Step 3: fixed {n_fixed} error(s), retrying advance "
                 f"(round {round_idx + 2}/{max_rounds})…"
@@ -3253,11 +2923,12 @@ class ReportSubmitter(TransactionScraper):
             self._wait_for_step3_business_expenses()
             self._wait_for_oracle_page_stable()
 
-            n_types = self._apply_expense_types_step3(payload.lines)
-            summary["expense_types_set"] = n_types
-            self.set_status(f"Step 3: assigned {n_types} expense type(s).")
+            assignments, applied = self._apply_expense_types_step3(payload.lines)
+            summary["expense_types_set"] = len(applied)
+            summary["card_expense_details"] = applied
+            self.set_status(f"Step 3: assigned {len(applied)} expense type(s).")
 
-            n_missing = self._step3_mark_receipt_missing_lines(payload.lines)
+            n_missing = self._step3_mark_receipt_missing_lines(assignments)
             summary["receipt_missing_marked"] = n_missing
             if n_missing:
                 self.set_status(
@@ -3268,7 +2939,7 @@ class ReportSubmitter(TransactionScraper):
             def advance_to_cash_expenses() -> None:
                 if self._wizard_any_frame_on_step(4):
                     return
-                self._step3_advance_with_error_recovery(payload.lines)
+                self._step3_advance_with_error_recovery(assignments, applied)
                 self._wait_for_oracle_page_stable()
 
             self._oracle_checkpoint("Business Expenses: continue", advance_to_cash_expenses)
@@ -3430,8 +3101,6 @@ class ReportSubmitter(TransactionScraper):
 
             if start_from_step == 0:
                 self._open_oracle_browser(portal_url)
-                if self._on_recovery:
-                    self._oracle_checkpoint("Oracle connectivity", lambda: self._verify_portal_reachable(portal_url))
 
                 self._oracle_checkpoint("Oracle sign-in", lambda: self.wait_for_oracle_login(portal_url))
                 assert self.browser_page is not None

@@ -1,14 +1,40 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterator
+from threading import Event
+from typing import Iterator, NamedTuple
 
 import playwright
+
+
+class BrowserWindowBounds(NamedTuple):
+    left: int
+    top: int
+    width: int
+    height: int
+
+    @classmethod
+    def from_client(cls, value: object) -> BrowserWindowBounds | None:
+        if not isinstance(value, dict):
+            return None
+        left, top, width, height = (value.get(key) for key in cls._fields)
+        if not all(type(part) is int for part in (left, top, width, height)):
+            return None
+        if abs(left) > 100_000 or abs(top) > 100_000 or not (320 <= width <= 16_000 and 240 <= height <= 16_000):
+            return None
+        return cls(left, top, width, height)
+
+
+@dataclass(frozen=True)
+class BrowserWindow:
+    bounds: BrowserWindowBounds | None = None
+    focus_requested: Event = field(default_factory=Event)
 
 
 def _browser_cache_dir(executable: Path) -> Path:

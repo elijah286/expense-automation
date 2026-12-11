@@ -11,6 +11,7 @@ from pathlib import Path
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, LocalScanCancelled, local_reader
+from receipt_previews import PDF_RENDERER
 
 
 _PIXELS = 1700
@@ -19,19 +20,29 @@ _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
 
 
+def _pdf_images(path: Path) -> Iterator[Image.Image]:
+    import pymupdf
+
+    with pymupdf.open(path) as document:
+        if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
+            raise RuntimeError(f"{path.name} must be an unlocked PDF with 1 to {_MAX_PAGES} pages.")
+        for page in document:
+            scale = min(3.0, _PIXELS / max(page.rect.width, page.rect.height))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            yield Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
 def _images(path: Path) -> Iterator[Image.Image]:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise RuntimeError(f"{path.name} is too large for local scanning (limit: 64 MiB).")
     if path.suffix.lower() == ".pdf":
-        import pymupdf
-
-        with pymupdf.open(path) as document:
-            if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
-                raise RuntimeError(f"{path.name} must be an unlocked PDF with 1 to {_MAX_PAGES} pages.")
-            for page in document:
-                scale = min(3.0, _PIXELS / max(page.rect.width, page.rect.height))
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                yield Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        pages = _pdf_images(path)
+        try:
+            # Release the PDF worker between pages, including while the model runs.
+            while (image := PDF_RENDERER.submit(next, pages, None).result()) is not None:
+                yield image
+        finally:
+            PDF_RENDERER.submit(pages.close).result()
         return
     try:
         with Image.open(path) as image:
@@ -118,6 +129,29 @@ def _merge_pages(pages: list[dict]) -> dict:
     return result
 
 
+def _read_pages(
+    path: Path, picture: Path, reader: Callable[[Path, Callable[[], bool]], dict],
+    cancel_check: Callable[[], bool],
+) -> list[dict]:
+    pages = []
+    for image in _images(path):
+        if cancel_check():
+            raise LocalScanCancelled()
+        image.save(picture, quality=91)
+        pages.append(reader(picture, cancel_check))
+    return pages
+
+
+def read_receipt_details_locally(
+    path: Path | None, app_dir: Path, prompt: str, schema: dict, cancel_check: Callable[[], bool],
+) -> list[dict]:
+    reader = local_reader(app_dir, prompt=prompt, schema=schema)
+    if path is None:
+        return [reader(None, cancel_check)]
+    with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
+        return _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check)
+
+
 def analyze_receipts_locally(
     receipt_paths: list[str],
     app_dir: Path,
@@ -137,13 +171,8 @@ def analyze_receipts_locally(
                 break
             path = Path(source)
             on_status(f"Scanning on this device with Qwen: {path.name}")
-            pages = []
             try:
-                for image in _images(path):
-                    if cancel_check():
-                        raise LocalScanCancelled()
-                    image.save(picture, quality=91)
-                    pages.append(reader(picture, cancel_check))
+                pages = _read_pages(path, picture, reader, cancel_check)
             except LocalScanCancelled:
                 break
             if cancel_check():

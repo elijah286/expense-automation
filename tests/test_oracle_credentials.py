@@ -1,6 +1,7 @@
 """Isolated keychain and sign-in tests: no real credentials or Oracle connections."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from playwright.sync_api import sync_playwright
 
 import keychain_credentials as credentials
 from browser.oracle_login import REJECTED_MESSAGE, SavedOracleLogin
+from browser.reliability import OracleOperationCancelled
 from browser.scraper import TransactionScraper
 from browser.submitter import ReportSubmitter, SubmissionPayload
 from web.service import ExpenseService
@@ -21,22 +23,20 @@ PASSWORD = " synthetic test password "
 
 
 class ScrapeRecoveryTests(unittest.TestCase):
-    def test_retry_on_second_page_does_not_rewind_or_duplicate_first_page(self):
-        recover = Mock(return_value=True)
-        scraper = TransactionScraper(on_recovery=recover)
+    def paginated_scraper(self, total, *, on_recovery=None):
+        scraper = TransactionScraper(on_recovery=on_recovery)
         scraper.browser_page = Mock()
         scraper.browser_page.is_closed.return_value = False
         scraper.wait_for_step2_credit_card_transactions = Mock()
         scraper.expense_table_go_to_first_page_in_any_frame = Mock()
         scraper.select_transactions_header_checkbox_in_any_frame = Mock(return_value=True)
-        scraper.click_text_in_any_frame = Mock(side_effect=[True, False, True])
+        scraper.click_text_in_any_frame = Mock(return_value=True)
         scraper._wait_for_oracle_page_stable = Mock()
         scraper._check_oracle_validation = Mock()
-        scraper._persist_scraped_lines = Mock()
         page_number = 1
 
         def visible_range():
-            return page_number, page_number, 2
+            return page_number, page_number, total
 
         def advance(**_kwargs):
             nonlocal page_number
@@ -46,12 +46,21 @@ class ScrapeRecoveryTests(unittest.TestCase):
         def snapshot():
             return Mock(), {
                 "pageRange": visible_range(),
-                "rows": [{"row_index": 1, "merchant_name": f"Merchant {page_number}"}],
+                "rows": [{
+                    "row_index": 1, "merchant_name": f"Merchant {page_number}",
+                    "transaction_date": "2026-10-12", "currency": "USD", "amount": "9.50",
+                }],
             }
 
         scraper._step2_pick_best_credit_snapshot = Mock(side_effect=snapshot)
         scraper.get_step2_credit_table_page_range_in_any_frame = Mock(side_effect=visible_range)
         scraper.click_expense_table_pagination_next_in_any_frame = Mock(side_effect=advance)
+        return scraper
+
+    def test_retry_on_second_page_does_not_rewind_or_duplicate_first_page(self):
+        recover = Mock(return_value=True)
+        scraper = self.paginated_scraper(2, on_recovery=recover)
+        scraper.click_text_in_any_frame.side_effect = [True, False, True]
         scraper._scrape_credit_card_transactions()
 
         scraper.expense_table_go_to_first_page_in_any_frame.assert_called_once()
@@ -62,6 +71,12 @@ class ScrapeRecoveryTests(unittest.TestCase):
             [row["merchant_name"] for row in scraper._scraped_expense_lines],
             ["Merchant 1", "Merchant 2"],
         )
+
+    def test_reaching_the_page_limit_is_an_error_if_oracle_has_more_rows(self):
+        scraper = self.paginated_scraper(151)
+        with self.assertRaisesRegex(RuntimeError, "more than 150 transaction pages"):
+            scraper._scrape_credit_card_transactions()
+        self.assertEqual(len(scraper._scraped_expense_lines), 150)
 
 
 class FakeKeychainTests(unittest.TestCase):
@@ -227,6 +242,41 @@ class CredentialStorageTests(FakeKeychainTests):
                 self.assertNotIn("receipt_ai_provider", service._load_settings_raw())
                 self.assertEqual(json.loads(self.vault[credentials.KEYRING_CREDENTIALS_V1])[old_key], "legacy-secret")
 
+    def test_clear_openai_key_removes_saved_copies_and_does_not_restore_env_key(self):
+        self.save_login()
+        self.vault[credentials.KEYRING_CREDENTIALS_V1] = json.dumps({
+            "openai_api_key": "test-keychain-key", "gemini_api_key": "other-provider-test-key",
+        })
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"OPENAI_API_KEY": "test-env-key"}):
+            app_dir = Path(temp)
+            settings_path = app_dir / "settings.json"
+            settings_path.write_text(json.dumps({
+                "openai_api_key": "test-settings-key", "openai_model": "test-model", "receipt_mode": "openai",
+            }))
+            self.assertIsNone(ExpenseService(app_dir).clear_openai_key())
+            self.assertNotIn("OPENAI_API_KEY", os.environ)
+            self.assertNotIn("test-settings-key", settings_path.read_text())
+            self.assertEqual(credentials.get_oracle_credentials()["password"], PASSWORD)
+            saved_keys = json.loads(self.vault[credentials.KEYRING_CREDENTIALS_V1])
+            self.assertEqual(saved_keys["openai_api_key"], "")
+            self.assertEqual(saved_keys["gemini_api_key"], "other-provider-test-key")
+
+            credentials._loaded = False
+            os.environ["OPENAI_API_KEY"] = "test-env-key"
+            config = ExpenseService(app_dir).get_receipt_ai_config()
+            self.assertEqual(config.api_key, "")
+            self.assertEqual(config.model, "test-model")
+
+    def test_clear_openai_key_reports_keychain_failure_and_keeps_key(self):
+        credentials.set_keychain_openai_key("existing-test-key")
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "keyring.set_password", side_effect=RuntimeError("locked"),
+        ):
+            service = ExpenseService(Path(temp))
+            self.assertIn("Could not remove", service.clear_openai_key() or "")
+            credentials._loaded = False
+            self.assertEqual(service.get_receipt_ai_config().api_key, "existing-test-key")
+
     def test_reset_removes_ai_keys_and_oracle_sign_in(self):
         self.save_login()
         self.vault[credentials.KEYRING_CREDENTIALS_V1] = json.dumps({
@@ -348,6 +398,14 @@ class SavedLoginBrowserTests(FakeKeychainTests):
         with patch.object(scraper, "_wait_for_oracle_page_stable"):
             scraper.wait_for_oracle_login(PORTAL, timeout_s=60)
         self.assertTrue(any("session detected" in status for status in self.statuses))
+
+    def test_wait_for_sign_in_honors_cancellation(self):
+        self.login_page()
+        scraper = TransactionScraper(cancel_check=Mock(side_effect=(False, True)))
+        scraper.browser_page = self.page
+        with patch("browser.oracle_login.SavedOracleLogin") as login, self.assertRaises(OracleOperationCancelled):
+            scraper.wait_for_oracle_login(PORTAL, timeout_s=60)
+        login.return_value.poll.assert_called_once_with(self.page)
 
     def test_approver_picker_requires_matching_display_name(self):
         self.page.set_content("""

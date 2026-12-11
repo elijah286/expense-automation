@@ -32,7 +32,6 @@ from expense_lines_cache import (
 from persistence.atomic_json import atomic_write_json
 module.svc = ExpenseService(root)
 module.svc.credentials_ready = lambda: True
-module.svc._auto_classify_unclassified = lambda lines: False
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
 module._ensure_update_check = lambda: None
@@ -52,8 +51,8 @@ save_expense_lines_cache(root, [
 ])
 module.svc.assign_transactions_to_report(['hotel', 'meal'], report.id)
 save_receipt_line_matches(root, {
-    'hotel': {'best_receipt': str(image), 'confidence': .99},
-    'meal': {'best_receipt': str(pdf), 'confidence': .99},
+    'hotel': {'best_receipt': str(image), 'confidence': .99, 'suggested_expense_type': 'Hotel'},
+    'meal': {'best_receipt': str(pdf), 'confidence': .99, 'suggested_expense_type': 'Meals'},
 })
 save_approved_matches(root, {
     'hotel': {'source_file': str(image)}, 'meal': {'source_file': str(pdf)},
@@ -64,7 +63,7 @@ save_analyses_snapshot(root, [
     {'source_file': str(pdf), 'vendor': 'Cafe Two', 'notes': 'Client lunch',
      'receipt_date': '2026-10-13', 'total_amount': '12.50', 'currency': 'USD'},
 ])
-atomic_write_json(root / 'vendor_expense_types.json', {'hotel one': 'Hotel', 'cafe two': 'Meals'})
+atomic_write_json(root / 'settings.json', {'portal_expense_types': ['Hotel', 'Meals']})
 module.ui.run(host='127.0.0.1', port=int(sys.argv[2]), show=False, reload=False)
 """
 

@@ -15,6 +15,7 @@ from expense_lines_cache import (
     save_expense_lines_cache,
     save_receipt_line_matches,
 )
+from persistence.atomic_json import atomic_write_json
 from web.service import ExpenseService, ReceiptDoc
 
 with (
@@ -49,7 +50,6 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         for patcher in (
             patch.object(matching, "svc", self.service),
             patch.object(matching, "page_frame"),
-            patch.object(self.service, "_auto_classify_unclassified", return_value=False),
             patch.object(self.service, "get_receipts", return_value=[self.receipt]),
             patch.object(core, "loop", asyncio.get_running_loop()),
         ):
@@ -139,6 +139,24 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted._props["aria-pressed"], "true")
         self.assertEqual(self.button("Approved (1)").text, "Approved (1)")
         self.navigate.assert_not_called()
+
+    async def test_displays_model_category_and_city_without_a_category_picker(self):
+        atomic_write_json(self.service._settings_path(), {
+            "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,
+        })
+        matches = load_receipt_line_matches(self.data_dir)
+        matches["one"].update({
+            "suggested_expense_type": "Employee meals", "rich_description": "Dinner in Munich",
+        })
+        save_receipt_line_matches(self.data_dir, matches)
+        self.build_page()
+        labels = {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
+        self.assertIn("Expense type: Employee meals", labels)
+        self.assertIn("Dinner in Munich", labels)
+        self.assertFalse(any(
+            isinstance(e, ui.select) and e._props.get("label") == "Expense type"
+            for e in self.client.elements.values()
+        ))
 
     async def test_unapprove_updates_same_button_without_rebuilding_preview(self):
         preview = self.preview()

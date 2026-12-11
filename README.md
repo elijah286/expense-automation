@@ -16,7 +16,7 @@ Automates expense-report entry by driving a real browser against the legacy expe
 This app does **exactly what you would do by hand** — it opens a real browser window, logs into Oracle with your credentials, reads your credit-card transactions, and types values into the expense-report form. You can watch every step happen live on screen.
 
 - **Passwords are stored in your system keychain** (macOS Keychain / Windows Credential Manager) — the same secure vault your OS uses for Wi-Fi passwords and website logins. They are **never** written to plain-text files, logs, or sent anywhere other than the Oracle login page itself.
-- **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import and on-device receipt processing do not send data to AI. In OpenAI mode, scans send full images or PDFs and matching sends extracted receipt and transaction fields. Optional AI expense-type suggestions also use OpenAI. The app also checks GitHub for software updates.
+- **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import and on-device receipt processing do not send data to a cloud AI. In OpenAI mode, scans send full images or PDFs. Matching and categorization send extracted receipt and transaction fields and, for categorization, Oracle's available expense types. The app also checks GitHub for software updates.
 - **The code is open-source** — you (or anyone you trust) can read every line to verify there is no data collection, telemetry, or hidden network calls.
 
 Click **Expense Automator** in the top-left corner of the app to open About for privacy and scan-cost details, feedback and contribution links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. The [download site](https://expense-automation-production-d3f7.up.railway.app/) also has an About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
@@ -31,21 +31,26 @@ To work on the code or docs, start with the [contributor guide](CONTRIBUTING.md)
 
 ---
 
-## Vendor classification
+## Expense types and descriptions
 
-In **Classification**, click **AI pick** beside a merchant's expense-type dropdown
-to choose and save the best available option, even if a type is already assigned.
-This sends only the merchant name and available dropdown options to OpenAI, using
-the API key, model, and TLS configuration in Settings. The button shows a loading
-indicator while working. If the request fails or returns an unavailable type,
-the existing selection is kept and an error is shown. You can always override
-the result manually with the dropdown. Saved choices apply to that exact merchant.
+During **Matching**, the selected model chooses an Oracle expense type for each
+matched card charge using its transaction and receipt details. A hotel stay and
+a restaurant meal at the same hotel can get different types. The app does not
+ask you to pick a category. If it cannot determine a type, check the available
+receipt details and rerun matching. Charges marked **Receipt Missing** can also
+be categorized from the available transaction details.
 
-Use **AI pick all** at the top to classify every merchant, including existing
-selections and merchants hidden by search. Progress and a final updated/failed
-count are shown. Merchants are processed one at a time; failed picks keep their
-previous types while the remaining merchants continue. Error details appear in
-Terminal. Dropdowns and AI buttons are disabled during the bulk run.
+Enter the exact dropdown labels, one per line, in **Settings > Oracle expense
+types**. Report runs also read the current options from Oracle. No generic
+category list substitutes for your portal's options.
+
+Turn on **Generate rich descriptions** in **Settings > Receipt processing** to
+add a receipt-based phrase under 300 characters to Oracle's Justification,
+such as "Dinner with 3 entrees in Munich". The model includes a supported city
+or county when useful. This setting is off by default; when off or when the
+receipt does not support a richer phrase, the app uses the expense type label.
+Both OpenAI and local Qwen support it. If an older OpenAI scan lacks the needed
+detail, rescan that receipt in **Documents** and rerun matching.
 
 ## Submission history
 
@@ -185,14 +190,20 @@ When you run from source (`python -m web`), the UI opens in your **default brows
 
 **On first launch, fill in Settings** — enter your Oracle portal URL and approver display name. Under **Receipt processing**, keep **OpenAI (default)** or choose **Local model (BETA)**, then click **Save Receipt AI Settings**. Each Settings card saves independently.
 
-- **Local model (BETA)** uses Qwen3-VL-2B-Instruct to read photos and PDFs, then matches with local rules. Click **Install local Qwen** to download about 1.6 GB of verified model weights and run a test scan. The desktop installer includes the runtime; you don't need Ollama, Python, or an API key. On supported 64-bit Macs and Windows PCs, we recommend 16 GB of memory (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal; CPU-only scans can take longer. Large batches may slow other apps and drain the battery faster. The warning dialog stays open during setup and scans; **Cancel** stops Qwen and waits for it to exit. Completed scans are kept. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts. Local mode never switches to OpenAI on its own.
-- **OpenAI** keeps the existing workflow and defaults to `gpt-4.1-mini`. Enter an [OpenAI API key](https://platform.openai.com/api-keys) in the same card. The app asks before each cloud scan or match.
+- **Local model (BETA)** uses Qwen3-VL-2B-Instruct to read photos and PDFs, then matches with local rules. Click **Install local Qwen** to download about 1.6 GB of verified model weights and run a test scan. The desktop installer includes the runtime; you don't need Ollama, Python, or an API key. On supported 64-bit Macs and Windows PCs, we recommend 16 GB of memory (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal; CPU-only scans can take longer. Large batches may slow other apps and drain the battery faster. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts. Local mode never switches to OpenAI on its own.
+- **OpenAI** keeps the existing workflow and defaults to `gpt-4.1-mini`. Enter an [OpenAI API key](https://platform.openai.com/api-keys) in the same card. To replace it, click **Replace OpenAI API key**. **Cancel** keeps the current key. **Clear saved key** removes it from the app immediately and cannot be undone. Enter the new key and click **Save Receipt AI Settings**. This does not revoke the key in OpenAI. The app asks before each cloud scan or match.
 
 Changing modes does not change existing receipt analyses or matches; rescan the items you want to reprocess. Select **What is sent to AI?** for details on cloud processing, and only send data your organization allows you to share.
+
+While receipts are scanning, the header and **Terminal** show the percentage of files completed. After you confirm the local Qwen warning, a banner stays at the top during setup, scanning, or matching that uses Qwen. You can keep using the app; **Open Terminal** returns to the active page or item with Terminal expanded. **Cancel** stops Qwen, and the banner stays visible until it exits. Completed scans are kept. For other jobs, click the header pill to open Terminal for the active work or use its separate stop button to request cancellation.
 
 Oracle username and password are optional: save them to your local system keychain to sign in automatically for transaction scraping and report submission. Enable **Secure storage** first if prompted, then click **Save Oracle Settings** in the Oracle card. Oracle credentials are never saved in a plain-text settings file; a keychain failure is reported rather than falling back to a file.
 
 Saved sign-in is tried **once per browser launch**, only on the saved HTTPS portal origin. Redirected SSO on a different origin, unsupported login forms, and MFA still require you to sign in in Chromium; automation continues once the Oracle session is detected. No stored sign-in is required to use the workflow.
+
+After **Scrape Transactions**, the Transactions page shows when Chromium is opening, when Oracle is waiting for sign-in, and when the scrape is running. Chromium can take a minute to appear. The app tries to open it at the side of your display. If the window is hidden, choose **Show Chromium** while the app waits for sign-in, or select Chrome or Chromium in the Dock or taskbar. Finish sign-in and any two-factor prompt there; the scrape resumes automatically.
+
+If Chromium opens but the Oracle page does not load, Expense Automator retries opening the portal before attempting sign-in. If it still cannot load, check your VPN and the portal URL in Settings, then choose **Try Again** in the recovery prompt.
 
 If transaction scraping or report preparation hits an Oracle error, Expense Automator opens its **Terminal** panel and pauses. Review the error, make the correction in Chromium, and choose **Try Again** to continue in the same browser or **Cancel Operation** to stop. If the approver name is wrong, select the correct approver in Chromium or save the exact Oracle display name in **Settings** before retrying. A cancelled report is not submitted; any Oracle draft changes already saved remain in Oracle.
 
@@ -222,8 +233,22 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 
 1. **Scrape transactions** — the app pulls your credit-card lines from Oracle.
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
-3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It can recognize billing aliases from your approved matches. For remaining transactions, the app shortlists receipts locally before asking OpenAI. Matching sends extracted fields and temporary candidate IDs, not receipt files or paths. No match or unclear evidence leaves the transaction unlinked for manual review. A guessed exchange rate does not establish a match. For existing suggestions, use **Rescan selected** to apply the new rules; unapprove a match first if you want to re-evaluate it.
+3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It can recognize billing aliases from your approved matches. For remaining transactions, the app shortlists receipts locally before asking OpenAI. The selected model categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths. No match or unclear evidence leaves the transaction unlinked for review. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
 4. **Create & submit the report** — one click fills out the expense report in the portal for you.
+
+A complete scrape refreshes the active transaction list for the same signed-in
+Oracle account and iExpenses responsibility. Transactions no longer available
+in Oracle are removed from the active list, not marked as submitted. If Oracle
+confirms there are no transactions, the list is cleared. Failed, stopped, and
+incomplete scrapes leave the list unchanged. When refreshing a previous import
+that predates account tracking, continue only if it came from the same account
+and responsibility.
+
+Receipt files, manual expenses, and submitted report history are not removed.
+Transactions that can be identified by merchant, date, currency, and amount
+keep their receipt matches and report assignments even if they move to another
+row or page. Review the matches and assignments of identical-looking charges
+when the app cannot tell them apart.
 
 Drop receipt images or PDFs onto any app tab, or use **Add Files** in
 **Documents**. After importing, the app opens **Documents**, highlights the new
@@ -235,9 +260,20 @@ visible receipts, after search and report filters. Each transaction counts once.
 Unmatched receipts don't contribute, and linked transactions without a usable USD
 amount are flagged rather than converted or estimated.
 
+Receipt details in the list remain visible while previews load. Scans refresh
+affected rows without rebuilding the list or resetting its scroll position.
+
+Use **Clear Scan Data** in **Documents** to reset extracted details and edits for
+all receipts, regardless of search or report filters. After you confirm, the
+receipt files, transaction matches, and report assignments stay in place.
+Use **Scan Unreviewed** to scan the receipts again.
+
 In **Transactions**, check the first row, then Shift-click another checkbox to
 select all visible rows between them, including both endpoints. This follows the
 current sort order and keeps your other selections.
+Use **Assign to...** to put the selected transactions into an existing or new
+report. The top **Report** dropdown shows new reports and updated transaction
+counts without leaving the page.
 
 In **Documents**, the table header checkbox selects all receipts in the current
 view, including when a search or report filter is active. Click it again or use

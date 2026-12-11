@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -279,16 +280,25 @@ def install_local_qwen(
     return elapsed
 
 
-def _read_image(folder: Path, picture: Path, cancelled: Callable[[], bool]) -> dict:
+def _read_image(
+    folder: Path, picture: Path | None, cancelled: Callable[[], bool], *,
+    prompt: str = _PROMPT, schema: dict = _SCHEMA,
+) -> dict:
     exe = _exe(folder)
     accelerated = _platform_key() == ("Darwin", "arm64")
     args = [
         str(exe), "--offline", "-m", str(folder / _WEIGHTS[0].filename),
         "--mmproj", str(folder / _WEIGHTS[1].filename),
-        "--image", str(picture), "-p", _PROMPT, "--json-schema", json.dumps(_SCHEMA),
+        "--json-schema", json.dumps(schema),
         "-ngl", "99" if accelerated else "0",
         "-t", str(min(4, os.cpu_count() or 1)), "-c", "4096", "-n", "200", "--temp", "0", "--seed", "42",
     ]
+    chat_input = None
+    if picture is None:
+        # Without an image the bundled CLI reads one chat turn from stdin.
+        chat_input = " ".join(prompt.splitlines()) + "\n/exit\n"
+    else:
+        args.extend(("--image", str(picture), "-p", prompt))
     env = {key: value for key, value in os.environ.items() if key.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
     }}
@@ -301,7 +311,7 @@ def _read_image(folder: Path, picture: Path, cancelled: Callable[[], bool]) -> d
             raise LocalScanCancelled()
         try:
             with subprocess.Popen(
-                args, env=env, cwd=exe.parent, stdin=subprocess.DEVNULL,
+                args, env=env, cwd=exe.parent, stdin=subprocess.PIPE if chat_input else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             ) as process:
@@ -313,9 +323,10 @@ def _read_image(folder: Path, picture: Path, cancelled: Callable[[], bool]) -> d
                         if time.monotonic() >= limit:
                             raise RuntimeError("Qwen did not finish this page in 3 minutes. Review the receipt manually.")
                         try:
-                            output, _ = process.communicate(timeout=0.25)
+                            output, _ = process.communicate(input=chat_input, timeout=0.25)
                             break
                         except subprocess.TimeoutExpired:
+                            chat_input = None
                             continue
                 finally:
                     if process.poll() is None:
@@ -330,16 +341,25 @@ def _read_image(folder: Path, picture: Path, cancelled: Callable[[], bool]) -> d
 
     _check_cancelled(cancelled)
     try:
-        result = json.loads(output)
+        if picture is None:
+            _, _, chat_output = output.partition("\n> ")
+            reply, _, _ = chat_output.partition("\n> ")
+            # The interactive CLI echoes the input line and exit command around the generated JSON.
+            start = re.search(r"(?m)^[ \t]*(?=\{)", reply)
+            result, _ = json.JSONDecoder().raw_decode(reply[start.end():] if start else "")
+        else:
+            result = json.loads(output)
     except json.JSONDecodeError:
         raise RuntimeError("Qwen did not return valid receipt fields. Review the receipt manually.") from None
-    if not isinstance(result, dict) or set(result) != set(_FIELDS):
+    if not isinstance(result, dict) or set(result) != set(schema["properties"]):
         raise RuntimeError("Qwen returned incomplete receipt data. Review the receipt manually.")
     return result
 
 
-def local_reader(app_dir: Path) -> Callable[[Path, Callable[[], bool]], dict]:
+def local_reader(
+    app_dir: Path, *, prompt: str = _PROMPT, schema: dict = _SCHEMA,
+) -> Callable[[Path | None, Callable[[], bool]], dict]:
     folder = _pack_dir(app_dir)
     if not local_qwen_installed(app_dir):
         raise RuntimeError("Install the Qwen model in Settings before scanning receipts on this device.")
-    return lambda picture, cancelled: _read_image(folder, picture, cancelled)
+    return lambda picture, cancelled: _read_image(folder, picture, cancelled, prompt=prompt, schema=schema)

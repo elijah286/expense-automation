@@ -1,5 +1,7 @@
-"""Exercise transaction range selection in Chromium with synthetic rows."""
+"""Exercise transaction selection and report assignment in Chromium with synthetic rows."""
 
+from contextlib import contextmanager
+import os
 import socket
 import subprocess
 import sys
@@ -16,91 +18,214 @@ from playwright.sync_api import expect, sync_playwright
 _SERVER = """
 import sys
 from pathlib import Path
+from threading import Event
 import web.env_paths
-web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
+app_dir = Path(sys.argv[1])
+web.env_paths.user_data_dir = lambda: app_dir
+from expense_lines_cache import load_expense_lines_cache, reconcile_scraped_transactions, save_expense_lines_cache
 from web import app as module
-from web.service import TransactionRow
+from web.service import ExpenseService
 
-module.page_frame = lambda *_: None
-module.svc.get_transactions = lambda: [
-    TransactionRow(line_id=str(i), merchant=merchant, amount="10.00")
+module.svc = ExpenseService(app_dir)
+module.svc.credentials_ready = lambda: True
+module._schedule_keychain_consent_if_needed = lambda: None
+module._launch_splash = lambda: None
+save_expense_lines_cache(app_dir, [
+    {"line_id": str(i), "merchant_name": merchant, "amount": "10.00"}
     for i, merchant in enumerate((
         "Delta Trip", "Bravo Trip", "Charlie Shop", "Alpha Cafe", "Echo Trip", "Foxtrot Trip",
     ))
-]
+])
+scrape_window = None
+scrape_gates = {stage: Event() for stage in ("portal", "signed-in", "complete")}
+
+@module.app.get("/test/scrape-window")
+def window_bounds():
+    return scrape_window.bounds._asdict() if scrape_window and scrape_window.bounds else None
+
+@module.app.post("/test/scrape/{stage}")
+def advance_scrape(stage: str):
+    scrape_gates[stage].set()
+
+def wait_for_gate(gate):
+    if not gate.wait(10):
+        raise TimeoutError("The test did not advance the scrape")
+
+def scrape(*, confirm_legacy_scope, on_status, browser_window, **kwargs):
+    global scrape_window
+    scrape_window = browser_window
+    wait_for_gate(scrape_gates["portal"])
+    on_status("[LOGIN_REQUIRED] Waiting for Oracle sign-in")
+    wait_for_gate(browser_window.focus_requested)
+    wait_for_gate(scrape_gates["signed-in"])
+    on_status("[AUTOMATING] Reading Oracle transactions")
+    wait_for_gate(scrape_gates["complete"])
+    lines, _ = load_expense_lines_cache(app_dir)
+    return reconcile_scraped_transactions(
+        app_dir, [lines[0], {"merchant_name": "New charge", "amount": "15.00"}],
+        oracle_scope="synthetic-scope", confirm_legacy_scope=confirm_legacy_scope,
+    )
+module.svc.run_scrape = scrape
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
 
+def _transaction_row(page, merchant):
+    return page.get_by_text(merchant, exact=True).locator("xpath=../..")
+
+
 class TransactionsBrowserTests(unittest.TestCase):
-    def test_shift_click_uses_visible_order_and_keeps_other_selections(self):
+    @contextmanager
+    def _transactions_page(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
             sock.close()
-            url = f"http://127.0.0.1:{port}/transactions"
+            base = f"http://127.0.0.1:{port}"
+            url = f"{base}/transactions"
             with open(Path(temp) / "server.log", "w+") as log:
                 server = subprocess.Popen(
                     [sys.executable, "-c", _SERVER, temp, str(port)],
                     cwd=root, stdout=log, stderr=log,
+                    env={**os.environ, "HOME": temp, "USERPROFILE": temp},
                 )
                 try:
                     for _ in range(100):
                         if server.poll() is not None:
-                            break
+                            log.seek(0)
+                            self.fail(log.read())
                         try:
                             with urllib.request.urlopen(url, timeout=1):
                                 break
                         except (urllib.error.URLError, TimeoutError):
                             time.sleep(0.1)
                     else:
-                        self.fail("Isolated Transactions server did not start")
-                    if server.poll() is not None:
                         log.seek(0)
-                        self.fail(log.read())
+                        self.fail(f"Isolated Transactions server did not start:\n{log.read()}")
 
                     with sync_playwright() as pw:
                         browser = pw.chromium.launch(headless=True)
-                        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                        page = browser.new_page(base_url=base, viewport={"width": 1440, "height": 1000})
+                        page.route("**/*", lambda route: route.continue_()
+                                   if route.request.url.startswith(f"{base}/") else route.abort())
                         page.goto(url)
                         page.wait_for_function("window.did_handshake === true")
-
-                        def checkbox(merchant):
-                            return page.get_by_text(merchant, exact=True).locator("xpath=../..").get_by_role("checkbox")
-
-                        page.get_by_text("Merchant", exact=True).click()
-                        expect(page.get_by_text("Merchant ▲", exact=True)).to_be_visible()
-                        checkbox("Alpha Cafe").click()
-                        checkbox("Echo Trip").click()
-                        checkbox("Bravo Trip").press("Space")
-                        expect(page.get_by_text("3 selected", exact=True)).to_be_visible()
-                        checkbox("Echo Trip").click(modifiers=["Shift"])
-                        expect(page.get_by_text("5 selected", exact=True)).to_be_visible()
-                        for merchant in ("Alpha Cafe", "Bravo Trip", "Charlie Shop", "Delta Trip", "Echo Trip"):
-                            expect(checkbox(merchant)).to_be_checked()
-                        expect(checkbox("Foxtrot Trip")).not_to_be_checked()
-
-                        page.get_by_role("button", name="Deselect", exact=True).click()
-                        search = page.get_by_placeholder("Search transactions…")
-                        search.fill("Trip")
-                        expect(page.get_by_text("4 of 6 transactions", exact=True)).to_be_visible()
-                        checkbox("Foxtrot Trip").click(modifiers=["Shift"])
-                        expect(page.get_by_text("1 selected", exact=True)).to_be_visible()
-                        checkbox("Bravo Trip").click(modifiers=["Shift"])
-                        expect(page.get_by_text("4 selected", exact=True)).to_be_visible()
-                        expect(page.get_by_role("checkbox").first).to_be_checked()
-                        search.fill("")
-                        expect(checkbox("Charlie Shop")).not_to_be_checked()
-                        expect(checkbox("Alpha Cafe")).not_to_be_checked()
-
-                        select_all = page.get_by_role("checkbox").first
-                        select_all.click()
-                        expect(page.get_by_text("6 selected", exact=True)).to_be_visible()
-                        select_all.click()
-                        expect(page.get_by_text("6 selected", exact=True)).to_have_count(0)
-                        expect(checkbox("Bravo Trip")).not_to_be_checked()
+                        yield page
                         browser.close()
                 finally:
                     server.terminate()
                     server.wait(timeout=10)
+
+    def test_completed_scrape_shows_actual_additions_and_removals(self):
+        with self._transactions_page() as page:
+            page.evaluate("""() => {
+                for (const [object, entries] of [
+                    [window, {screenX: -1480, screenY: 0, outerWidth: 1240, outerHeight: 820}],
+                    [screen, {availLeft: -1600, availTop: -100, availWidth: 1600, availHeight: 1000}],
+                ]) {
+                    for (const [key, value] of Object.entries(entries)) {
+                        Object.defineProperty(object, key, {value});
+                    }
+                }
+            }""")
+            scrape = page.get_by_role("button", name="Scrape Transactions", exact=True)
+            scrape.click()
+            notice = page.get_by_role("dialog", name="Turn VPN on")
+            expect(notice.get_by_text("Your previous import was not linked to an Oracle account", exact=False)).to_be_visible()
+            expect(notice.get_by_text("Sign in to Oracle in the browser window", exact=False)).to_be_visible()
+            notice.get_by_role("button", name="VPN is on", exact=True).click()
+
+            opening = page.get_by_role("status").filter(has_text="Opening Chromium for Oracle")
+            expect(opening.get_by_text("A bouncing or flashing icon", exact=False)).to_be_visible()
+            expect(scrape).to_be_disabled()
+            expect(page.get_by_role("button", name="Show Chromium")).to_be_hidden()
+            bounds = page.request.get("/test/scrape-window").json()
+            self.assertEqual(bounds, {"left": -908, "top": 0, "width": 896, "height": 800})
+
+            self.assertTrue(page.request.post("/test/scrape/portal").ok)
+            signin = page.get_by_role("status").filter(has_text="Waiting for Oracle sign-in")
+            expect(signin.get_by_text("two-factor verification", exact=False)).to_be_visible()
+            expect(signin.get_by_text("The scrape continues automatically", exact=False)).to_be_visible()
+            page.get_by_role("button", name="Show Chromium").click()
+            self.assertTrue(page.request.post("/test/scrape/signed-in").ok)
+            expect(page.get_by_role("status").filter(has_text="Scraping Oracle transactions")).to_be_visible()
+            expect(page.get_by_role("button", name="Show Chromium")).to_be_hidden()
+            self.assertTrue(page.request.post("/test/scrape/complete").ok)
+
+            summary = page.get_by_role("dialog").filter(has_text="Scrape Complete")
+            expect(summary.get_by_text("1 added, 5 no longer available in Oracle", exact=True)).to_be_visible()
+            expect(page.get_by_role("status").filter(has_text="Scraping Oracle transactions")).to_be_hidden()
+            summary.get_by_role("button", name="OK", exact=True).click()
+            expect(_transaction_row(page, "New charge")).to_be_visible()
+            expect(_transaction_row(page, "Delta Trip")).to_be_visible()
+            expect(page.get_by_text("Alpha Cafe", exact=True)).to_have_count(0)
+
+    def test_shift_click_uses_visible_order_and_keeps_other_selections(self):
+        with self._transactions_page() as page:
+            def checkbox(merchant):
+                return _transaction_row(page, merchant).get_by_role("checkbox")
+
+            page.get_by_text("Merchant", exact=True).click()
+            expect(page.get_by_text("Merchant ▲", exact=True)).to_be_visible()
+            checkbox("Alpha Cafe").click()
+            checkbox("Echo Trip").click()
+            checkbox("Bravo Trip").press("Space")
+            expect(page.get_by_text("3 selected", exact=True)).to_be_visible()
+            checkbox("Echo Trip").click(modifiers=["Shift"])
+            expect(page.get_by_text("5 selected", exact=True)).to_be_visible()
+            for merchant in ("Alpha Cafe", "Bravo Trip", "Charlie Shop", "Delta Trip", "Echo Trip"):
+                expect(checkbox(merchant)).to_be_checked()
+            expect(checkbox("Foxtrot Trip")).not_to_be_checked()
+
+            page.get_by_role("button", name="Deselect", exact=True).click()
+            search = page.get_by_placeholder("Search transactions…")
+            search.fill("Trip")
+            expect(page.get_by_text("4 of 6 transactions", exact=True)).to_be_visible()
+            checkbox("Foxtrot Trip").click(modifiers=["Shift"])
+            expect(page.get_by_text("1 selected", exact=True)).to_be_visible()
+            checkbox("Bravo Trip").click(modifiers=["Shift"])
+            expect(page.get_by_text("4 selected", exact=True)).to_be_visible()
+            expect(page.get_by_role("checkbox").first).to_be_checked()
+            search.fill("")
+            expect(checkbox("Charlie Shop")).not_to_be_checked()
+            expect(checkbox("Alpha Cafe")).not_to_be_checked()
+
+            select_all = page.get_by_role("checkbox").first
+            select_all.click()
+            expect(page.get_by_text("6 selected", exact=True)).to_be_visible()
+            select_all.click()
+            expect(page.get_by_text("6 selected", exact=True)).to_have_count(0)
+            expect(checkbox("Bravo Trip")).not_to_be_checked()
+
+    def test_new_report_and_assignment_counts_appear_in_header_without_reload(self):
+        with self._transactions_page() as page:
+            search = page.get_by_placeholder("Search transactions…")
+            search.fill("Trip")
+            expect(page.get_by_text("4 of 6 transactions", exact=True)).to_be_visible()
+            for merchant in ("Delta Trip", "Bravo Trip", "Echo Trip"):
+                _transaction_row(page, merchant).get_by_role("checkbox").click()
+
+            page.locator(".txn-action-bar").get_by_role("combobox").click()
+            page.get_by_role("option", name="+ New Report", exact=True).click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_label("Report name").fill("Q4")
+            dialog.get_by_text("Create", exact=True).click()
+            expect(_transaction_row(page, "Delta Trip").get_by_text("Q4", exact=True)).to_be_visible()
+            expect(search).to_have_value("Trip")
+
+            header = page.locator(".report-header-bar")
+            header.get_by_role("combobox").click()
+            q4 = page.get_by_role("option", name="Q4 (3 items)", exact=True)
+            expect(q4).to_be_visible()
+            expect(page.get_by_role("option", name="Uncategorized (3 items)", exact=True)).to_be_visible()
+            q4.click()
+            expect(page.get_by_text("3 of 6 transactions", exact=True)).to_be_visible()
+            expect(page.get_by_text("Foxtrot Trip", exact=True)).to_have_count(0)
+
+            _transaction_row(page, "Delta Trip").get_by_role("combobox").click()
+            page.get_by_role("option", name="—", exact=True).click()
+            expect(page.get_by_text("2 of 6 transactions", exact=True)).to_be_visible()
+            expect(header.get_by_text("Q4 (2 items)", exact=True)).to_be_visible()
+            header.get_by_role("combobox").click()
+            expect(page.get_by_role("option", name="Uncategorized (4 items)", exact=True)).to_be_visible()

@@ -17,20 +17,21 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 _SERVER = """
 from io import BytesIO
+import json
 import threading
 import time
 import sys
 from pathlib import Path
 import keyring
 from PIL import Image
-vault = {}
+import keychain_credentials as credentials
+vault = {credentials.KEYRING_CREDENTIALS_V1: json.dumps({"openai_api_key": "existing-test-key-1234"})}
 keyring.get_password = lambda service, account: vault.get(account)
 keyring.set_password = lambda service, account, value: vault.update({account: value})
 keyring.delete_password = lambda service, account: vault.pop(account, None)
 import web.env_paths
 web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import web.app as module
-import keychain_credentials as credentials
 import local_qwen
 from browser.scraper import TransactionScraper
 from expense_lines_cache import save_expense_lines_cache
@@ -74,7 +75,7 @@ def rescan(line_ids, on_status=None, *, ai):
     return {"llm_updated": 1}
 def scrape(**kwargs):
     ai_calls.append(["oracle-import"])
-    return {"scraped": 0}
+    return {"scraped": 1, "before": 1, "after": 1, "new": 0, "removed": 0, "ambiguous": 0}
 module.svc.analyze_receipts = analyze
 module.svc.rescan_lines_for_match = rescan
 module.svc.run_scrape = scrape
@@ -99,7 +100,8 @@ def reject():
 def state():
     saved = credentials.get_oracle_credentials()
     return {"username": saved.get("username"), "rotated": saved.get("password") == "rotated-test",
-            "saved": bool(saved.get("password")), "rejected": saved.get("rejected") == "true"}
+            "saved": bool(saved.get("password")), "rejected": saved.get("rejected") == "true",
+            "openai_key_hint": module.svc.get_settings()["openai_key_hint"]}
 @module.ui.page("/test/recovery")
 def recovery_page():
     def launch():
@@ -274,7 +276,10 @@ class OracleSettingsBrowserTests(unittest.TestCase):
 
                         page.goto(base + "/settings")
                         expect(page.get_by_role("button", name="Save Settings", exact=True)).to_have_count(0)
+                        expect(page.get_by_text("Classification", exact=True)).to_have_count(0)
                         expect(ai_card.get_by_text("Default model: gpt-4.1-mini.", exact=False)).to_be_visible()
+                        rich = ai_card.get_by_role("checkbox", name="Generate rich descriptions", exact=True)
+                        expect(rich).not_to_be_checked()
                         expect(ai_card).not_to_contain_text("Gemini")
                         expect(ai_card).not_to_contain_text("Claude")
                         page.set_viewport_size({"width": 1280, "height": 768})
@@ -289,9 +294,34 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(disclosure).to_have_count(0)
 
                         approver.fill("Oracle draft")
+                        model = ai_card.get_by_label("Model", exact=True)
+                        model.fill("Unsaved model")
                         key = ai_card.get_by_label("Replace OpenAI API key", exact=True)
-                        self.assertEqual(key.get_attribute("type"), "password")
-                        key.fill("synthetic-openai-key")
+                        saved_key = ai_card.get_by_text("OpenAI API key saved (...1234)", exact=True)
+                        expect(saved_key).to_be_visible()
+                        expect(key).not_to_be_editable()
+                        key.click()
+                        replace_key = page.get_by_role("dialog", name="Replace OpenAI API key", exact=True)
+                        expect(replace_key.get_by_text("It cannot be recovered", exact=False)).to_be_visible()
+                        replace_key.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(replace_key).to_have_count(0)
+                        expect(saved_key).to_be_visible()
+                        expect(key).not_to_be_editable()
+                        self.assertEqual(page.request.get(base + "/test/state").json()["openai_key_hint"], "...1234")
+
+                        key.press("Enter")
+                        replace_key.get_by_role("button", name="Clear saved key", exact=True).click()
+                        expect(replace_key).to_have_count(0)
+                        expect(saved_key).to_have_count(0)
+                        self.assertEqual(page.request.get(base + "/test/state").json()["openai_key_hint"], "")
+                        new_key = ai_card.get_by_label("OpenAI API key", exact=True)
+                        expect(new_key).to_have_attribute("type", "password")
+                        expect(new_key).to_be_editable()
+                        expect(model).to_have_value("Unsaved model")
+                        expect(approver).to_have_value("Oracle draft")
+
+                        new_key.fill("synthetic-openai-key")
+                        rich.click()
                         save_ai.click()
                         expect(page.get_by_text("Receipt AI settings saved", exact=True)).to_be_visible()
                         expect(ai_card.get_by_text("OpenAI API key saved (...-key)", exact=True)).to_be_visible()
@@ -299,22 +329,27 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         settings_path = Path(temp) / "settings.json"
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["approver"], "Wrong, Manager")
+                        self.assertTrue(settings["generate_rich_descriptions"])
+                        expect(rich).to_be_checked()
                         expect(approver).to_have_value("Oracle draft")
 
-                        model = ai_card.get_by_label("Model", exact=True)
                         model.fill(" synthetic-openai-model ")
+                        rich.click()
                         save_oracle.click()
                         expect(page.get_by_text("Oracle settings saved", exact=True)).to_be_visible()
                         expect(model).to_have_value(" synthetic-openai-model ")
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["approver"], "Oracle draft")
                         self.assertNotEqual(settings.get("openai_model"), "synthetic-openai-model")
+                        self.assertTrue(settings["generate_rich_descriptions"])
+                        expect(rich).not_to_be_checked()
 
                         save_ai.click()
                         expect(model).to_have_value("synthetic-openai-model")
                         page.reload()
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["openai_model"], "synthetic-openai-model")
+                        self.assertFalse(settings["generate_rich_descriptions"])
                         self.assertNotIn("synthetic-openai-key", settings_path.read_text())
                         expect(approver).to_have_value("Oracle draft")
 
@@ -389,15 +424,27 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         scan.click()
                         page.request.post(base + "/test/model-hold")
                         model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
-                        expect(model_warning.get_by_role("status")).to_have_text("Scanning a test receipt with Qwen")
-                        page.keyboard.press("Escape")
-                        expect(model_warning).to_be_visible()
-                        model_warning.get_by_role("button", name="Cancel", exact=True).click()
-                        expect(model_warning.get_by_role("status")).to_contain_text("Stopping Qwen")
-                        self.assertTrue(page.request.get(base + "/test/model-cancelled").json())
-                        expect(model_warning).to_be_visible()
-                        page.request.post(base + "/test/model-release")
                         expect(model_warning).to_have_count(0)
+                        qwen_banner = page.get_by_role("region", name="Local Qwen progress")
+                        progress = qwen_banner.get_by_role("progressbar")
+                        expect(qwen_banner.get_by_role("status")).to_contain_text("Scanning a test receipt with Qwen")
+                        expect(progress).to_be_visible()
+                        self.assertTrue(progress.evaluate("(bar) => bar.matches(':indeterminate')"))
+
+                        page.goto(base + "/settings")
+                        expect(qwen_banner).to_be_visible()
+                        page.get_by_role("button", name="Reset to Defaults").click()
+                        page.get_by_role("button", name="Reset Everything").click()
+                        expect(page.get_by_text("Finish or cancel Qwen before resetting the app.")).to_be_visible()
+
+                        cancel_qwen = qwen_banner.get_by_role("button", name="Cancel", exact=True)
+                        cancel_qwen.click()
+                        expect(qwen_banner.get_by_role("status")).to_contain_text("Stopping Qwen")
+                        expect(cancel_qwen).to_be_disabled()
+                        self.assertTrue(page.request.get(base + "/test/model-cancelled").json())
+                        expect(qwen_banner).to_be_visible()
+                        page.request.post(base + "/test/model-release")
+                        expect(qwen_banner).to_be_hidden()
                         expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis stopped by user")
                         calls.append(["documents", "this device", "Qwen3-VL-2B-Instruct"])
                         calls.append(["qwen-cancelled"])

@@ -19,6 +19,7 @@ from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
 from local_receipts import _merge_pages, analyze_receipts_locally
+from persistence.atomic_json import atomic_write_json
 from web.service import ExpenseService
 
 
@@ -124,6 +125,72 @@ class LocalReceiptTests(unittest.TestCase):
             svc.import_receipt_files([str(source)])
             self.assertIn("Install the Qwen model in Settings", svc.analyze_receipts()["error"])
             self.assertEqual(load_analyses_snapshot(svc.app_dir), [])
+
+    def test_local_matching_enriches_a_receipt_and_categorizes_a_receipt_missing_line(self):
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", side_effect=AssertionError("Must stay on this device"),
+        ):
+            root = Path(temp)
+            source = root / "synthetic.png"
+            Image.new("RGB", (240, 160), "white").save(source)
+            svc = ExpenseService(root / "app")
+            atomic_write_json(svc._settings_path(), {
+                "receipt_mode": "local", "generate_rich_descriptions": True,
+                "portal_expense_types": ["Employee meals", "Parking"],
+            })
+            svc.import_receipt_files([str(source)])
+            with patch("local_receipts.local_reader", return_value=lambda *_: _RECEIPT):
+                svc.analyze_receipts()
+
+            line = {
+                "line_id": "meal", "merchant_name": "Sample Cafe", "transaction_date": "2026-03-19",
+                "amount": "18.50", "currency": "USD",
+            }
+            save_expense_lines_cache(svc.app_dir, [
+                line, {**line, "line_id": "parking", "merchant_name": "Airport Parking"},
+            ])
+            svc.mark_receipt_missing("parking")
+
+            def local_reader(_app_dir, *, prompt, schema):
+                self.assertIn("Employee meals", prompt)
+
+                def infer(picture, _cancelled):
+                    if picture is None:
+                        self.assertNotIn("description", schema["properties"])
+                        self.assertIn("Airport Parking", prompt)
+                        return {"expense_type": "Parking"}
+                    self.assertTrue(picture.is_file())
+                    self.assertIn("city or county", prompt)
+                    return {"expense_type": "Employee meals", "description": "Dinner at Sample Cafe in Munich"}
+
+                return infer
+
+            with patch("local_receipts.local_reader", side_effect=local_reader):
+                svc.run_full_matching_pipeline()
+            matches = load_receipt_line_matches(svc.app_dir)
+            self.assertEqual(matches["meal"]["suggested_expense_type"], "Employee meals")
+            self.assertEqual(matches["meal"]["rich_description"], "Dinner at Sample Cafe in Munich")
+            self.assertEqual(matches["parking"]["suggested_expense_type"], "Parking")
+            self.assertIsNone(matches["parking"]["best_receipt"])
+            self.assertNotIn("rich_description", matches["parking"])
+
+    def test_text_only_inference_uses_the_offline_runtime_chat(self):
+        schema = {"type": "object", "properties": {"expense_type": {"type": "string"}}}
+        with tempfile.TemporaryDirectory() as temp, patch("local_qwen.subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.communicate.return_value = (
+                'Starting chat\n> Categorize this charge\n\n{"expense_type":"Parking"}/\b/exit\n\n> ', "",
+            )
+            process.poll.return_value = process.returncode = 0
+            self.assertEqual(
+                _read_image(Path(temp), None, lambda: False, prompt="Categorize\nthis charge", schema=schema),
+                {"expense_type": "Parking"},
+            )
+            args = popen.call_args.args[0]
+            self.assertIn("--offline", args)
+            self.assertNotIn("--image", args)
+            self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+            process.communicate.assert_called_once_with(input="Categorize this charge\n/exit\n", timeout=0.25)
 
     def test_cancelled_scan_preserves_completed_receipts_but_not_partial_ones(self):
         with tempfile.TemporaryDirectory() as temp:

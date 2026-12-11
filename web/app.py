@@ -18,16 +18,22 @@ import urllib.parse
 import webbrowser
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from datetime import datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
+from html import escape
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from nicegui import app, events, run, ui
+from PIL import Image
 
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
+from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LocalScanCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
+from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
 from web.env_paths import user_data_dir
 
 
@@ -57,7 +63,6 @@ else:
         pass
 
 from web.service import ExpenseService, ExpenseReportGroup, MatchReviewItem, ReceiptDoc, ReportReadiness, TransactionRow
-from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
 from web.activity_log import activity_log
 from web.manual_expenses import ManualExpenseStore
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
@@ -158,6 +163,10 @@ async def _receipt_ai_privacy_dialog(
                 "which receipt goes with each transaction. Matching does not send files or their paths."
             )
             ui.label(
+                "For a matched receipt, OpenAI uses extracted purchase details and the available Oracle "
+                "expense types to suggest a category and, if enabled, a short description."
+            )
+            ui.label(
                 "Do not use OpenAI mode for receipts or transactions that contain confidential or "
                 "proprietary company information, details of confidential purchases, or other sensitive data. "
                 "Only continue if your organization allows you to share the data with OpenAI."
@@ -180,18 +189,13 @@ async def _receipt_ai_privacy_dialog(
         dialog.delete()
 
 
-def _run_local_model(
+async def _run_local_model(
     task_name: str, action: str, fn: Callable[[Callable[[str], None], Callable[[], bool]], Any], *,
-    details: str = "", on_started: Callable[[], None] | None = None,
+    details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
     on_done: Callable[[Any], None] | None = None,
-    on_finished: Callable[[], None] | None = None,
 ) -> None:
     title = "Local model (BETA): performance and battery"
-    cancelled = threading.Event()
-    worker = None
-    result = None
-    latest_status = ""
-    with ui.context.client, ui.dialog().props(f'persistent aria-label="{title}"') as dialog, ui.card().classes(
+    with ui.dialog().props(f'persistent aria-label="{title}"') as dialog, ui.card().classes(
         "w-full max-w-lg gap-4 rounded-xl p-6"
     ):
         ui.label(title).classes("text-lg font-bold").style("color:var(--text-primary)")
@@ -206,78 +210,23 @@ def _run_local_model(
         ).classes("text-sm font-semibold")
         if details:
             ui.label(details).classes("text-sm").style("color:var(--text-muted)")
-        status = ui.label("").classes("text-sm font-semibold").props('role=status aria-live="polite"')
-
-        def finish():
-            dialog.delete()
-
-        def cancel():
-            if worker is None:
-                finish()
-                return
-            if not worker.is_alive():
-                return
-            cancelled.set()
-            status.set_text("Stopping Qwen and freeing resources...")
-            stop_button.disable()
-
-        def poll():
-            if worker is None:
-                return
-            if worker.is_alive():
-                if cancelled.is_set():
-                    status.set_text("Stopping Qwen and freeing resources...")
-                    stop_button.disable()
-                else:
-                    state = activity_log.get_state()
-                    status.set_text(state["progress_label"] or latest_status or "Qwen is running on this computer.")
-                return
-            timer.deactivate()
-            try:
-                if cancelled.is_set():
-                    ui.notify("Local model stopped.", type="info")
-                elif isinstance(result, dict) and result.get("error"):
-                    ui.notify(result["error"], type="negative", timeout=8000)
-                elif on_done and result is not None:
-                    on_done(result)
-            finally:
-                finish()
-                if on_finished:
-                    on_finished()
-
-        def start():
-            nonlocal worker
-            if worker is not None:
-                return
-
-            def work(on_status):
-                nonlocal latest_status, result
-
-                def progress(message):
-                    nonlocal latest_status
-                    latest_status = message
-                    on_status(message)
-
-                result = fn(progress, cancelled.is_set)
-                return result
-
-            worker = _run_background(task_name, work, "", cancel_event=cancelled)
-            if worker is None:
-                finish()
-                return
-            continue_button.set_visibility(False)
-            status.set_text("Qwen is running on this computer.")
-            if on_started:
-                on_started()
-            timer.activate()
-
         with ui.row().classes("w-full justify-end gap-2"):
-            stop_button = ui.button("Cancel", on_click=cancel).props("flat no-caps autofocus")
-            continue_button = ui.button("Continue with Qwen", on_click=start).props(
+            ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
+            ui.button("Continue with Qwen", on_click=lambda: dialog.submit(True)).props(
                 "no-caps unelevated color=primary"
             ).classes("action-btn")
-        timer = ui.timer(0.2, poll, active=False)
-    dialog.open()
+    try:
+        confirmed = (await dialog) is True
+    finally:
+        dialog.delete()
+    if confirmed:
+        cancelled = threading.Event()
+        worker = _run_background(
+            task_name, lambda on_status: fn(on_status, cancelled.is_set), "",
+            on_done=on_done, target=target, cancel_event=cancelled,
+        )
+        if worker and on_started:
+            on_started()
 
 
 async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
@@ -337,7 +286,8 @@ def _ensure_update_check() -> None:
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
 _oracle_pause: tuple[str, str, Future[bool]] | None = None
-
+_documents_mutation_lock = asyncio.Lock()
+_RECEIPT_SCAN_TASKS = ("Receipt Analysis", "Receipt Rescan", "Scan & Match")
 
 _STALE_TASK_TIMEOUT_S = 90
 
@@ -349,11 +299,19 @@ def _is_task_running(task_name: str) -> bool:
         return bool(t and t.get("running"))
 
 
+def _activity_target(page: str, report_id: str = "", **item: str) -> str:
+    params = urllib.parse.urlencode({k: v for k, v in {"report": report_id, **item}.items() if v})
+    return f"{page}?{params}" if params else page
+
+
 def _run_background(
     task_name: str, fn, on_done_msg: str, on_done: Callable | None = None, *, oracle: bool = False,
-    cancel_event: threading.Event | None = None,
+    target: str = "", cancel_event: threading.Event | None = None, browser_window: BrowserWindow | None = None,
 ) -> threading.Thread | None:
     """Run fn in a background thread, tracking status."""
+    if task_name in _RECEIPT_SCAN_TASKS and _documents_mutation_lock.locked():
+        ui.notify("Wait for the current document update to finish before scanning receipts.", type="warning")
+        return None
     with _task_lock:
         if any(
             task.get("running") and (oracle or task.get("oracle") or cancel_event is not None or task.get("local_model"))
@@ -373,9 +331,11 @@ def _run_background(
             )
 
     status_lines: list[str] = []
-    client = ui.context.client if oracle and on_done else None
+    client = ui.context.client if on_done or cancel_event is not None else None
     loop = asyncio.get_running_loop() if client is not None else None
     started_at = time.time()
+    task = {"running": True, "oracle": oracle, "local_model": cancel_event is not None,
+            "status": status_lines, "last_activity": started_at, "browser_window": browser_window}
     log_dir = user_data_dir() / "automation-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -396,11 +356,6 @@ def _run_background(
         lines.extend(status_lines)
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    activity_log.clear_cancel()
-    activity_log.set_active_task(task_name, cancel_event=cancel_event)
-    activity_log.emit("step", f"Starting {task_name}\u2026")
-    activity_log.emit("info", f"Run log: {log_path}")
-
     def _on_status(msg: str):
         status_lines.append(msg)
         activity_log.emit(
@@ -408,8 +363,7 @@ def _run_background(
             msg,
         )
         with _task_lock:
-            task = _running_tasks.get(task_name)
-            if task:
+            if _running_tasks.get(task_name) is task:
                 task["last_activity"] = time.time()
 
     def _on_recovery(step: str, exc: Exception) -> bool:
@@ -435,6 +389,17 @@ def _run_background(
             with _task_lock:
                 _oracle_pause = None
 
+    def _call_on_ui(callback: Callable, *args, **kwargs) -> None:
+        if client is None or loop is None:
+            return
+
+        def invoke() -> None:
+            if client.has_socket_connection:
+                with client:
+                    callback(*args, **kwargs)
+
+        loop.call_soon_threadsafe(invoke)
+
     def _worker():
         try:
             if oracle:
@@ -446,6 +411,8 @@ def _run_background(
                 activity_log.emit("info", f"{task_name} stopped by user")
                 _write_run_log("stopped", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
+                if cancel_event is not None:
+                    _call_on_ui(ui.notify, "Local model stopped.", type="info")
             else:
                 if (cancel_event is not None or _is_llm_task(task_name)) and isinstance(result, dict) and result.get("error"):
                     raise RuntimeError(result["error"])
@@ -453,84 +420,89 @@ def _run_background(
                 activity_log.emit("success", f"{task_name} complete")
                 _write_run_log("complete", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
-            if on_done and client is not None and loop is not None:
-                def complete_in_client() -> None:
-                    if client.has_socket_connection:
-                        with client:
-                            on_done(result)
-
-                if not activity_log.is_cancel_requested():
-                    loop.call_soon_threadsafe(complete_in_client)
-            elif on_done and not activity_log.is_cancel_requested():
-                # Schedule UI callback on the main event loop, not from this thread
-                try:
-                    ui.timer(0.1, lambda: on_done(result), once=True)
-                except Exception:
-                    pass
+                if on_done and not activity_log.is_cancel_requested():
+                    _call_on_ui(on_done, result)
         except (OracleOperationCancelled, LocalScanCancelled):
             status_lines.append("Stopped by user")
             activity_log.emit("info", f"{task_name} cancelled")
             _write_run_log("stopped")
             activity_log.emit("info", f"Saved run log: {log_path}")
+            if cancel_event is not None:
+                _call_on_ui(ui.notify, "Local model stopped.", type="info")
         except Exception as exc:
             status_lines.append(f"Error: {exc}")
             activity_log.emit("error", f"{task_name} failed: {exc}")
             _write_run_log("failed")
             activity_log.emit("info", f"Saved run log: {log_path}")
-            if _is_llm_task(task_name) and _is_llm_connection_error(exc):
+            if cancel_event is not None:
+                _call_on_ui(ui.notify, str(exc), type="negative", timeout=8000)
+            elif _is_llm_task(task_name) and _is_llm_connection_error(exc):
                 try:
                     ui.timer(0.1, lambda e=exc: _open_llm_connection_dialog(str(e)), once=True)
                 except Exception:
                     pass
         finally:
-            activity_log.clear_cancel()
             activity_log.clear_active_task()
             with _task_lock:
-                _running_tasks[task_name] = {"running": False, "status": status_lines}
+                if _running_tasks.get(task_name) is task:
+                    task["running"] = False
 
     with _task_lock:
-        _running_tasks[task_name] = {
-            "running": True, "oracle": oracle, "local_model": cancel_event is not None,
-            "status": status_lines, "last_activity": time.time(),
-        }
-    ui.notify(f"Started {task_name}...", type="info")
+        _running_tasks[task_name] = task
     worker = threading.Thread(target=_worker, daemon=True)
+    activity_log.set_active_task(task_name, target, worker=worker, cancel_event=cancel_event)
+    activity_log.emit("step", f"Starting {task_name}\u2026")
+    activity_log.emit("info", f"Run log: {log_path}")
+    ui.notify(f"Started {task_name}...", type="info")
     worker.start()
     return worker
 
 
 async def _run_receipt_scan(
     task_name: str, action: str, fn: Callable[[ReceiptAIConfig, Callable[[str], None]], dict[str, Any]], *,
-    details: str = "", on_started: Callable[[], None] | None = None,
-    on_finished: Callable[[], None] | None = None,
+    details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
 ) -> None:
     ai = await _confirm_receipt_ai(action, details=details)
     if not ai:
         return
     if ai.mode == "local":
-        _run_local_model(
+        await _run_local_model(
             task_name, action, lambda on_status, _: fn(ai, on_status),
-            details=details, on_started=on_started, on_finished=on_finished,
+            details=details, target=target, on_started=on_started,
         )
     else:
-        worker = _run_background(
-            task_name, lambda on_status: fn(ai, on_status), "",
-            on_done=(lambda _: on_finished()) if on_finished else None,
-        )
+        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target)
         if worker and on_started:
             on_started()
 
 
-async def _start_auto_match():
+async def _run_matching_job(
+    action: str, fn: Callable, success_message: str, *, target: str,
+    on_started: Callable | None = None,
+) -> None:
+    ai = await _confirm_receipt_ai(action)
+    if not ai:
+        return
+    if ai.mode == "local" and (ai.generate_rich_descriptions or svc.get_portal_expense_types()):
+        await _run_local_model(
+            "Matching", action, lambda on_status, _: fn(ai, on_status),
+            target=target, on_started=on_started,
+        )
+    else:
+        worker = _run_background("Matching", lambda on_status: fn(ai, on_status), success_message, target=target)
+        if worker and on_started:
+            on_started()
+
+
+async def _start_auto_match(*, report_id: str = ""):
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
+    target = _activity_target("/matching", report_id)
+
     async def _match():
-        ai = await _confirm_receipt_ai("match receipts")
-        if ai:
-            _run_background(
-                "Matching",
-                lambda on_status: svc.run_full_matching_pipeline(on_status=on_status, ai=ai),
-                "Matching complete",
-            )
+        await _run_matching_job(
+            "match receipts", lambda ai, on_status: svc.run_full_matching_pipeline(on_status=on_status, ai=ai),
+            "Matching complete", target=target,
+        )
 
     unscanned = [r for r in svc.get_receipts() if not r.analyzed]
     if not unscanned:
@@ -563,19 +535,20 @@ async def _start_auto_match():
 
             async def _scan_first():
                 dlg.close()
-
                 def _do_scan(ai, on_status):
                     result = svc.analyze_receipts(on_status=on_status, ai=ai)
                     if result.get("error"):
                         return result
                     if activity_log.is_cancel_requested():
                         return {"cancelled": True}
+                    activity_log.set_progress(None, "Matching transactions")
                     return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
                 await _run_receipt_scan(
                     "Scan & Match",
                     "scan and match receipts",
                     _do_scan,
+                    target=target,
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -720,7 +693,6 @@ _TERMINAL_HTML = """\
       <span id="terminal-badge-text"></span>
       <span class="material-icons terminal-stop-btn" id="terminal-stop-btn"
             title="Stop operation"
-            onclick="event.stopPropagation();fetch('/api/cancel-task',{method:'POST'});this.style.display='none'"
             style="display:none;font-size:16px;cursor:pointer;color:#ef4444;margin-left:6px;vertical-align:middle"
             >stop_circle</span>
     </span>
@@ -762,6 +734,7 @@ _TERMINAL_JS = """\
     document.documentElement.style.setProperty('--terminal-clearance',h+'px');
   }
   updateClearance();
+  wrap.addEventListener('transitionend',updateClearance);
   window.addEventListener('resize',updateClearance);
 
   function atBottom(){
@@ -783,8 +756,26 @@ _TERMINAL_JS = """\
     syncJump();
     setCollapsed(false);
   };
+  var url=new URL(window.location.href);
+  if(url.searchParams.get('terminal')==='open'){
+    window.__termExpand();
+    url.searchParams.delete('terminal');
+    window.history.replaceState(window.history.state,'',url);
+  }
   hdr.addEventListener('click',function(){
     setCollapsed(!wrap.classList.contains('terminal-collapsed'));
+  });
+  document.getElementById('global-activity-open')?.addEventListener('click',function(){
+    emitEvent('open_active_work');
+  });
+  function stopTask(){
+    fetch('/api/cancel-task',{method:'POST'});
+  }
+  document.getElementById('global-activity-stop')?.addEventListener('click',stopTask);
+  document.getElementById('terminal-stop-btn')?.addEventListener('click',function(e){
+    e.stopPropagation();
+    stopTask();
+    this.style.display='none';
   });
 
   // Pause auto-scroll when the user scrolls up; resume when back at the bottom.
@@ -872,7 +863,7 @@ _TERMINAL_JS = """\
 """
 
 
-def _build_terminal():
+def _build_terminal(update_local_banner: Callable[[dict[str, Any], str], None] | None = None):
     """Inject the live terminal panel at the bottom of every page."""
     ui.html(_TERMINAL_HTML)
     ui.run_javascript(_TERMINAL_JS)
@@ -925,22 +916,25 @@ def _build_terminal():
             seen[0] = new_count
 
         active = state.get("active_task", "")
+        local_model = state["local_model"]
+        badge_text = ""
         if active:
-            plabel = state.get("progress_label", "")
-            badge_text = active
-            if plabel:
-                badge_text += f" ({plabel})"
-            elif state.get("progress", 0) > 0:
-                badge_text += f" ({int(state['progress'] * 100)}%)"
+            label = state["progress_label"]
+            details = [label] if label else []
+            if (progress := state["progress"]) is not None:
+                percent = 100 if progress == 1.0 else min(99, round(progress * 100))
+                details.insert(0, f"{percent}%")
+            badge_text = f"{active} ({', '.join(details)})" if details else active
+            show_stop = "none" if local_model and state["cancel_requested"] else "inline"
             js.append(
                 'var b=document.getElementById("terminal-badge");'
                 'if(b)b.classList.add("terminal-badge-active");'
                 f'var bt=document.getElementById("terminal-badge-text");'
                 f'if(bt)bt.textContent={json.dumps(badge_text)};'
                 'var sb=document.getElementById("terminal-stop-btn");'
-                'if(sb)sb.style.display="inline";'
+                f'if(sb)sb.style.display="{show_stop}";'
                 'var ga=document.getElementById("global-activity");'
-                'if(ga)ga.classList.add("ga-on");'
+                f'if(ga)ga.classList.toggle("ga-on",{json.dumps(not local_model)});'
                 'var gat=document.getElementById("global-activity-text");'
                 f'if(gat)gat.textContent={json.dumps(badge_text)};'
             )
@@ -953,6 +947,9 @@ def _build_terminal():
                 'var ga=document.getElementById("global-activity");'
                 'if(ga)ga.classList.remove("ga-on");'
             )
+
+        if update_local_banner:
+            update_local_banner(state, badge_text)
 
         processing = list(state.get("processing_items", set()))
         pjson = json.dumps(processing)
@@ -1035,29 +1032,34 @@ from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 
 
 @app.get("/api/image")
-async def serve_image(path: str) -> Response:
+async def serve_image(path: str, thumbnail: bool = False) -> Response:
     p = Path(path).expanduser()
-    if p.is_file():
-        return FileResponse(str(p))
-    return Response(status_code=404, content="Not found")
+    if not thumbnail or p.suffix.lower() == ".heic":
+        # WebKit can decode HEIC natively, even without a Pillow HEIC decoder.
+        if await run.io_bound(p.is_file):
+            return FileResponse(p)
+        return Response(status_code=404, content="Not found")
+    try:
+        png_bytes = await asyncio.wrap_future(IMAGE_THUMBNAIL_RENDERER.submit(image_thumbnail, p))
+        return Response(content=png_bytes, media_type="image/png")
+    except FileNotFoundError:
+        return Response(status_code=404, content="Not found")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return Response(status_code=422, content="Could not render image thumbnail")
 
 
 @app.get("/api/pdf-thumb")
-async def serve_pdf_thumb(path: str) -> Response:
+async def serve_pdf_thumb(path: str, thumbnail: bool = False) -> Response:
     """Return a PNG thumbnail of the first page of a PDF."""
     p = Path(path).expanduser()
-    if not p.is_file() or p.suffix.lower() != ".pdf":
+    if p.suffix.lower() != ".pdf":
         return Response(status_code=404, content="Not found")
     try:
-        import fitz  # PyMuPDF
-
-        doc = fitz.open(str(p))
-        page = doc[0]
-        pix = page.get_pixmap(dpi=72)
-        png_bytes = pix.tobytes("png")
-        doc.close()
+        png_bytes = await asyncio.wrap_future(PDF_RENDERER.submit(pdf_thumbnail, p, thumbnail))
         return Response(content=png_bytes, media_type="image/png")
-    except Exception:
+    except FileNotFoundError:
+        return Response(status_code=404, content="Not found")
+    except (OSError, RuntimeError, ValueError, IndexError):
         return Response(status_code=500, content="Could not render PDF thumbnail")
 
 
@@ -1081,11 +1083,15 @@ async def api_upload(request: Request, files: list[UploadFile]) -> JSONResponse:
     return JSONResponse({"imported": imported, "count": len(imported)})
 
 
+def _request_task_cancel() -> None:
+    activity_log.request_cancel()
+    activity_log.emit("info", "Stop requested — finishing current item…")
+
+
 @app.post("/api/cancel-task")
 async def api_cancel_task() -> JSONResponse:
     """Request cancellation of the current background task."""
-    activity_log.request_cancel()
-    activity_log.emit("info", "Stop requested — finishing current item…")
+    _request_task_cancel()
     return JSONResponse({"ok": True})
 
 
@@ -1296,6 +1302,41 @@ body.body--dark .q-drawer { background: #0f172a !important; border-right: 1px so
 .receipt-card .remove-doc { opacity: 0; }
 .receipt-card:hover .remove-doc { opacity: 1; color: #94a3b8; }
 .receipt-card:hover .remove-doc:hover { color: #ef4444; background: #fef2f2; }
+.receipt-card .receipt-thumbnail {
+    width: 72px;
+    height: 56px;
+    position: relative;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--border-subtle);
+}
+.receipt-thumbnail img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    visibility: hidden;
+}
+.receipt-thumbnail.preview-ready img { visibility: visible; }
+.receipt-thumbnail.preview-ready .q-icon { visibility: hidden; }
+.receipt-cells { display: contents; }
+.receipt-cells > div { padding: 8px 12px; }
+.receipt-cells > .receipt-name { padding: 8px 16px; overflow: hidden; }
+.receipt-name > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.receipt-cells > .receipt-status { padding: 8px; }
+.receipt-status span.receipt-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 0.7rem;
+    font-weight: 600;
+}
+.receipt-status-badge .material-icons { font-size: 0.85rem; }
+.sortable-header.receipt-sort-active { color: #3b82f6; background: var(--bg-row-selected); }
 
 .match-card {
     background: var(--bg-card);
@@ -1547,28 +1588,6 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
 .empty-state .title { font-size: 1.1rem; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; }
 .empty-state .desc { font-size: 0.9rem; }
 
-.classify-table {
-    background: var(--bg-card);
-    border-radius: 12px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
-    overflow: hidden;
-}
-.classify-header {
-    display: grid;
-    grid-template-columns: 1fr 360px;
-    gap: 0;
-    padding: 8px 16px;
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border-default);
-    font-size: 0.75rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-muted);
-}
-.classify-header span { cursor: pointer; user-select: none; }
-.classify-header span:hover { color: var(--text-body); }
-
 .sortable-header {
     cursor: pointer;
     user-select: none;
@@ -1578,29 +1597,6 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
     transition: color 0.15s, background 0.15s;
 }
 .sortable-header:hover { color: var(--text-body); background: var(--border-default); border-radius: 4px; }
-.classify-row {
-    display: grid;
-    grid-template-columns: 1fr 360px;
-    gap: 0;
-    align-items: center;
-    padding: 4px 16px;
-    border-bottom: 1px solid var(--border-subtle);
-    font-size: 0.84rem;
-    color: var(--text-secondary);
-    transition: background 0.1s;
-}
-.classify-row:last-child { border-bottom: none; }
-.classify-row:hover { background: var(--bg-row-hover); }
-.classify-row .q-field { margin: 0; padding: 0; }
-.classify-row .q-field--dense .q-field__control { min-height: 36px; height: 36px; }
-.classify-row .q-field--dense .q-field__native,
-.classify-row .q-field--dense .q-field__append { min-height: 36px; height: 36px; font-size: 0.84rem; }
-.classify-row .q-field--dense .q-field__label { display: none; }
-.classify-merchant { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.classify-dim { color: var(--text-muted); font-size: 0.8rem; }
-.classify-warn { font-size: 0.72rem; color: #d97706; margin-top: 1px; }
-.classify-search { margin-bottom: 12px; }
-
 .review-progress {
     height: 8px;
     border-radius: 4px;
@@ -1837,15 +1833,23 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
 .global-activity {
     display: none;
     align-items: center;
-    gap: 8px;
     margin-left: 16px;
-    padding: 4px 12px;
     border-radius: 20px;
     background: #eff6ff;
     border: 1px solid #bfdbfe;
     max-width: 360px;
 }
 .global-activity.ga-on { display: inline-flex; }
+.global-activity button {
+    display: inline-flex;
+    align-items: center;
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    cursor: pointer;
+}
+.ga-open { gap: 8px; min-width: 0; padding: 4px 2px 4px 12px; }
+.ga-open:hover .ga-text { text-decoration: underline; }
 .ga-spinner {
     width: 13px; height: 13px;
     border: 2px solid #3b82f6;
@@ -1859,9 +1863,10 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ga-stop {
-    font-size: 16px; color: #ef4444; cursor: pointer; flex-shrink: 0;
+    color: #ef4444; flex-shrink: 0; padding: 4px 12px 4px 6px;
     transition: color 0.15s;
 }
+.ga-stop .material-icons { font-size: 16px; }
 .ga-stop:hover { color: #dc2626; }
 body.body--dark .global-activity { background: #1e293b; border-color: #334155; }
 body.body--dark .ga-text { color: #93c5fd; }
@@ -1967,7 +1972,7 @@ def _open_about_dialog():
                     "Oracle imports and on-device receipt processing do not send data to AI. "
                     "In OpenAI mode, OpenAI receives full "
                     "receipt images or PDFs for scans, extracted receipt and transaction fields for "
-                    "matching, or merchant names and expense-type options for AI suggestions. "
+                    "matching, and the Oracle expense-type options for categorizing charges. "
                     "Do not send confidential or sensitive data. Follow your organization's rules "
                     "about what you may share with OpenAI."
                 )
@@ -2052,7 +2057,21 @@ def _open_about_dialog():
     dlg.open()
 
 
-def shared_header(nav_drawer=None):
+def shared_header(nav_drawer=None, *, report_id: str = "") -> Callable[[dict[str, Any], str], None]:
+    def open_active_work():
+        target = activity_log.get_state()["active_target"]
+        if target and target != _activity_target(ui.context.client.page.path, report_id):
+            ui.navigate.to(target + ("&" if "?" in target else "?") + "terminal=open")
+        else:
+            ui.run_javascript("window.__termExpand?.();")
+
+    def cancel_local_model() -> None:
+        state = activity_log.get_state()
+        if state["local_model"] and not state["cancel_requested"]:
+            _request_task_cancel()
+            cancel_button.disable()
+
+    ui.on("open_active_work", open_active_work)
     with ui.header().classes("items-center px-4 ea-header").style(
         "box-shadow: none"
     ):
@@ -2067,14 +2086,56 @@ def shared_header(nav_drawer=None):
             ).classes("text-lg font-bold tracking-tight header-title app-about-trigger")
             ui.html(
                 '<div id="global-activity" class="global-activity">'
-                '<span class="ga-spinner"></span>'
+                '<button type="button" id="global-activity-open" class="ga-open"'
+                ' title="Go to active work and open Terminal">'
+                '<span class="ga-spinner" aria-hidden="true"></span>'
                 '<span id="global-activity-text" class="ga-text"></span>'
-                '<span class="material-icons ga-stop" title="Stop operation"'
-                " onclick=\"event.stopPropagation();fetch('/api/cancel-task',{method:'POST'})\">"
-                'stop_circle</span>'
+                '</button>'
+                '<button type="button" id="global-activity-stop" class="ga-stop"'
+                ' title="Stop operation" aria-label="Stop operation">'
+                '<span class="material-icons" aria-hidden="true">stop_circle</span></button>'
                 '</div>'
             )
             ui.html(_THEME_SWITCHER_HTML).style("margin-left: auto")
+        with ui.column().classes("w-full gap-2 rounded-lg px-3 py-2").style(
+            "background:rgba(245,158,11,0.12);border:1px solid #d97706;color:var(--text-primary)"
+        ).props('role=region aria-label="Local Qwen progress"') as local_banner:
+            with ui.row().classes("w-full items-center justify-between gap-x-4 gap-y-1"):
+                with ui.column().classes("min-w-0 gap-0").style("flex:1 1 260px"):
+                    ui.label("Local model (BETA)").classes("text-xs font-bold")
+                    local_status = ui.label("").classes("text-sm font-semibold break-words").props("role=status")
+                    ui.label(
+                        "Qwen may slow this computer and drain the battery faster. Receipts stay on this device."
+                    ).classes("text-xs")
+                with ui.row().classes("items-center gap-2"):
+                    ui.button("Open Terminal", on_click=open_active_work).props("flat dense no-caps color=primary")
+                    cancel_button = ui.button("Cancel", on_click=cancel_local_model).props(
+                        "outline dense no-caps color=negative"
+                    )
+            progress_bar = ui.element("progress").classes("w-full").props(
+                'max=100 aria-label="Local model progress"'
+            ).style("height:6px;accent-color:#d97706")
+        local_banner.set_visibility(False)
+
+    def update_local_banner(state: dict[str, Any], badge_text: str) -> None:
+        local_banner.set_visibility(state["local_model"])
+        if not state["local_model"]:
+            return
+        stopping = state["cancel_requested"]
+        cancel_button.set_enabled(not stopping)
+        status = badge_text
+        if stopping:
+            status = "Stopping Qwen and freeing resources..."
+        elif not state["progress_label"] and state["active_status"]:
+            status = f"{badge_text}: {state['active_status']}"
+        local_status.set_text(status)
+        progress = state["progress"]
+        if progress is None:
+            progress_bar.props(remove="value")
+        else:
+            progress_bar.props(f"value={progress * 100:g}")
+
+    return update_local_banner
 
 
 def shared_nav(active: str, report_id: str = ""):
@@ -2124,7 +2185,6 @@ def shared_nav(active: str, report_id: str = ""):
             'SETTINGS</div>'
         )
         settings_items = [
-            ("/classification", "category", "Classification"),
             ("/settings", "settings", "Settings"),
         ]
         for href, icon, label in settings_items:
@@ -2187,27 +2247,31 @@ def _detail_row(label: str, value: str):
             ui.label(value)
 
 
-def report_header_bar(active_page: str, report_id: str = ""):
+def _report_header_options(
+    groups: list[ExpenseReportGroup], total_txns: int,
+) -> dict[str, str]:
+    assigned_count = sum(len(g.line_ids) for g in groups)
+    uncategorized_count = max(0, total_txns - assigned_count)
+    options = {"": "All (no filter)", "__uncategorized__": f"Uncategorized ({uncategorized_count} items)"}
+    for g in sorted(groups, key=lambda g: g.name):
+        options[g.id] = f"{g.name} ({len(g.line_ids)} items)"
+    return options
+
+
+def report_header_bar(active_page: str, report_id: str = "") -> ui.select:
     """Compact report-selector bar with step status indicators.
 
-    Shown on Documents, Transactions, Matching, and Submit pages.
+    Shown on Transactions, Matching, and Submit pages. Returns the selector.
     Navigates to the same page with ?report=<id> on selection change.
     """
     groups = svc.get_expense_report_groups()
-    assigned_count = sum(len(g.line_ids) for g in groups)
-    total_txns = len(svc.get_transactions())
-    uncategorized_count = max(0, total_txns - assigned_count)
-
-    report_options: dict[str, str] = {"": "All (no filter)"}
-    report_options["__uncategorized__"] = f"Uncategorized ({uncategorized_count} items)"
-    for g in sorted(groups, key=lambda g: g.name):
-        report_options[g.id] = f"{g.name} ({len(g.line_ids)} items)"
+    report_options = _report_header_options(groups, len(svc.get_transactions()))
 
     with ui.element("div").classes("report-header-bar"):
         ui.label("Report").style(
             "font-size:0.8rem;font-weight:700;color:var(--text-muted);white-space:nowrap"
         )
-        ui.select(
+        report_select = ui.select(
             options=report_options,
             value=report_id if report_id in report_options else "",
             on_change=lambda e: ui.navigate.to(
@@ -2378,6 +2442,7 @@ def report_header_bar(active_page: str, report_id: str = ""):
                 with ui.element("div").classes(f"report-step-indicator {cls}"):
                     ui.icon(icon_name).style("font-size:0.95rem")
                     ui.label(label)
+    return report_select
 
 
 _REPORT_PAGES = {"Transactions", "Matching", "Submit"}
@@ -2564,20 +2629,20 @@ _THEME_SWITCHER_HTML = """
 """
 
 
-def page_frame(active: str, report_id: str = ""):
+def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
     ui.add_head_html(_GOOGLE_FONTS_HTML)
     ui.add_head_html(f"<style>{CUSTOM_CSS}</style>")
     ui.add_head_html(_receipt_import_html(report_id))
     ui.add_head_html(_DARK_MODE_JS)
     nav_drawer = shared_nav(active, report_id)
-    shared_header(nav_drawer)
-    _build_terminal()
-    if active in _REPORT_PAGES:
-        report_header_bar(active.lower(), report_id)
+    update_local_banner = shared_header(nav_drawer, report_id=report_id)
+    _build_terminal(update_local_banner)
+    report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
     if active not in {"Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     _launch_splash()
+    return report_select
 
 
 def _open_update_check_dialog():
@@ -3202,9 +3267,54 @@ def _receipt_import_html(report_id: str) -> str:
     )
 
 
+def _receipt_activity_key(path: str) -> str:
+    return sha256(os.fsencode(path)).hexdigest()
+
+
+_DOCUMENT_GRID_COLUMNS = "28px 72px 1fr 120px 110px 100px 90px 110px 40px"
+
+# Set src near the viewport rather than relying on WebKit's native lazy loading.
+_DOCUMENT_PREVIEWS_JS = """
+(() => {
+    const list = getHtmlElement(__LIST_ID__);
+    const selector = "img[data-receipt-preview]";
+    const previews = new IntersectionObserver(entries => {
+        for (const {target, isIntersecting} of entries) {
+            if (!isIntersecting || !list.contains(target)) continue;
+            previews.unobserve(target);
+            target.src = target.dataset.receiptPreview;
+        }
+    }, {rootMargin: "480px 0px"});
+
+    function watch(image) {
+        if (!image.hasAttribute("src")) previews.observe(image);
+    }
+    function eachImage(node, callback) {
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (node.matches(selector)) callback(node);
+        node.querySelectorAll(selector).forEach(callback);
+    }
+
+    list.addEventListener("load", ({target}) => {
+        if (target.matches(selector)) target.parentElement.classList.add("preview-ready");
+    }, true);
+    eachImage(list, watch);
+    new MutationObserver(changes => {
+        for (const {addedNodes, removedNodes} of changes) {
+            for (const node of removedNodes) eachImage(node, image => {
+                if (!list.contains(image)) previews.unobserve(image);
+            });
+            for (const node of addedNodes) eachImage(node, watch);
+        }
+    }).observe(list, {childList: true, subtree: true});
+})();
+"""
+
+
 @ui.page("/documents")
-def page_documents(request: Request):
+async def page_documents(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
+    initial_receipt = request.query_params.get("receipt", "")
     page_frame("Documents", report_filter_id)
 
     _doc_actions: dict[str, Callable[[], None]] = {"close": lambda: None}
@@ -3237,66 +3347,75 @@ def page_documents(request: Request):
         header_container = ui.element("div")
         search_container = ui.element("div")
         results_container = ui.element("div")
+        row_slots: dict[str, ui.element] = {}
+        row_signatures: dict[str, tuple] = {}
         row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
-        table_selection_controls: tuple[ui.row, ui.label, ui.element, ui.checkbox] | None = None
+        displayed_paths: list[str] = []
+        shown_detail: ReceiptDoc | int | None = None
+        summary_state = None
+        report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
-        # Page-level timer for live refresh during receipt analysis
-        # (must be outside header_container so it survives re-renders)
-        def _row_sig(r):
-            """Signature of the data a row displays — used to detect real changes."""
+        def _read_document_snapshot() -> tuple[dict[str, ReceiptDoc], dict[str, Decimal | None], bool]:
+            receipts = svc.get_receipts()
+            has_scans = any(r.analyzed for r in receipts)
+            if report_scope is not None:
+                groups = svc.get_grouped_line_ids()
+                assigned = svc.get_receipt_report_assignments() if report_scope else {}
+                receipts = [
+                    r for r in receipts
+                    if assigned.get(r.source_file) == report_scope
+                    or any(groups.get(lid, "") == report_scope for lid in r.matched_line_ids)
+                ]
+            line_ids = {
+                lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
+            }
             return (
-                r.vendor, r.total, r.currency, r.date, r.date_added,
-                round(r.confidence, 4) if r.confidence else 0.0,
-                r.analyzed, r.used, r.matched,
-                len(r.used_by_line_ids), len(r.matched_line_ids), r.rotation,
+                {r.source_file: r for r in receipts},
+                svc.get_usd_transaction_amounts(line_ids, report_id=report_scope),
+                has_scans,
             )
 
-        def _live_update():
-            """Targeted, in-place refresh while analysis runs.
+        initial_snapshot = await run.io_bound(_read_document_snapshot)
+        if initial_snapshot is None:
+            return
+        receipt_snapshot, usd_amounts, has_scans = initial_snapshot
+        refresh_lock = asyncio.Lock()
 
-            Only the rows whose extracted data actually changed are re-rendered,
-            and the detail drawer is left untouched. This avoids the full-screen
-            redraw that destroys input focus and causes the panel to flash.
-            """
-            if not state.get("_analysis_running"):
-                return
-            slots = state.get("_row_slots")
-            if not slots:
+        async def _refresh_documents():
+            nonlocal receipt_snapshot, usd_amounts, has_scans
+            async with refresh_lock:
+                snapshot = await run.io_bound(_read_document_snapshot)
+                if snapshot is None or results_container.is_deleted:
+                    return
+                receipts, amounts, any_scans = snapshot
+                if receipts == receipt_snapshot and amounts == usd_amounts and any_scans == has_scans:
+                    return
+                usd_amounts = amounts
+                has_scans = any_scans
+                # Rescans can reorder the persisted records. Keep the user's unsorted list in place.
+                receipt_snapshot = {
+                    path: receipts[path] for path in receipt_snapshot if path in receipts
+                }
+                receipt_snapshot.update(receipts)
                 _render_documents()
-                return
-            by_path = {r.source_file: r for r in svc.get_receipts()}
-            order = state.get("_rendered_order") or list(slots.keys())
-            # If a rendered receipt disappeared (removed) — safe full re-render.
-            # New files don't appear mid-analysis, so we only guard against removals.
-            if any(p not in by_path for p in slots.keys()):
-                _render_documents()
-                return
-            sigs = state.setdefault("_row_sigs", {})
-            ordered = [by_path[p] for p in order if p in by_path]
-            for r in ordered:
-                new_sig = _row_sig(r)
-                if sigs.get(r.source_file) != new_sig:
-                    slot = slots.get(r.source_file)
-                    if slot is not None:
-                        slot.clear()
-                        with slot:
-                            _render_one_row(r)
-                        sigs[r.source_file] = new_sig
-            # Refresh the summary without disturbing focus.
-            summary_slot = state.get("_summary_slot")
-            if summary_slot is not None:
-                summary_slot.clear()
-                with summary_slot:
-                    _build_summary(
-                        ordered,
-                        state.get("_total_count", len(ordered)),
-                        state.get("search", "").strip().lower(),
-                    )
 
-        def _analysis_poll():
-            _live_update()
+        def _receipt_work_running() -> bool:
+            return any(_is_task_running(name) for name in _RECEIPT_SCAN_TASKS)
 
-        _analysis_refresh_timer = ui.timer(2.0, _analysis_poll, active=False)
+        was_scanning = _receipt_work_running()
+
+        async def _analysis_poll():
+            nonlocal was_scanning
+            scanning = _receipt_work_running()
+            if scanning:
+                was_scanning = True
+                if _is_task_running("Receipt Analysis") or _is_task_running("Scan & Match"):
+                    await _refresh_documents()
+            elif was_scanning:
+                await _refresh_documents()
+                was_scanning = _receipt_work_running()
+
+        ui.timer(2.0, _analysis_poll)
 
         def _doc_toggle_sort(col: str):
             if state["sort_col"] == col:
@@ -3308,7 +3427,7 @@ def page_documents(request: Request):
 
         def _select_doc(source_file: str, shift: bool = False, ctrl: bool = False):
             if shift and state.get("selected_doc"):
-                paths = list(row_selection_controls)
+                paths = displayed_paths
                 anchor = state["selected_doc"]
                 if anchor in paths and source_file in paths:
                     i_a, i_b = paths.index(anchor), paths.index(source_file)
@@ -3346,20 +3465,18 @@ def page_documents(request: Request):
                     row.classes(toggle="receipt-selected")
                 checkbox.set_value(checked)
 
-            if table_selection_controls is not None:
-                bulk_bar, selection_count, table_header, select_all = table_selection_controls
-                selection_count.set_text(f"{len(selected)} selected")
-                bulk_bar.set_visibility(bool(selected))
-                table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
-                select_all.set_value(_select_all_value())
+            selection_count.set_text(f"{len(selected)} selected")
+            bulk_bar.set_visibility(bool(selected))
+            table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
+            select_all.set_value(_select_all_value())
             _sync_doc_detail_drawer()
 
         def _toggle_select_all_docs(e):
             if e.value == _select_all_value():
                 return
             if e.value:
-                state["selected"] = set(row_selection_controls)
-                state["selected_doc"] = next(iter(row_selection_controls), None)
+                state["selected"] = set(displayed_paths)
+                state["selected_doc"] = next(iter(displayed_paths), None)
                 _sync_doc_selection()
             else:
                 _clear_selection()
@@ -3389,23 +3506,32 @@ def page_documents(request: Request):
                 with ui.row().classes("items-center justify-end gap-3"):
                     ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
 
-                    def _do_remove():
-                        svc.remove_receipts(paths)
-                        state["selected"] = set()
+                    async def _do_remove():
+                        async with _documents_mutation_lock:
+                            removed = await run.io_bound(svc.remove_receipts, paths)
+                        if removed is None:
+                            return
+                        state["selected"].difference_update(paths)
                         dlg.close()
                         ui.notify(
                             f"Removed {n} receipt{'s' if n != 1 else ''}",
                             type="positive",
                         )
-                        _render_documents()
+                        await _refresh_documents()
 
                     ui.button(
                         f"Remove {n}", icon="delete_outline", on_click=_do_remove,
                     ).props("color=negative no-caps unelevated").classes("action-btn")
             dlg.open()
 
-        async def _start_rescan(paths: list[str], action: str, *, clear_selection: bool = False):
+        async def _start_rescan(
+            paths: list[str], action: str, *, details: str = "", clear_selection: bool = False,
+        ) -> None:
+            receipt = _receipt_activity_key(paths[0]) if len(paths) == 1 else ""
+
             def on_started():
+                nonlocal was_scanning
+                was_scanning = True
                 if clear_selection:
                     state["selected"].difference_update(paths)
                     _sync_doc_selection()
@@ -3414,9 +3540,30 @@ def page_documents(request: Request):
                 "Receipt Rescan",
                 action,
                 lambda ai, on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
-                details="Rescanning replaces any existing analysis for the selected files." if clear_selection else "",
+                details=details,
+                target=_activity_target("/documents", report_filter_id, receipt=receipt),
                 on_started=on_started,
-                on_finished=_render_documents,
+            )
+
+        async def _start_review():
+            receipts = await run.io_bound(svc.get_receipts)
+            if receipts is None:
+                return
+            cnt = sum(1 for r in receipts if not r.analyzed)
+            if not cnt:
+                ui.notify("All receipts already reviewed", type="info")
+                return
+
+            def on_started():
+                nonlocal was_scanning
+                was_scanning = True
+
+            await _run_receipt_scan(
+                "Receipt Analysis",
+                "scan unreviewed receipts",
+                lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
+                target=_activity_target("/documents", report_filter_id),
+                on_started=on_started,
             )
 
         async def _confirm_rescan_selected():
@@ -3427,6 +3574,7 @@ def page_documents(request: Request):
             await _start_rescan(
                 paths,
                 f"rescan {n} receipt{'s' if n != 1 else ''}",
+                details="Rescanning replaces any existing analysis for the selected files.",
                 clear_selection=True,
             )
 
@@ -3435,13 +3583,16 @@ def page_documents(request: Request):
             _render_documents()
 
         def _make_remove_single(path):
-            def _do():
-                svc.remove_receipts([path])
+            async def _do():
+                async with _documents_mutation_lock:
+                    removed = await run.io_bound(svc.remove_receipts, [path])
+                if removed is None:
+                    return
                 state["selected"].discard(path)
                 if state["selected_doc"] == path:
                     state["selected_doc"] = None
                 ui.notify("Removed receipt", type="positive")
-                _render_documents()
+                await _refresh_documents()
             return _do
 
         def _make_rescan_single(path):
@@ -3465,46 +3616,56 @@ def page_documents(request: Request):
             return _toggle
 
         def _render_one_row(r):
-            """Render a single receipt row (used by full render and live updates)."""
             row_selection_controls[r.source_file] = _receipt_row(
                 r,
                 selected=r.source_file in state["selected"],
                 focused=state["selected_doc"] == r.source_file,
-                on_row_click=lambda doc=r: _select_doc(doc.source_file),
+                on_row_click=lambda path=r.source_file: _select_doc(path),
                 on_remove=_make_remove_single(r.source_file),
                 on_rescan=_make_rescan_single(r.source_file),
                 on_checkbox=_make_toggle_cb(r.source_file),
             )
 
-        def _build_summary(receipts: list[ReceiptDoc], total_count: int, _q: str) -> None:
-            """Render receipt counts and the USD total of their linked transactions."""
+        def _update_summary(receipts: list[ReceiptDoc], total_count: int, searching: bool) -> None:
+            nonlocal summary_state
             filtered_count = len(receipts)
-            with ui.row().classes("items-center gap-4 mb-5"):
+            line_ids = {
+                lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
+            }
+            amounts = [usd_amounts[lid] for lid in line_ids if lid in usd_amounts]
+            total_amt = sum((amount for amount in amounts if amount is not None), Decimal(0))
+            missing_usd = amounts.count(None)
+            filtered_used = sum(1 for r in receipts if r.used)
+            filtered_matched = sum(1 for r in receipts if r.matched and not r.used)
+            filtered_unmatched = sum(1 for r in receipts if r.analyzed and not r.matched and not r.used)
+            filtered_unreviewed = sum(1 for r in receipts if not r.analyzed)
+            summary = (
+                total_count, filtered_count, searching, total_amt, missing_usd,
+                filtered_used, filtered_matched, filtered_unmatched, filtered_unreviewed,
+            )
+            if summary == summary_state:
+                return
+            summary_state = summary
+            summary_slot.clear()
+            with summary_slot, ui.row().classes("items-center gap-4 mb-5"):
                 count_text = (
                     f"{filtered_count} of {total_count} receipt{'s' if total_count != 1 else ''}"
-                    if _q else
+                    if searching else
                     f"{total_count} receipt{'s' if total_count != 1 else ''}"
                 )
                 ui.label(count_text).classes(
                     "text-sm font-semibold text-slate-600"
                 )
-                line_ids = {
-                    lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
-                }
-                report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
-                total_amt, missing_usd = svc.get_usd_transaction_total(line_ids, report_id=report_scope)
                 sign = "-" if total_amt < 0 else ""
                 total_text = f"· USD transaction total: {sign}${abs(total_amt):,.2f}"
                 if missing_usd:
                     total_text += f" ({missing_usd} without USD amounts)"
                 ui.label(total_text).classes("text-sm text-slate-500")
-                filtered_used = sum(1 for r in receipts if r.used)
                 if filtered_used:
                     ui.html(
                         f'<span class="confidence-badge badge-high">'
                         f'{filtered_used} used</span>'
                     )
-                filtered_matched = sum(1 for r in receipts if r.matched and not r.used)
                 if filtered_matched:
                     ui.html(
                         f'<span style="display:inline-flex;align-items:center;gap:4px;'
@@ -3512,13 +3673,11 @@ def page_documents(request: Request):
                         f'color:#1d4ed8;font-size:0.7rem;font-weight:600">'
                         f'{filtered_matched} matched</span>'
                     )
-                filtered_unmatched = sum(1 for r in receipts if r.analyzed and not r.matched and not r.used)
                 if filtered_unmatched:
                     ui.html(
                         f'<span class="confidence-badge badge-unmatched">'
                         f'{filtered_unmatched} unmatched</span>'
                     )
-                filtered_unreviewed = sum(1 for r in receipts if not r.analyzed)
                 if filtered_unreviewed:
                     ui.html(
                         f'<span class="confidence-badge badge-medium">'
@@ -3526,236 +3685,98 @@ def page_documents(request: Request):
                     )
 
         def _render_documents():
-            nonlocal table_selection_controls
-            receipts = svc.get_receipts()
-            if report_filter_id == "__uncategorized__":
-                unassigned_receipts: set[str] = set()
-                for item in svc.get_match_review_queue():
-                    t = item.transaction
-                    if not t.report_id and t.matched_receipt:
-                        unassigned_receipts.add(t.matched_receipt)
-                receipts = [r for r in receipts if r.source_file in unassigned_receipts]
-            elif report_filter_id:
-                report_receipt_paths: set[str] = set()
-                for item in svc.get_match_review_queue():
-                    t = item.transaction
-                    if t.report_id == report_filter_id and t.matched_receipt:
-                        report_receipt_paths.add(t.matched_receipt)
-                # Also include receipts directly assigned to this report
-                assigned = svc.get_receipt_report_assignments()
-                for src, rid in assigned.items():
-                    if rid == report_filter_id:
-                        report_receipt_paths.add(src)
-                receipts = [r for r in receipts if r.source_file in report_receipt_paths]
+            nonlocal displayed_paths
+            receipts = list(receipt_snapshot.values())
+            total_count = len(receipts)
             used_count = sum(1 for r in receipts if r.used)
             unreviewed_count = sum(1 for r in receipts if not r.analyzed)
+            remove_used_button.set_text(f"Remove Used ({used_count})")
+            remove_used_button.set_visibility(bool(used_count))
+            clear_scans_button.set_visibility(has_scans)
+            review_button.set_text(
+                f"Scan Unreviewed ({unreviewed_count})" if unreviewed_count else "Scan Unreviewed"
+            )
+            search_container.set_visibility(bool(total_count))
+            empty_receipts.set_visibility(not total_count)
+            summary_slot.set_visibility(bool(total_count))
+            table_container.set_visibility(bool(total_count))
 
-            header_container.clear()
-            with header_container:
-                # Header row
-                with ui.element("div").classes("page-hero-row"):
-                    with ui.element("div").classes("page-hero-title"):
-                        with ui.column().classes("gap-0"):
-                            ui.html('<div class="section-title">Documents</div>')
-                            ui.html(
-                                '<div class="section-subtitle" style="margin-bottom:0">'
-                                "Imported receipts and their extracted data</div>"
-                            )
-                    with ui.element("div").classes("page-hero-actions"):
-                        if used_count:
-                            ui.button(
-                                f"Remove Used ({used_count})",
-                                icon="delete_sweep",
-                                on_click=lambda: _confirm_remove_used(used_count),
-                            ).props("color=negative no-caps unelevated").classes("action-btn")
+            query = state["search"].strip().lower()
+            if query:
+                def _matches(r: ReceiptDoc) -> bool:
+                    haystack = " ".join([
+                        r.vendor, r.filename, f"{r.currency} {r.total}" if r.total else "",
+                        r.date, r.date_added, "not reviewed" if not r.analyzed else "",
+                        "used" if r.used else "",
+                    ]).lower()
+                    return query in haystack
 
-                        async def _start_review():
-                            cnt = sum(1 for r in svc.get_receipts() if not r.analyzed)
-                            if not cnt:
-                                ui.notify("All receipts already reviewed", type="info")
-                                return
-                            def _on_analysis_started():
-                                state["_analysis_running"] = True
-                                _analysis_refresh_timer.activate()
+                receipts = [r for r in receipts if _matches(r)]
+            if total_count:
+                _update_summary(receipts, total_count, bool(query))
 
-                            def _on_analysis_done():
-                                state["_analysis_running"] = False
-                                _analysis_refresh_timer.deactivate()
-                                _render_documents()
+            sc, sa = state["sort_col"], state["sort_asc"]
+            key_funcs = {
+                "vendor": lambda r: (r.vendor or r.filename).lower(),
+                "amount": lambda r: _safe_amount_float(r.total),
+                "date": lambda r: _parse_date_sort_key(r.date),
+                "added": lambda r: r.date_added,
+                "parse": lambda r: r.confidence,
+                "status": lambda r: r.used,
+            }
+            sort_key = key_funcs.get(sc)
+            if sort_key:
+                receipts.sort(key=sort_key, reverse=not sa)
+            for col, (label, element) in sort_labels.items():
+                element.set_text(f"{label}{_sort_arrow(sc, sa, col)}")
+                element.classes(add="receipt-sort-active" if sc == col else None,
+                                remove="receipt-sort-active" if sc != col else None)
 
-                            await _run_receipt_scan(
-                                "Receipt Analysis",
-                                "scan unreviewed receipts",
-                                lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
-                                on_started=_on_analysis_started,
-                                on_finished=_on_analysis_done,
-                            )
+            order = [r.source_file for r in receipts]
+            visible_paths = set(order)
+            state["selected"].intersection_update(visible_paths)
+            if state["selected_doc"] not in visible_paths:
+                state["selected_doc"] = next((p for p in order if p in state["selected"]), None)
 
-                        ui.button(
-                            f"Scan Unreviewed ({unreviewed_count})" if unreviewed_count else "Scan Unreviewed",
-                            icon="auto_fix_high",
-                            on_click=_start_review,
-                        ).props(
-                            "no-caps unelevated"
-                        ).classes("action-btn").style(
-                            "background:#7c3aed !important;color:white !important"
-                        )
+            for path in row_slots.keys() - visible_paths:
+                row_slots.pop(path).delete()
+                row_signatures.pop(path)
+                row_selection_controls.pop(path)
+            for r in receipts:
+                path = r.source_file
+                signature = (
+                    r.filename, r.vendor, r.total, r.currency, r.date, r.date_added,
+                    r.confidence, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
+                    len(r.used_by_line_ids), len(r.matched_line_ids),
+                )
+                if row_signatures.get(path) == signature:
+                    continue
+                if path not in row_slots:
+                    with rows_container:
+                        row_slots[path] = ui.element("div").style("min-width:740px")
+                    if path in imported_paths:
+                        row_slots[path].classes("receipt-import-highlight")
+                else:
+                    row_slots[path].clear()
+                with row_slots[path]:
+                    _render_one_row(r)
+                row_signatures[path] = signature
+            if order != displayed_paths:
+                for index, path in enumerate(order):
+                    slot = row_slots[path]
+                    if rows_container.default_slot.children[index] is not slot:
+                        slot.move(target_index=index)
+                displayed_paths = order
 
-                        ui.button(
-                            "Add Files",
-                            icon="upload_file",
-                        ).props("color=primary no-caps unelevated").classes("action-btn").on(
-                            "click",
-                            js_handler="() => window.eaReceiptImport.pickFiles()",
-                        )
-
-            results_container.clear()
-            table_selection_controls = None
-            row_selection_controls.clear()
-            state["_row_slots"] = {}
-            state["_row_sigs"] = {}
-            state["_rendered_order"] = []
-
-            if not receipts:
-                search_container.set_visibility(False)
-                with results_container:
-                    _empty_state(
-                        "description",
-                        "No receipts imported",
-                        "Drag receipts here, or use Add Files, to get started.",
-                    )
-                _sync_doc_detail_drawer()
-                return
-
-            search_container.set_visibility(True)
-            total_count = len(receipts)
-
-            with results_container:
-                # Filter by search query
-                _q = state["search"].strip().lower()
-                if _q:
-                    def _matches(r: ReceiptDoc) -> bool:
-                        haystack = " ".join([
-                            r.vendor or "",
-                            r.filename or "",
-                            f"{r.currency} {r.total}" if r.total else "",
-                            r.date or "",
-                            r.date_added or "",
-                            "not reviewed" if not r.analyzed else "",
-                            "used" if r.used else "",
-                        ]).lower()
-                        return _q in haystack
-                    receipts = [r for r in receipts if _matches(r)]
-
-                # Summary strip
-                state["_total_count"] = total_count
-                summary_slot = ui.element("div")
-                state["_summary_slot"] = summary_slot
-                with summary_slot:
-                    _build_summary(receipts, total_count, _q)
-
-                # Prune selection to only include files still in the list
-                valid_files = {r.source_file for r in receipts}
-                state["selected"] = state["selected"] & valid_files
-
-                # Sort receipts
-                col = state["sort_col"]
-                if col:
-                    key_funcs = {
-                        "vendor": lambda r: (r.vendor or r.filename).lower(),
-                        "amount": lambda r: _safe_amount_float(r.total),
-                        "date": lambda r: _parse_date_sort_key(r.date),
-                        "added": lambda r: r.date_added or "",
-                        "parse": lambda r: r.confidence,
-                        "status": lambda r: (1 if r.used else 0),
-                    }
-                    fn = key_funcs.get(col)
-                    if fn:
-                        receipts = sorted(receipts, key=fn, reverse=not state["sort_asc"])
-
-                _DOC_GRID_COLS = "28px 72px 1fr 120px 110px 100px 90px 110px 40px"
-
-                # Full-width list; detail opens in a right drawer
-                with ui.element("div").style("width:100%;min-width:0;overflow-x:auto"):
-
-                    # Bulk action bar
-                    with ui.row().classes("items-center gap-3 px-5 py-2").style(
-                        "background:#eff6ff;border-radius:8px 8px 0 0;border-bottom:1px solid #bfdbfe;"
-                    ) as bulk_bar:
-                        selection_count = ui.label().classes("text-xs font-semibold text-blue-600")
-                        ui.button(
-                            "Delete", icon="delete_outline", on_click=_confirm_remove_selected,
-                        ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
-                        ui.button(
-                            "Rescan", icon="refresh", on_click=_confirm_rescan_selected,
-                        ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
-                        ui.element("div").style("flex:1")
-                        ui.button(
-                            "Clear", icon="close", on_click=_clear_selection,
-                        ).props("no-caps flat size=xs dense").style("font-size:0.7rem;color:#94a3b8")
-
-                    # Table header
-                    sc, sa = state["sort_col"], state["sort_asc"]
-                    with ui.element("div").style(
-                        f"display:grid;grid-template-columns:{_DOC_GRID_COLS};"
-                        "gap:0;padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
-                        "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
-                        "background:var(--bg-surface);border-bottom:2px solid var(--border-default);"
-                        "position:sticky;top:0;z-index:10;min-width:740px;"
-                    ) as table_header:
-                        select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
-                            'dense size=xs aria-label="Select all receipts"'
-                        ).style("margin:0;padding:0;min-height:0")
-                        if not receipts:
-                            select_all.disable()
-
-                        ui.element("div")  # thumbnail column
-                        for col_key, col_label in [
-                            ("vendor", "Vendor / File"), ("amount", "Amount"), ("date", "Date"),
-                            ("added", "Added"), ("parse", "Parse"), ("status", "Status"),
-                        ]:
-                            is_active = sc == col_key
-                            lbl = ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}")
-                            lbl.classes("sortable-header")
-                            lbl.style(
-                                "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;"
-                                "user-select:none;"
-                                + ("color:#3b82f6;background:var(--bg-row-selected);" if is_active else "")
-                            )
-                            lbl.on("click", lambda _, c=col_key: _doc_toggle_sort(c))
-
-                    table_selection_controls = bulk_bar, selection_count, table_header, select_all
-                    if not receipts and _q:
-                        with ui.element("div").style(
-                            "padding:40px 20px;text-align:center;"
-                        ):
-                            ui.icon("search_off").classes("text-4xl text-slate-300 mb-2")
-                            ui.label("No receipts match your search").classes(
-                                "text-sm text-slate-400"
-                            )
-                    else:
-                        # Each row lives in its own stable wrapper so that live
-                        # updates during analysis can refresh a single row in place
-                        # without redrawing (and unfocusing) the whole list.
-                        for r in receipts:
-                            slot = ui.element("div").style("min-width:740px")
-                            if r.source_file in imported_paths:
-                                slot.classes("receipt-import-highlight")
-                            state["_row_slots"][r.source_file] = slot
-                            state["_row_sigs"][r.source_file] = _row_sig(r)
-                            with slot:
-                                _render_one_row(r)
-                        state["_rendered_order"] = [r.source_file for r in receipts]
-
+            select_all.set_enabled(bool(receipts))
+            no_matches.set_visibility(not receipts and bool(total_count))
             _sync_doc_selection()
 
-        def _render_doc_detail_content():
-            multi = len(state["selected"]) > 1
-            if multi:
-                n = len(state["selected"])
+        def _render_doc_detail_content(detail: ReceiptDoc | int):
+            if isinstance(detail, int):
                 with ui.element("div").classes("detail-panel"):
                     with ui.element("div").classes("detail-panel-header"):
-                        ui.label(f"{n} documents selected").classes(
+                        ui.label(f"{detail} documents selected").classes(
                             "text-lg font-bold text-slate-800"
                         )
 
@@ -3784,24 +3805,19 @@ def page_documents(request: Request):
                         ).props("no-caps flat size=sm").classes("text-slate-400")
                 return
 
-            doc_path = state.get("selected_doc")
-            if not doc_path:
-                with ui.element("div").classes("detail-panel"):
-                    with ui.element("div").style(
-                        "padding:60px 24px;text-align:center;color:#94a3b8;"
-                    ):
-                        ui.icon("touch_app").classes("text-4xl mb-3")
-                        ui.label("Select a document").classes(
-                            "text-sm font-semibold text-slate-500 mb-1"
-                        )
-                        ui.label("Click any row to see receipt details").classes("text-xs")
-                return
-
-            doc = svc.get_receipt_by_path(doc_path)
-            if not doc:
-                return
-
+            doc = detail
             raw = doc.raw_analysis or {}
+
+            async def _save_field(field: str, value: str, current: str, label: str):
+                if value == current:
+                    return
+                async with _documents_mutation_lock:
+                    updated = await run.io_bound(svc.update_receipt_fields, doc.source_file, {field: value})
+                if not updated:
+                    ui.notify(f"Could not update {label.lower()} for this receipt.", type="warning")
+                    return
+                ui.notify(f"{label} updated", type="positive")
+                await _refresh_documents()
 
             with ui.element("div").classes("detail-panel"):
                 # Color bar
@@ -3821,14 +3837,11 @@ def page_documents(request: Request):
                         "font-size:0.95rem;"
                     )
 
-                    def _save_vendor(sf=doc.source_file):
-                        new_val = (vendor_input.value or "").strip()
-                        svc.update_receipt_fields(sf, {"vendor": new_val})
-                        ui.notify("Vendor updated", type="positive")
-                        _render_documents()
+                    def _save_vendor():
+                        return _save_field("vendor", (vendor_input.value or "").strip(), doc.vendor, "Vendor")
 
-                    vendor_input.on("blur", lambda _, cb=_save_vendor: cb())
-                    vendor_input.on("keydown.enter", lambda _, cb=_save_vendor: cb())
+                    vendor_input.on("blur", _save_vendor)
+                    vendor_input.on("keydown.enter", _save_vendor)
 
                     with ui.row().classes("items-center gap-3 mt-2 w-full"):
                         if doc.total:
@@ -3843,14 +3856,11 @@ def page_documents(request: Request):
                             "max-width:160px;font-size:0.85rem;"
                         )
 
-                        def _save_date(sf=doc.source_file):
-                            new_val = (date_input.value or "").strip()
-                            svc.update_receipt_fields(sf, {"receipt_date": new_val})
-                            ui.notify("Date updated", type="positive")
-                            _render_documents()
+                        def _save_date():
+                            return _save_field("receipt_date", (date_input.value or "").strip(), doc.date, "Date")
 
-                        date_input.on("blur", lambda _, cb=_save_date: cb())
-                        date_input.on("keydown.enter", lambda _, cb=_save_date: cb())
+                        date_input.on("blur", _save_date)
+                        date_input.on("keydown.enter", _save_date)
 
                     with ui.row().classes("items-center gap-2 mt-3"):
                         if doc.confidence:
@@ -4010,11 +4020,17 @@ def page_documents(request: Request):
                         ).props("no-caps outline size=sm").classes("action-btn")
 
         def _sync_doc_detail_drawer():
+            nonlocal shown_detail
+            selected_count = len(state["selected"])
+            detail = selected_count if selected_count > 1 else receipt_snapshot.get(state["selected_doc"])
+            if detail == shown_detail:
+                return
+            shown_detail = detail
             doc_detail_slot.clear()
-            with doc_detail_slot:
-                _render_doc_detail_content()
-            show = bool(state.get("selected_doc")) or len(state.get("selected", set())) > 1
-            doc_detail_drawer.set_value(show)
+            if detail is not None:
+                with doc_detail_slot:
+                    _render_doc_detail_content(detail)
+            doc_detail_drawer.set_value(detail is not None)
 
         def _on_doc_drawer_value(e):
             if e.value:
@@ -4023,6 +4039,52 @@ def page_documents(request: Request):
                 _clear_selection()
 
         doc_detail_drawer.on_value_change(_on_doc_drawer_value)
+
+        async def _confirm_clear_scan_data():
+            busy_message = "Finish or stop the receipt scan before clearing scan data."
+            if _receipt_work_running():
+                ui.notify(busy_message, type="warning")
+                return
+            with ui.dialog().props('aria-label="Clear receipt scan data"') as dialog, ui.card().classes(
+                "w-full max-w-lg gap-4 rounded-xl p-6"
+            ):
+                ui.label("Clear all receipt scan data?").classes("text-lg font-bold")
+                ui.label(
+                    "This removes extracted receipt details and any edits to them for all receipts, "
+                    "including those hidden by search or report filters. This cannot be undone."
+                ).classes("text-sm")
+                ui.label(
+                    "Receipt files, transaction matches, and report assignments will be kept. "
+                    "Use Scan Unreviewed to scan the receipts again."
+                ).classes("text-sm")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
+                    ui.button("Clear All Scan Data", on_click=lambda: dialog.submit(True)).props(
+                        "no-caps unelevated color=negative"
+                    ).classes("action-btn")
+            try:
+                confirmed = (await dialog) is True
+            finally:
+                dialog.delete()
+            if not confirmed:
+                return
+
+            async with _documents_mutation_lock:
+                if _receipt_work_running():
+                    ui.notify(busy_message, type="warning")
+                    return
+                try:
+                    cleared = await run.io_bound(svc.clear_receipt_analyses)
+                except (OSError, ValueError) as exc:
+                    ui.notify(f"Could not clear receipt scan data: {exc}", type="negative")
+                    return
+            if cleared is None:
+                return
+            if cleared:
+                ui.notify("Cleared all receipt scan data.", type="positive")
+            else:
+                ui.notify("There is no receipt scan data to clear.", type="info")
+            await _refresh_documents()
 
         def _confirm_remove_used(count: int):
             with ui.dialog() as dlg, ui.card().style("min-width:400px;border-radius:16px;padding:28px"):
@@ -4034,20 +4096,47 @@ def page_documents(request: Request):
                 ).classes("text-sm text-slate-600 mb-6")
                 with ui.row().classes("items-center justify-end gap-3"):
                     ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-                    def _do_remove():
-                        removed = svc.remove_used_receipts()
+                    async def _do_remove():
+                        async with _documents_mutation_lock:
+                            removed = await run.io_bound(svc.remove_used_receipts)
+                        if removed is None:
+                            return
                         dlg.close()
                         ui.notify(
                             f"Removed {removed} used receipt{'s' if removed != 1 else ''}",
                             type="positive",
                         )
-                        _render_documents()
+                        await _refresh_documents()
                     ui.button(
                         f"Remove {count}",
                         icon="delete_sweep",
                         on_click=_do_remove,
                     ).props("color=negative no-caps unelevated").classes("action-btn")
             dlg.open()
+
+        with header_container, ui.element("div").classes("page-hero-row"):
+            with ui.element("div").classes("page-hero-title"), ui.column().classes("gap-0"):
+                ui.html('<div class="section-title">Documents</div>')
+                ui.html(
+                    '<div class="section-subtitle" style="margin-bottom:0">'
+                    "Imported receipts and their extracted data</div>"
+                )
+            with ui.element("div").classes("page-hero-actions"):
+                clear_scans_button = ui.button(
+                    "Clear Scan Data", icon="restart_alt", on_click=_confirm_clear_scan_data,
+                ).props("color=negative no-caps outline").classes("action-btn")
+                remove_used_button = ui.button(
+                    "Remove Used", icon="delete_sweep",
+                    on_click=lambda: _confirm_remove_used(sum(r.used for r in receipt_snapshot.values())),
+                ).props("color=negative no-caps unelevated").classes("action-btn")
+                review_button = ui.button(
+                    "Scan Unreviewed", icon="auto_fix_high", on_click=_start_review,
+                ).props("no-caps unelevated").classes("action-btn").style(
+                    "background:#7c3aed !important;color:white !important"
+                )
+                ui.button("Add Files", icon="upload_file").props(
+                    "color=primary no-caps unelevated"
+                ).classes("action-btn").on("click", js_handler="() => window.eaReceiptImport.pickFiles()")
 
         with search_container:
             with ui.element("div").style(
@@ -4057,13 +4146,59 @@ def page_documents(request: Request):
                     placeholder="Search receipts…",
                     value=state["search"],
                 ).props(
-                    'dense outlined clearable'
+                    'dense outlined clearable debounce=120'
                 ).classes("w-full").style(
                     "font-size:0.85rem;"
                 )
                 _search_input.props('prepend-inner-icon="search"')
                 _search_input.on("update:model-value", _on_search)
-        search_container.set_visibility(False)
+
+        with results_container:
+            with ui.element("div") as empty_receipts:
+                _empty_state(
+                    "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
+                )
+            summary_slot = ui.element("div")
+            with ui.element("div").style("width:100%;min-width:0;overflow-x:auto") as table_container:
+                with ui.row().classes("items-center gap-3 px-5 py-2").style(
+                    "background:#eff6ff;border-radius:8px 8px 0 0;border-bottom:1px solid #bfdbfe;"
+                ) as bulk_bar:
+                    selection_count = ui.label().classes("text-xs font-semibold text-blue-600")
+                    ui.button(
+                        "Delete", icon="delete_outline", on_click=_confirm_remove_selected,
+                    ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
+                    ui.button(
+                        "Rescan", icon="refresh", on_click=_confirm_rescan_selected,
+                    ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
+                    ui.element("div").style("flex:1")
+                    ui.button("Clear", icon="close", on_click=_clear_selection).props(
+                        "no-caps flat size=xs dense"
+                    ).style("font-size:0.7rem;color:#94a3b8")
+
+                sort_labels: dict[str, tuple[str, ui.label]] = {}
+                with ui.element("div").style(
+                    f"display:grid;grid-template-columns:{_DOCUMENT_GRID_COLUMNS};"
+                    "gap:0;padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
+                    "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
+                    "background:var(--bg-surface);border-bottom:2px solid var(--border-default);"
+                    "position:sticky;top:0;z-index:10;min-width:740px;"
+                ) as table_header:
+                    select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
+                        'dense size=xs aria-label="Select all receipts"'
+                    ).style("margin:0;padding:0;min-height:0")
+                    ui.element("div")
+                    for col, label in [
+                        ("vendor", "Vendor / File"), ("amount", "Amount"), ("date", "Date"),
+                        ("added", "Added"), ("parse", "Parse"), ("status", "Status"),
+                    ]:
+                        element = ui.label(label).classes("sortable-header").style(
+                            "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;user-select:none;"
+                        ).on("click", lambda _, c=col: _doc_toggle_sort(c))
+                        sort_labels[col] = label, element
+                with ui.element("div").style("padding:40px 20px;text-align:center;") as no_matches:
+                    ui.icon("search_off").classes("text-4xl text-slate-300 mb-2")
+                    ui.label("No receipts match your search").classes("text-sm text-slate-400")
+                rows_container = ui.element("div")
 
         def _reveal_imports(e: events.GenericEventArguments) -> None:
             if not isinstance(e.args, list) or not all(isinstance(path, str) for path in e.args):
@@ -4071,8 +4206,9 @@ def page_documents(request: Request):
                 return
             imported_paths.update(e.args)
             highlighted = []
-            for path, slot in state.get("_row_slots", {}).items():
+            for path in displayed_paths:
                 if path in imported_paths:
+                    slot = row_slots[path]
                     slot.classes("receipt-import-highlight")
                     highlighted.append(slot.id)
             if len(highlighted) < len(imported_paths):
@@ -4085,177 +4221,108 @@ def page_documents(request: Request):
 
         ui.on("receipt_imported", _reveal_imports)
         _render_documents()
+        ui.run_javascript(_DOCUMENT_PREVIEWS_JS.replace("__LIST_ID__", str(rows_container.id)))
+        if initial_receipt:
+            for path in displayed_paths:
+                if _receipt_activity_key(path) == initial_receipt:
+                    row, _ = row_selection_controls[path]
+                    _select_doc(path)
+                    ui.run_javascript(
+                        f"requestAnimationFrame(() => getHtmlElement({row.id})"
+                        '?.scrollIntoView({block: "center", inline: "nearest"}))'
+                    )
+                    break
+            else:
+                ui.notify("The receipt is no longer visible in this view.", type="warning")
         ui.run_javascript("window.eaReceiptImport.reveal()")
 
 
 def _receipt_row(
     r: ReceiptDoc,
-    selected: bool = False,
-    focused: bool = False,
-    on_toggle=None,
-    on_row_click=None,
-    on_click=None,
-    on_remove=None,
-    on_rescan=None,
     *,
-    on_checkbox,
+    selected: bool,
+    focused: bool,
+    on_row_click: Callable[[], None],
+    on_remove: Callable[[], Awaitable[None]],
+    on_rescan: Callable[[], Awaitable[None]],
+    on_checkbox: Callable[[events.ValueChangeEventArguments], None],
 ) -> tuple[ui.element, ui.checkbox]:
-    """Compact horizontal card for one receipt — thumbnail + key data."""
-    if r.used:
-        border_style = "border-left:3px solid #16a34a;"
-    elif r.matched:
-        border_style = "border-left:3px solid #3b82f6;"
-    else:
-        border_style = ""
-    opacity_style = "opacity:0.65;" if r.used else ""
-    checked_cls = " receipt-checked" if selected else ""
-    focus_cls = " receipt-selected" if focused else ""
-    row_click = on_row_click or on_click
-    row_el = ui.element("div").classes(f"receipt-card{checked_cls}{focus_cls}").style(
-        "display:grid;grid-template-columns:28px 72px 1fr 120px 110px 100px 90px 110px 40px;"
-        f"align-items:center;gap:0;padding:0;margin-bottom:8px;cursor:pointer;"
-        f"user-select:none;min-width:740px;{border_style}{opacity_style}"
+    classes = "receipt-card" + (" receipt-checked" if selected else "") + (" receipt-selected" if focused else "")
+    border_style = ("border-left:3px solid #16a34a;opacity:0.65;" if r.used else
+                    "border-left:3px solid #3b82f6;" if r.matched else "")
+    row_el = ui.element("div").classes(classes).style(
+        f"display:grid;grid-template-columns:{_DOCUMENT_GRID_COLUMNS};"
+        "align-items:center;margin-bottom:8px;user-select:none;min-width:740px;"
+        + border_style
     )
     with row_el:
-        # Checkbox
         checkbox = ui.checkbox("", value=selected, on_change=on_checkbox).props(
             "dense size=xs"
         ).style("margin:0 0 0 4px;padding:0;min-height:0")
-        checkbox.on("click.stop", lambda: None)
-        # Right-click context menu
-        with ui.menu().props("context-menu") as ctx_menu:
-            if on_remove:
-                ui.menu_item(
-                    "Remove",
-                    on_click=lambda: (ctx_menu.close(), on_remove()),
-                ).props("dense").style("color:#dc2626")
-            if on_rescan:
-                async def _rescan_from_menu():
-                    ctx_menu.close()
-                    await on_rescan()
+        with ui.menu().props("context-menu") as menu:
+            async def _remove_from_menu():
+                menu.close()
+                await on_remove()
 
-                ui.menu_item(
-                    "Rescan receipt",
-                    on_click=_rescan_from_menu,
-                ).props("dense")
-        # Thumbnail
-        if r.is_image and Path(r.source_file).is_file():
-            rotation = r.rotation * 90
-            style = (
-                "width:72px;height:56px;object-fit:cover;"
-                "border-radius:0;cursor:pointer;"
-            )
-            if rotation:
-                style += f"transform:rotate({rotation}deg);"
-            ui.image(_img_url(r.source_file)).style(style).on(
-                "click", lambda _, cb=row_click: cb() if cb else None,
-            )
-        elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
-            ui.image(_pdf_thumb_url(r.source_file)).style(
-                "width:72px;height:56px;object-fit:cover;"
-                "border-radius:0;cursor:pointer;"
-            ).on(
-                "click", lambda _, cb=row_click: cb() if cb else None,
-            )
-        else:
-            with ui.element("div").style(
-                "width:72px;height:56px;background:var(--border-subtle);"
-                "display:flex;align-items:center;justify-content:center;"
-                "cursor:pointer;"
-            ).on("click", lambda _, cb=row_click: cb() if cb else None):
-                ui.icon("picture_as_pdf").classes("text-xl text-slate-400")
+            async def _rescan_from_menu():
+                menu.close()
+                await on_rescan()
 
-        # Vendor / filename
-        with ui.element("div").style("padding:8px 16px;overflow:hidden;cursor:pointer").on(
-            "click", lambda _, cb=row_click: cb() if cb else None,
-        ):
-            vendor_label = r.vendor or ("Unknown vendor" if r.analyzed else "Not yet reviewed")
-            ui.label(vendor_label).classes(
-                "font-semibold text-sm " + ("text-slate-800" if r.analyzed else "text-slate-400 italic")
-            ).style("white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
-            ui.label(r.filename).classes("text-xs text-slate-400").style(
-                "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
-            )
+            ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
+            ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
-        # Amount
-        with ui.element("div").style("padding:8px 12px"):
-            if r.total:
-                ui.label(f"{r.currency} {r.total}").classes(
-                    "text-sm font-semibold text-slate-800"
-                ).style("font-variant-numeric:tabular-nums")
-            else:
-                ui.label("—").classes("text-sm text-slate-300")
-
-        # Receipt Date
-        with ui.element("div").style("padding:8px 12px"):
-            ui.label(r.date or "—").classes("text-sm text-slate-600")
-
-        # Date Added
-        with ui.element("div").style("padding:8px 12px"):
-            ui.label(r.date_added or "—").classes("text-sm text-slate-500")
-
-        # Parse confidence
-        with ui.element("div").style("padding:8px 12px"):
-            if not r.analyzed:
-                ui.label("—").classes("text-sm text-slate-300")
-            elif r.confidence:
-                level = (
-                    "high" if r.confidence >= 0.85
-                    else ("medium" if r.confidence >= 0.6 else "low")
+        with ui.element("div").classes("receipt-thumbnail").on("click", lambda _: on_row_click()):
+            ui.icon("image" if r.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
+            if r.is_image or Path(r.source_file).suffix.lower() == ".pdf":
+                url = _img_url(r.source_file) if r.is_image else _pdf_thumb_url(r.source_file)
+                thumbnail = ui.element("img").props(
+                    f'data-receipt-preview="{url}&thumbnail=true" decoding=async fetchpriority=low alt=""'
                 )
-                ui.html(_badge_html(level, r.confidence))
-            else:
-                ui.label("—").classes("text-sm text-slate-300")
+                if r.is_image and r.rotation:
+                    thumbnail.style(f"transform:rotate({r.rotation * 90}deg)")
 
-        # Status
-        with ui.element("div").style("padding:8px 8px"):
-            if not r.analyzed:
-                ui.html(
-                    '<span style="display:inline-flex;align-items:center;gap:4px;'
-                    'padding:2px 8px;border-radius:12px;background:#fef3c7;'
-                    'color:#92400e;font-size:0.7rem;font-weight:600">'
-                    '<span class="material-icons" style="font-size:0.85rem">hourglass_empty</span>'
-                    'Not Reviewed</span>'
-                )
-            elif r.used:
-                n = len(r.used_by_line_ids)
-                ui.html(
-                    f'<span style="display:inline-flex;align-items:center;gap:4px;'
-                    f'padding:2px 8px;border-radius:12px;background:#dcfce7;'
-                    f'color:#15803d;font-size:0.7rem;font-weight:600">'
-                    f'<span class="material-icons" style="font-size:0.85rem">check_circle</span>'
-                    f'Used{f" ({n})" if n > 1 else ""}</span>'
-                )
-            elif r.matched:
-                n = len(r.matched_line_ids)
-                ui.html(
-                    f'<span style="display:inline-flex;align-items:center;gap:4px;'
-                    f'padding:2px 8px;border-radius:12px;background:#dbeafe;'
-                    f'color:#1d4ed8;font-size:0.7rem;font-weight:600">'
-                    f'<span class="material-icons" style="font-size:0.85rem">link</span>'
-                    f'Matched{f" ({n})" if n > 1 else ""}</span>'
-                )
-            else:
-                ui.html(
-                    '<span style="display:inline-flex;align-items:center;gap:4px;'
-                    'padding:2px 8px;border-radius:12px;background:var(--badge-unmatched-bg);'
-                    'color:var(--badge-unmatched-color);font-size:0.7rem;font-weight:600">'
-                    '<span class="material-icons" style="font-size:0.85rem">link_off</span>'
-                    'Unmatched</span>'
-                )
-
-        # Remove button (visible on hover via CSS .receipt-card .remove-doc)
-        if on_remove:
-            ui.button(
-                icon="close",
-                on_click=lambda _, cb=on_remove: cb(),
-            ).props("flat dense round size=sm").classes("remove-doc").style(
-                "min-width:0;padding:2px"
-            )
-        else:
-            ui.element("div")
+        ui.html(_receipt_cells_html(r)).classes("receipt-cells").on("click", lambda _: on_row_click())
+        ui.button(icon="close", on_click=on_remove).props(
+            "flat dense round size=sm"
+        ).classes("remove-doc").style("min-width:0;padding:2px")
 
     return row_el, checkbox
+
+
+def _receipt_cells_html(r: ReceiptDoc) -> str:
+    vendor = r.vendor or ("Unknown vendor" if r.analyzed else "Not yet reviewed")
+    vendor_cls = "text-slate-800" if r.analyzed else "text-slate-400 italic"
+    amount = (
+        f'<span class="font-semibold text-slate-800 tabular-nums">{escape(f"{r.currency} {r.total}")}</span>'
+        if r.total else '<span class="text-slate-300">&mdash;</span>'
+    )
+    parse = '<span class="text-sm text-slate-300">&mdash;</span>'
+    if r.analyzed and r.confidence:
+        level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
+        parse = _badge_html(level, r.confidence)
+    if not r.analyzed:
+        status, icon, colors = "Not Reviewed", "hourglass_empty", "background:#fef3c7;color:#92400e"
+    elif r.used:
+        count = len(r.used_by_line_ids)
+        status = f"Used ({count})" if count > 1 else "Used"
+        icon, colors = "check_circle", "background:#dcfce7;color:#15803d"
+    elif r.matched:
+        count = len(r.matched_line_ids)
+        status = f"Matched ({count})" if count > 1 else "Matched"
+        icon, colors = "link", "background:#dbeafe;color:#1d4ed8"
+    else:
+        status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
+    return (
+        '<div class="receipt-name">'
+        f'<div class="font-semibold text-sm {vendor_cls}">{escape(vendor)}</div>'
+        f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
+        f'<div class="text-sm">{amount}</div>'
+        f'<div class="text-sm text-slate-600">{escape(r.date) or "&mdash;"}</div>'
+        f'<div class="text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
+        f'<div>{parse}</div>'
+        f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
+        f'<span class="material-icons">{icon}</span>{status}</span></div>'
+    )
 
 
 _VIEWER_JS = """
@@ -4559,10 +4626,52 @@ def _empty_state(icon: str, title: str, desc: str):
 # Transactions
 # ---------------------------------------------------------------------------
 
+_SCRAPE_TASK = "Scrape Transactions"
+_SCRAPE_OPENING = "Opening Chromium for Oracle"
+_SCRAPE_SIGN_IN = "Waiting for Oracle sign-in"
+_SCRAPE_IMPORTING = "Scraping Oracle transactions"
+_SCRAPE_WINDOW_HELP = "If you can't see the window, select Chrome or Chromium in the Dock or taskbar."
+_SCRAPE_FEEDBACK = {
+    _SCRAPE_OPENING: (
+        "Chromium opens in a separate window and can take a minute to appear. "
+        "A bouncing or flashing icon is normal while it starts. Sign in there when prompted. "
+        + _SCRAPE_WINDOW_HELP
+    ),
+    _SCRAPE_SIGN_IN: (
+        "Sign in to Oracle in Chromium if prompted, including any two-factor verification. "
+        "The scrape continues automatically after sign-in. " + _SCRAPE_WINDOW_HELP
+    ),
+    _SCRAPE_IMPORTING: "You're signed in. Keep Chromium open while the app reads your transactions.",
+}
+
+_SCRAPE_WINDOW_BOUNDS_JS = """() => {
+    const {screenX: appX, screenY: appY, outerWidth: appWidth, outerHeight: appHeight} = window;
+    let {availLeft: x, availTop: y, availWidth: w, availHeight: h} = window.screen;
+    const appFrame = [appX, appY, appWidth, appHeight].every(Number.isFinite) && appWidth > 0 && appHeight > 0;
+    const appCenterX = appX + appWidth / 2;
+    const appCenterY = appY + appHeight / 2;
+    if (![x, y, w, h].every(Number.isFinite) || (appFrame &&
+        (appCenterX < x || appCenterX >= x + w || appCenterY < y || appCenterY >= y + h))) {
+        // Some browsers omit the display origin. Stay within the app window instead.
+        if (!appFrame) { emit(null); return; }
+        [x, y, w, h] = [appX, appY, appWidth, appHeight];
+    }
+    const gap = 12;
+    const width = Math.min(w - gap * 2, 960, Math.max(640, Math.round(w * 0.56)));
+    const height = Math.min(h - gap * 2, 800);
+    if (width < 320 || height < 240) { emit(null); return; }
+    const rightOfApp = appX + appWidth + gap;
+    const leftOfApp = appX - width - gap;
+    const left = appFrame && rightOfApp + width <= x + w - gap ? rightOfApp
+        : appFrame && leftOfApp >= x + gap ? leftOfApp : x + w - width - gap;
+    emit({left: Math.round(left), top: Math.round(y + (h - height) / 2), width, height});
+}"""
+
+
 @ui.page("/transactions")
 def page_transactions(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
-    page_frame("Transactions", report_filter_id)
+    report_select = page_frame("Transactions", report_filter_id)
 
     with ui.element("div").classes("page-container"):
 
@@ -4579,6 +4688,29 @@ def page_transactions(request: Request):
             "search": "",
         }
 
+        def _update_scrape_feedback():
+            activity = activity_log.get_state()
+            active = activity["active_task"] == _SCRAPE_TASK
+            with _task_lock:
+                pause = _oracle_pause
+            paused = pause is not None and pause[0] == _SCRAPE_TASK and not pause[2].done()
+            phase = activity["progress_label"] or _SCRAPE_OPENING
+            scrape_button.set_enabled(not active)
+            scrape_feedback.visible = active and not paused
+            if active and not paused:
+                scrape_title.set_text(phase)
+                scrape_detail.set_text(_SCRAPE_FEEDBACK[phase])
+                show_chromium.visible = phase == _SCRAPE_SIGN_IN
+
+        def _show_scrape_browser():
+            with _task_lock:
+                task = _running_tasks.get(_SCRAPE_TASK, {})
+                window = task.get("browser_window") if task.get("running") else None
+            if isinstance(window, BrowserWindow) and activity_log.get_state()["progress_label"] == _SCRAPE_SIGN_IN:
+                window.focus_requested.set()
+            else:
+                ui.notify("The Oracle sign-in window is no longer waiting for input.", type="info")
+
         # ---- Header with title + scrape button + report management ----
         with ui.element("div").classes("page-hero-row"):
             with ui.element("div").classes("page-hero-title"):
@@ -4589,19 +4721,43 @@ def page_transactions(request: Request):
                         "Scraped from Oracle expense portal — organize into expense reports</div>"
                     )
             with ui.element("div").classes("page-hero-actions column-end is-stack"):
-                async def _start_scrape():
-                    def _run_after_notice():
-                        def _on_scrape_done(result):
-                            if isinstance(result, dict):
-                                scraped = result.get("scraped", 0)
-                                new = result.get("new", 0)
-                                total = result.get("after", scraped)
-                            else:
-                                scraped = int(result) if isinstance(result, (int, float)) else 0
-                                new = scraped
-                                total = scraped
+                async def _start_scrape(e: events.GenericEventArguments):
+                    confirm_legacy_scope = svc.scrape_needs_scope_confirmation()
+                    details = (
+                        f"Chromium can take a minute to open. {_SCRAPE_WINDOW_HELP} "
+                        "A complete scrape removes transactions that are no longer available in Oracle. "
+                        "Receipt files, manual expenses, and report history are kept. "
+                        "This import does not send data to AI. If you later use Receipt AI to match "
+                        "transactions, do not include confidential or proprietary information."
+                    )
+                    if confirm_legacy_scope:
+                        details += (
+                            " Your previous import was not linked to an Oracle account. "
+                            "Continue only if it belongs to the Oracle account and responsibility you will use now."
+                        )
 
-                            with ui.dialog() as done_dlg, ui.card().style(
+                    def _run_after_notice():
+                        window = BrowserWindow(BrowserWindowBounds.from_client(e.args))
+
+                        def _scrape(on_status, on_recovery):
+                            def _status(message: str) -> None:
+                                if message.startswith("[LOGIN_REQUIRED]"):
+                                    activity_log.set_progress(None, _SCRAPE_SIGN_IN)
+                                elif message.startswith("[AUTOMATING]"):
+                                    activity_log.set_progress(None, _SCRAPE_IMPORTING)
+                                on_status(message)
+
+                            activity_log.set_progress(None, _SCRAPE_OPENING)
+                            if window.bounds is None:
+                                on_status("Could not determine the app's display; Chromium will use its default placement.")
+                            return svc.run_scrape(
+                                on_status=_status, on_recovery=on_recovery, browser_window=window,
+                                confirm_legacy_scope=confirm_legacy_scope,
+                            )
+
+                        def _on_scrape_done(result: dict[str, int]):
+                            total, new, removed = result["after"], result["new"], result["removed"]
+                            with ui.dialog().props("persistent") as done_dlg, ui.card().style(
                                 "min-width:380px;max-width:460px;border-radius:14px;padding:24px 28px"
                             ):
                                 with ui.row().classes("items-center gap-3 w-full mb-3"):
@@ -4613,22 +4769,19 @@ def page_transactions(request: Request):
                                 ):
                                     with ui.row().classes("items-center gap-3"):
                                         ui.html(
-                                            f'<span style="font-size:1.8rem;font-weight:700;color:#16a34a">{scraped}</span>'
+                                            f'<span style="font-size:1.8rem;font-weight:700;color:#16a34a">{total}</span>'
                                         )
                                         ui.label(
-                                            f"transaction{'s' if scraped != 1 else ''} scraped from Oracle"
+                                            f"active transaction{'s' if total != 1 else ''}"
                                         ).style("color:#15803d;font-size:0.9rem")
-                                    if new > 0 and new != scraped:
-                                        ui.label(
-                                            f"{new} new transaction{'s' if new != 1 else ''} added"
-                                        ).style("color:#16a34a;font-size:0.82rem;margin-top:4px;font-weight:600")
-                                    elif new == 0 and total > 0:
-                                        ui.label(
-                                            "No new transactions — all were already imported."
-                                        ).style("color:#64748b;font-size:0.82rem;margin-top:4px")
                                     ui.label(
-                                        f"{total} total transaction{'s' if total != 1 else ''} in library"
-                                    ).style("color:#64748b;font-size:0.78rem;margin-top:2px")
+                                        f"{new} added, {removed} no longer available in Oracle"
+                                    ).style("color:#64748b;font-size:0.82rem;margin-top:4px")
+                                    if result["ambiguous"]:
+                                        ui.label(
+                                            "Identical-looking charges could not be linked to their previous entries. "
+                                            "Recheck their receipt matches and report assignments."
+                                        ).classes("text-sm text-amber-700 mt-2")
                                 with ui.row().classes("items-center justify-end gap-2 w-full mt-3"):
                                     def _close_and_reload():
                                         done_dlg.close()
@@ -4638,28 +4791,24 @@ def page_transactions(request: Request):
                                     ).classes("action-btn")
                             done_dlg.open()
 
-                        _run_background(
-                            "Scrape Transactions",
-                            svc.run_scrape,
+                        worker = _run_background(
+                            _SCRAPE_TASK,
+                            _scrape,
                             "Transaction scrape complete.",
                             on_done=_on_scrape_done,
                             oracle=True,
+                            target=_activity_target("/transactions", report_filter_id),
+                            browser_window=window,
                         )
+                        if worker is not None:
+                            _update_scrape_feedback()
 
-                    if await _confirm_oracle_vpn(
-                        "scrape transactions from Oracle",
-                        details=(
-                            "This import does not send data to AI. If you later use Receipt AI to match "
-                            "transactions, do not include confidential or proprietary information."
-                        ),
-                    ):
+                    if await _confirm_oracle_vpn("scrape transactions from Oracle", details=details):
                         _run_after_notice()
 
-                ui.button(
-                    "Scrape Transactions",
-                    icon="cloud_download",
-                    on_click=_start_scrape,
-                ).props("no-caps unelevated color=primary").classes("action-btn")
+                scrape_button = ui.button(_SCRAPE_TASK, icon="cloud_download").props(
+                    "no-caps unelevated color=primary"
+                ).classes("action-btn").on("click", _start_scrape, js_handler=_SCRAPE_WINDOW_BOUNDS_JS)
                 with ui.element("div").style(
                     "border-radius:10px;padding:12px 16px;background:var(--bg-surface);"
                     "border:1px solid var(--border-default);display:flex;align-items:center;gap:10px"
@@ -4673,7 +4822,21 @@ def page_transactions(request: Request):
                             "Turn VPN on before scraping."
                         ).classes("text-xs text-slate-400")
 
-        if not all_txns and not _is_task_running("Scrape Transactions"):
+        with ui.row().classes("w-full items-start gap-3 rounded-xl p-4").style(
+            "background:var(--bg-surface);border:1px solid var(--border-default)"
+        ) as scrape_feedback:
+            ui.spinner(size="sm").classes("mt-1 shrink-0").props("aria-hidden=true")
+            with ui.column().classes("flex-1 gap-2 min-w-0"):
+                with ui.column().classes("gap-1").props('role=status aria-live="polite" aria-atomic=true'):
+                    scrape_title = ui.label("").classes("font-semibold").style("color:var(--text-primary)")
+                    scrape_detail = ui.label("").classes("text-sm").style("color:var(--text-body)")
+                show_chromium = ui.button(
+                    "Show Chromium", icon="open_in_new", on_click=_show_scrape_browser
+                ).props("outline no-caps")
+        _update_scrape_feedback()
+        ui.timer(0.35, _update_scrape_feedback)
+
+        if not all_txns:
             _empty_state(
                 "receipt_long",
                 "No transactions loaded",
@@ -4689,22 +4852,12 @@ def page_transactions(request: Request):
         table_container = ui.element("div")
         action_bar_container = ui.element("div")
 
-        # Poll timer for live refresh during transaction scraping
-        def _scrape_poll():
-            nonlocal all_txns, groups
-            if _is_task_running("Scrape Transactions"):
-                fresh = svc.get_transactions()
-                if len(fresh) != len(all_txns):
-                    all_txns = fresh
-                    groups = svc.get_expense_report_groups()
-                    _render_table()
-
-        _scrape_timer = ui.timer(2.0, _scrape_poll)
-
         def _refresh_all():
             nonlocal all_txns, groups
             all_txns = svc.get_transactions()
             groups = svc.get_expense_report_groups()
+            if report_select is not None:
+                report_select.set_options(_report_header_options(groups, len(all_txns)))
             _clear_selection()
 
         def _filtered_txns() -> list[TransactionRow]:
@@ -5297,7 +5450,7 @@ def page_matching(request: Request):
                 ui.button(
                     "Run Auto-Match",
                     icon="auto_fix_high",
-                    on_click=_start_auto_match,
+                    on_click=lambda: _start_auto_match(report_id=report_filter_id),
                 ).props("no-caps outline size=sm").classes("action-btn")
 
         def _on_match_search(e):
@@ -5358,6 +5511,7 @@ def page_matching(request: Request):
                     round(q.transaction.match_confidence, 4) if q.transaction.match_confidence else 0.0,
                     q.transaction.matched_receipt,
                     q.transaction.expense_type,
+                    q.transaction.rich_description,
                     q.transaction.approved,
                     q.transaction.match_reason,
                     q.receipt.source_file if q.receipt else "",
@@ -5623,20 +5777,25 @@ def page_matching(request: Request):
             _refresh_queue()
             _render_all()
 
+        async def _rescan_matches(line_ids: list[str], action: str):
+            def started():
+                _was_matching[0] = True
+
+            await _run_matching_job(
+                action, lambda ai, on_status: svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai),
+                "Rescan complete",
+                target=_activity_target(
+                    "/matching", report_filter_id, line=line_ids[0] if len(line_ids) == 1 else "",
+                ),
+                on_started=started,
+            )
+
         async def _do_rescan_selected():
             sel = list(state["selected_lids"])
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            ai = await _confirm_receipt_ai("match the selected transactions")
-            if not ai:
-                return
-            _run_background(
-                "Matching",
-                lambda on_status: svc.rescan_lines_for_match(sel, on_status=on_status, ai=ai),
-                "Rescan complete",
-            )
-            _was_matching[0] = True
+            await _rescan_matches(sel, "match the selected transactions")
 
         def _do_remove_from_report():
             sel = list(state["selected_lids"])
@@ -6012,13 +6171,21 @@ def page_matching(request: Request):
                         approval_status = ui.label().classes("text-xs font-semibold").props(
                             'role=status aria-live=polite'
                         )
-                        if t.expense_type:
-                            ui.html(
-                                f'<span class="confidence-badge" style="background:#f0f9ff;color:#0369a1">'
-                                f'{_esc(t.expense_type)}</span>'
-                            )
 
                 with ui.element("div").classes("detail-panel-body"):
+                    if t.expense_type:
+                        ui.label(f"Expense type: {t.expense_type}").classes("text-sm font-semibold text-slate-700 mb-3")
+                    elif item.receipt or "receipt missing" in t.match_reason.lower():
+                        if svc.get_portal_expense_types():
+                            ui.label("No expense type yet. Rescan to retry with the available details.").classes(
+                                "text-xs text-amber-700 mb-3"
+                            )
+                        else:
+                            ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-sm mb-3")
+                    if t.rich_description:
+                        ui.label("Suggested description").classes("text-xs font-semibold text-slate-500")
+                        ui.label(t.rich_description).classes("text-sm text-slate-700 break-words mb-3")
+
                     # Receipt preview
                     if item.receipt:
                         r = item.receipt
@@ -6116,15 +6283,7 @@ def page_matching(request: Request):
                         _open_manual_pick_dialog(lid, all_receipts, _on_picked)
 
                     async def _rescan_single(lid=lid):
-                        ai = await _confirm_receipt_ai("match this transaction")
-                        if not ai:
-                            return
-                        _run_background(
-                            "Matching",
-                            lambda on_status: svc.rescan_lines_for_match([lid], on_status=on_status, ai=ai),
-                            "Rescan complete",
-                        )
-                        _was_matching[0] = True
+                        await _rescan_matches([lid], "match this transaction")
 
                     def _remove_single_from_report(lid=lid):
                         if not report_filter_id:
@@ -6250,11 +6409,10 @@ def page_matching(request: Request):
 
         ui.keyboard(on_key=_on_key)
 
-        _was_matching = [activity_log.get_state().get("active_task") == "Matching"]
+        _was_matching = [_is_task_running("Matching") or _is_task_running("Scan & Match")]
 
         def _check_matching_done():
-            log_state = activity_log.get_state()
-            is_matching = log_state.get("active_task") == "Matching"
+            is_matching = _is_task_running("Matching") or _is_task_running("Scan & Match")
             if _was_matching[0] and not is_matching:
                 _was_matching[0] = False
                 _refresh_queue()
@@ -6308,200 +6466,9 @@ def _open_manual_pick_dialog(line_id: str, receipts: list[ReceiptDoc], on_done):
     dlg.open()
 
 
-# ---------------------------------------------------------------------------
-# Vendor Classification
-# ---------------------------------------------------------------------------
-
 @ui.page("/classification")
 def page_classification():
-    page_frame("Vendor Classification")
-
-    with ui.element("div").classes("page-container"):
-        ui.html('<div class="section-title">Vendor Classification</div>')
-        ui.html(
-            '<div class="section-subtitle">'
-            "Define the Expense Type to use whenever a merchant name matches exactly. "
-            "Use AI pick to choose and save the best dropdown option for a merchant, "
-            "or select an expense type manually."
-            "</div>"
-        )
-
-        vendors = svc.get_vendor_classifications()
-        if not vendors:
-            _empty_state("category", "No vendors", "Load transactions first to populate vendor list.")
-            return
-
-        sort_state = {"col": "merchant_key", "asc": True}
-        search_state = {"term": ""}
-        pending: set[str] = set()
-        bulk_running = False
-
-        def _on_search(e):
-            search_state["term"] = e.value or ""
-            _build_table()
-
-        with ui.row().classes("items-center gap-3 w-full classify-search"):
-            ui.input(
-                placeholder="Search merchants or expense types...",
-                on_change=_on_search,
-            ).props("dense outlined clearable").style("width:100%;max-width:480px")
-            bulk_button = ui.button(
-                "AI pick all", icon="auto_awesome", on_click=lambda: _choose_all_with_ai(),
-            ).props("no-caps unelevated")
-            bulk_button.tooltip(
-                "Choose and save an expense type for every merchant, including existing "
-                "selections and merchants hidden by search."
-            )
-        bulk_progress = ui.label().classes("text-sm text-slate-500 mb-3")
-
-        table_container = ui.element("div")
-        client = ui.context.client
-
-        async def _choose_with_ai(merchant_key: str, *, notify_result: bool = True) -> bool:
-            if merchant_key in pending or (bulk_running and notify_result):
-                return False
-            pending.add(merchant_key)
-            with client:
-                _build_table()
-                try:
-                    choice = await run.io_bound(svc.suggest_vendor_classification, merchant_key)
-                    if choice not in get_expense_type_options():
-                        raise ValueError("Expense type options changed. No expense type was changed; try again.")
-                    svc.set_vendor_classification(merchant_key, choice)
-                    activity_log.emit("success", f"AI pick: {merchant_key} -> {choice}")
-                    if notify_result:
-                        ui.notify(f"AI picked {choice} for {merchant_key}", type="positive")
-                    return True
-                except Exception as exc:
-                    activity_log.emit("error", f"AI pick failed for {merchant_key}: {exc}")
-                    if notify_result:
-                        ui.notify(f"AI pick failed: {exc}", type="negative")
-                        if _is_llm_connection_error(exc):
-                            _open_llm_connection_dialog(str(exc))
-                    return False
-                finally:
-                    pending.discard(merchant_key)
-                    _build_table()
-
-        async def _confirm_ai_pick(merchant_key: str):
-            if await _confirm_vpn(f"pick an expense type for {merchant_key} with OpenAI"):
-                await _choose_with_ai(merchant_key)
-
-        async def _choose_all_with_ai():
-            nonlocal bulk_running
-            if bulk_running or pending:
-                return
-            if not await _confirm_vpn("pick expense types for all merchants with OpenAI"):
-                return
-            if bulk_running or pending:
-                return
-            targets = svc.get_vendor_classifications()
-            bulk_running = True
-            updated = 0
-            failed = 0
-            with client:
-                try:
-                    _build_table()
-                    for index, vendor in enumerate(targets, start=1):
-                        merchant_key = vendor["merchant_key"]
-                        bulk_progress.set_text(
-                            f"AI pick all: {index}/{len(targets)} - {merchant_key}"
-                        )
-                        if await _choose_with_ai(merchant_key, notify_result=False):
-                            updated += 1
-                        else:
-                            failed += 1
-                    summary = (
-                        f"AI pick all: {len(targets)}/{len(targets)} processed; "
-                        f"{updated} updated, {failed} failed."
-                    )
-                    bulk_progress.set_text(summary)
-                    activity_log.emit("warning" if failed else "success", summary)
-                    ui.notify(
-                        summary + (" Failed merchants kept their previous types; see Terminal for details." if failed else ""),
-                        type="warning" if failed else "positive",
-                    )
-                finally:
-                    bulk_running = False
-                    _build_table()
-
-        def _filtered_sorted() -> list[dict[str, str]]:
-            fresh = svc.get_vendor_classifications()
-            term = search_state["term"].lower()
-            if term:
-                fresh = [
-                    v for v in fresh
-                    if term in v["merchant_key"].lower()
-                    or term in v["expense_type"].lower()
-                ]
-            col = sort_state["col"]
-            fresh.sort(key=lambda v: v[col].lower(), reverse=not sort_state["asc"])
-            return fresh
-
-        def _build_table():
-            if bulk_running or pending:
-                bulk_button.disable()
-            else:
-                bulk_button.enable()
-            if bulk_running:
-                bulk_button.props("loading")
-            else:
-                bulk_button.props(remove="loading")
-            table_container.clear()
-            rows = _filtered_sorted()
-            col = sort_state["col"]
-            asc = sort_state["asc"]
-            m_arrow = " \u25b2" if (col == "merchant_key" and asc) else (" \u25bc" if col == "merchant_key" else "")
-            t_arrow = " \u25b2" if (col == "expense_type" and asc) else (" \u25bc" if col == "expense_type" else "")
-
-            with table_container:
-                with ui.element("div").classes("classify-table"):
-                    with ui.element("div").classes("classify-header"):
-                        ui.html(
-                            f'<span id="sort-merchant">Merchant{m_arrow}</span>'
-                        ).on("click", lambda: _toggle_sort("merchant_key"))
-                        ui.html(
-                            f'<span id="sort-type">Expense Type{t_arrow}</span>'
-                        ).on("click", lambda: _toggle_sort("expense_type"))
-
-                    for v in rows:
-                        mk = v["merchant_key"]
-                        current_type = v["expense_type"]
-                        opts = get_expense_type_options()
-                        with ui.element("div").classes("classify-row"):
-                            ui.label(mk).classes("classify-merchant")
-                            with ui.row().classes("items-center no-wrap gap-2").style("min-width:0"):
-                                select = ui.select(
-                                    options=opts,
-                                    value=current_type if current_type in opts else None,
-                                    on_change=lambda e, key=mk: (
-                                        svc.set_vendor_classification(key, e.value),
-                                        ui.notify(f"Set {key} \u2192 {e.value}", type="positive"),
-                                    ),
-                                ).props("dense outlined hide-bottom-space").style("flex:1;min-width:0")
-                                button = ui.button(
-                                    "AI pick", icon="auto_awesome",
-                                    on_click=lambda key=mk: _confirm_ai_pick(key),
-                                ).props("dense flat no-caps").style("flex-shrink:0")
-                                button.tooltip(
-                                    "Send this merchant name and dropdown options to OpenAI, "
-                                    "then save the best expense type."
-                                )
-                                if bulk_running or mk in pending:
-                                    select.disable()
-                                    button.disable()
-                                if mk in pending:
-                                    button.props("loading")
-
-        def _toggle_sort(col: str):
-            if sort_state["col"] == col:
-                sort_state["asc"] = not sort_state["asc"]
-            else:
-                sort_state["col"] = col
-                sort_state["asc"] = True
-            _build_table()
-
-        _build_table()
+    ui.navigate.to("/matching")
 
 
 # ---------------------------------------------------------------------------
@@ -6714,12 +6681,17 @@ def page_submit(request: Request):
                             f"{r.needs_fix} missing-receipt item"
                             f"{'s will' if r.needs_fix != 1 else ' will'} be left out."
                         ).classes("text-xs text-amber-700")
-                    else:
+                    elif r.needs_fix:
                         ui.label(
                             f"{r.needs_fix} transaction{'s' if r.needs_fix != 1 else ''} "
                             f"{'have' if r.needs_fix != 1 else 'has'} no receipt and "
                             f"{'are' if r.needs_fix != 1 else 'is'} not marked as 'receipt missing'. "
                             "Fix matches or mark items as receipt missing before submitting."
+                        ).classes("text-xs text-amber-700")
+                    if r.missing_justification:
+                        ui.label(
+                            f"{r.missing_justification} transaction(s) still need an expense type from matching. "
+                            "Check the receipt details and rerun matching."
                         ).classes("text-xs text-amber-700")
 
                 if r.attention_items:
@@ -6735,13 +6707,13 @@ def page_submit(request: Request):
                         with ui.element("tbody"):
                             for item in r.attention_items:
                                 _curr = item.currency if item.currency and item.currency != "USD" else ""
-                                row = ui.element("tr").style("cursor:pointer")
-                                row.on(
-                                    "click",
-                                    lambda _, gid=g.id, lid=item.line_id: ui.navigate.to(
-                                        _matching_missing_url(gid, lid)
-                                    ),
+                                review_url = (
+                                    f"/matching?report={g.id}&line={item.line_id}"
+                                    if item.line_id in r.missing_justification_line_ids
+                                    else _matching_missing_url(g.id, item.line_id)
                                 )
+                                row = ui.element("tr").style("cursor:pointer")
+                                row.on("click", lambda _, url=review_url: ui.navigate.to(url))
                                 with row:
                                     with ui.element("td"):
                                         ui.label(item.merchant).classes("font-semibold")
@@ -6779,7 +6751,7 @@ def page_submit(request: Request):
                         icon="send",
                         on_click=lambda _, gid=g.id, gname=g.name: _do_submit(gid, gname),
                     ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
-                elif r.total_lines > 0 and not r.ready:
+                elif r.needs_fix:
                     def _mark_all_receipt_missing(report_id=g.id, lids=r.needs_fix_line_ids):
                         for lid in lids:
                             svc.mark_receipt_missing(lid)
@@ -6798,6 +6770,13 @@ def page_submit(request: Request):
                         "Fix Matches",
                         icon="build",
                         on_click=lambda _, gid=g.id: ui.navigate.to(_matching_missing_url(gid)),
+                    ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
+                elif r.missing_justification:
+                    ui.button(
+                        "Review Matching", icon="build",
+                        on_click=lambda _, gid=g.id, lid=r.missing_justification_line_ids[0]: ui.navigate.to(
+                            f"/matching?report={gid}&line={lid}"
+                        ),
                     ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
 
                 ui.button(
@@ -6918,6 +6897,7 @@ def page_submit(request: Request):
                 f"Report '{report_name}' prepared in Oracle. Review and submit it there.",
                 on_done=_submission_done,
                 oracle=True,
+                target=_activity_target("/submit", report_id),
             )
 
         def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
@@ -7083,16 +7063,50 @@ def page_settings():
                 ).classes("text-sm text-slate-600")
                 has_key = current["openai_key_set"]
                 if has_key:
-                    with ui.row().classes("items-center gap-2 text-sm text-green-700"):
+                    with ui.row().classes("items-center gap-2 text-sm text-green-700") as key_status:
                         ui.icon("check_circle").props("aria-hidden=true")
                         ui.label(f"OpenAI API key saved ({current['openai_key_hint']})")
+                    replace_key_input = ui.input(label="Replace OpenAI API key", password=True).classes("w-full").props(
+                        'outlined dense readonly aria-haspopup="dialog" input-class=cursor-pointer'
+                    ).style("pointer-events:auto")
                 key_input = ui.input(
-                    label="Replace OpenAI API key" if has_key else "OpenAI API key",
-                    password=True, password_toggle_button=True,
-                    placeholder="Leave blank to keep saved key" if has_key else "",
+                    label="OpenAI API key", password=True, password_toggle_button=True,
                 ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
                     "pointer-events:auto"
                 )
+                if has_key:
+                    key_input.set_visibility(False)
+                    with ui.dialog().props('aria-label="Replace OpenAI API key"') as clear_dialog, ui.card().classes(
+                        "w-full max-w-md gap-4 rounded-xl p-6"
+                    ):
+                        ui.label("Replace OpenAI API key?").classes("text-lg font-bold")
+                        ui.label(
+                            "Continuing clears the saved OpenAI API key immediately. It cannot be recovered "
+                            "from this app. Enter and save a new key to use OpenAI again."
+                        ).classes("text-sm")
+
+                        def _clear_openai_key():
+                            nonlocal has_key
+                            if not has_key:
+                                return
+                            if error := svc.clear_openai_key():
+                                ui.notify(error, type="negative", timeout=8000)
+                                return
+                            has_key = False
+                            clear_dialog.close()
+                            key_status.delete()
+                            replace_key_input.delete()
+                            key_input.set_visibility(True)
+                            _setup_notice.refresh()
+                            ui.notify("Saved OpenAI API key cleared", type="positive")
+
+                        with ui.row().classes("w-full justify-end gap-2"):
+                            ui.button("Cancel", on_click=clear_dialog.close).props("flat no-caps autofocus")
+                            ui.button("Clear saved key", on_click=_clear_openai_key).props(
+                                "no-caps unelevated color=negative"
+                            )
+
+                    replace_key_input.on("click", clear_dialog.open).on("keydown.enter", clear_dialog.open)
                 ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
                 openai_model_input = ui.input(
                     label="Model", value=current["openai_model"],
@@ -7114,6 +7128,7 @@ def page_settings():
                     "this computer and need no API key. There is no automatic cloud fallback."
                 ).classes("text-sm text-slate-600")
                 supported = local_qwen_supported()
+                setting_up = _is_task_running("Qwen setup")
                 installed = supported and local_qwen_installed(svc.app_dir)
                 install_status = ui.label(
                     ("Local Qwen installed." if installed else "Local Qwen not installed.") if supported
@@ -7123,21 +7138,19 @@ def page_settings():
                     "16 GB of memory recommended (8 GB minimum), plus 1.7 GB of free storage. CPU-only scans may be slow."
                 ).classes("text-xs text-slate-500")
 
-                def _install_model():
-                    def install(on_status, cancel_check):
-                        try:
-                            return install_local_qwen(svc.app_dir, on_status=on_status, cancel_check=cancel_check)
-                        except (OSError, RuntimeError) as exc:
-                            return {"error": str(exc)}
-
+                async def _install_model():
                     def installed_model(seconds: float):
-                        install_status.set_text(f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup.")
-                        install_button.set_text("Repair local Qwen")
+                        if not install_status.is_deleted:
+                            install_status.set_text(f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup.")
+                            install_button.set_text("Repair local Qwen")
 
-                    _run_local_model(
-                        "Qwen setup", "set up and test the local model", install,
+                    await _run_local_model(
+                        "Qwen setup", "set up and test the local model",
+                        lambda on_status, cancel_check: install_local_qwen(
+                            svc.app_dir, on_status=on_status, cancel_check=cancel_check,
+                        ),
                         details=f"Setup may download up to {LOCAL_MODEL_DOWNLOAD_GB:.1f} GB of model weights.",
-                        on_done=installed_model,
+                        target=_activity_target("/settings"), on_done=installed_model,
                     )
 
                 install_button = ui.button(
@@ -7146,6 +7159,23 @@ def page_settings():
                 ).props("outline no-caps")
                 if not supported:
                     install_button.disable()
+                elif setting_up:
+                    def refresh_install_status():
+                        if _is_task_running("Qwen setup"):
+                            return
+                        install_timer.cancel()
+                        if local_qwen_installed(svc.app_dir):
+                            install_status.set_text("Local Qwen installed.")
+                            install_button.set_text("Repair local Qwen")
+
+                    install_timer = ui.timer(0.5, refresh_install_status)
+
+            rich_descriptions = ui.checkbox(
+                "Generate rich descriptions", value=current["generate_rich_descriptions"],
+            )
+            ui.label(
+                "Suggest a receipt-based description under 300 characters for each matched charge."
+            ).classes("text-xs text-slate-500")
 
             def _save_receipt_ai():
                 selected = mode.value
@@ -7157,7 +7187,8 @@ def page_settings():
                     return
                 warnings = svc.save_settings(
                     receipt_mode=selected,
-                    openai_key=(key_input.value or None) if selected == "openai" else None,
+                    generate_rich_descriptions=rich_descriptions.value,
+                    openai_key=(key_input.value or None) if selected == "openai" and not has_key else None,
                     openai_model=openai_model_input.value if selected == "openai" else None,
                 )
                 _notify_save("Receipt AI", warnings)
@@ -7171,7 +7202,6 @@ def page_settings():
                 ui.button("Save Receipt AI Settings", icon="save", on_click=_save_receipt_ai).props(
                     "no-caps unelevated color=primary"
                 ).classes("action-btn")
-            ui.label("Optional expense-type suggestions still require an OpenAI key.").classes("text-xs text-slate-500")
 
         @ui.refreshable
         def _oracle_settings():
@@ -7197,6 +7227,14 @@ def page_settings():
                 placeholder='e.g. "NIC iExpenses" — leave blank for default',
             ).classes("w-full").props('outlined dense clearable')
             nav_label_input.style("pointer-events:auto")
+
+            expense_types_input = ui.textarea(
+                "Oracle expense types", value="\n".join(current["portal_expense_types"]),
+            ).classes("w-full mt-3").props("outlined autogrow")
+            ui.label(
+                "Paste the exact labels from your Oracle Expense Type dropdown, one per line. "
+                "The app also refreshes this list when it reads the dropdown during a report run."
+            ).classes("text-xs text-slate-500")
 
             ui.label(
                 "Optional saved sign-in: stored only in your system keychain, never in settings files. "
@@ -7237,6 +7275,7 @@ def page_settings():
                     oracle_url=oracle_url_input.value,
                     approver=approver_input.value or "",
                     nav_menu_label=nav_label_input.value,
+                    portal_expense_types=(expense_types_input.value or "").splitlines(),
                     oracle_username=oracle_username_input.value or "",
                     oracle_password=oracle_password_input.value or None,
                 )
@@ -7301,6 +7340,9 @@ def page_settings():
 
                         def _do_reset():
                             confirm_dlg.close()
+                            if activity_log.get_state()["local_model"]:
+                                ui.notify("Finish or cancel Qwen before resetting the app.", type="warning")
+                                return
                             try:
                                 svc.reset_all_data()
                             except RuntimeError as exc:

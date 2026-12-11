@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
-from browser.submitter import ReportSubmitter, SubmissionPayload
-from expense_lines_cache import save_expense_lines_cache
+from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
+from expense_lines_cache import (
+    load_receipt_line_matches, save_approved_matches, save_expense_lines_cache, save_receipt_line_matches,
+)
 from web.manual_expenses import ManualExpenseStore
 from web.service import ExpenseService
 
@@ -111,6 +113,19 @@ function save() {
 }
 render();
 </script>
+"""
+
+CARD_FIXTURE = """
+<table>
+<tr><th>Line</th><th>Merchant</th><th>Receipt Date</th><th>Original Amount</th><th>Currency</th>
+<th>Expense Type</th><th>Justification</th></tr>
+<tr><td>1</td><td>Marriott</td><td>12-Jul-2026</td><td>45.50</td><td>EUR</td>
+<td><select><option>Select</option><option>Corporate lodging</option><option>Employee meals</option></select></td>
+<td><textarea maxlength="299"></textarea></td></tr>
+<tr><td>2</td><td>Marriott</td><td>13-Jul-2026</td><td>45.50</td><td>EUR</td>
+<td><select><option>Select</option><option>Corporate lodging</option><option>Employee meals</option></select></td>
+<td><textarea maxlength="40"></textarea></td></tr>
+</table>
 """
 
 
@@ -301,6 +316,43 @@ class ManualEntryBrowserTests(unittest.TestCase):
         self.assertEqual(result["warnings"], [])
         self.assertEqual(len(result["entered"]), 2)
 
+    def card_submitter(self):
+        submitter = ReportSubmitter(on_status=self.status.append)
+        submitter.browser_page = self.page
+        submitter._wait_for_oracle_page_stable = Mock()
+        return submitter
+
+    def test_card_details_follow_exact_transactions_not_merchant_or_row_order(self):
+        self.page.set_content(CARD_FIXTURE)
+        hotel = SubmissionLine(
+            "room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging",
+            description="2-night stay at Marriott in Munich",
+        )
+        dinner = SubmissionLine(
+            "dinner", "Marriott", "2026-07-13", "45.50", "EUR", "Employee meals",
+            description="Dinner with three entrees at the hotel restaurant in Munich",
+        )
+        _, applied = self.card_submitter()._apply_expense_types_step3([dinner, hotel])
+        self.assertEqual(self.page.locator("select").evaluate_all("(els) => els.map(el => el.value)"),
+                         ["Corporate lodging", "Employee meals"])
+        self.assertEqual(applied["room"]["description"], hotel.description)
+        self.assertEqual(applied["dinner"]["description"], "Employee meals")
+        self.assertTrue(any("did not fit" in message for message in self.status))
+        self.page.locator("textarea").nth(1).fill("Existing justification")
+        _, applied = self.card_submitter()._apply_expense_types_step3([dinner, hotel])
+        self.assertEqual(applied["dinner"]["description"], "Existing justification")
+
+    def test_card_details_refuse_ambiguous_rows_and_nonexact_options(self):
+        line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging")
+        self.page.set_content(CARD_FIXTURE.replace("13-Jul-2026", "12-Jul-2026"))
+        with self.assertRaisesRegex(RuntimeError, "Could not uniquely identify"):
+            self.card_submitter()._apply_expense_types_step3([line])
+        self.assertEqual(self.page.locator("select").first.input_value(), "Select")
+        self.page.set_content(CARD_FIXTURE)
+        with self.assertRaisesRegex(RuntimeError, "exact expense type"):
+            self.card_submitter()._apply_expense_types_step3([replace(line, expense_type="Lodging")])
+        self.assertEqual(self.page.locator("select").first.input_value(), "Select")
+
 
 class SubmissionServiceTests(unittest.TestCase):
     def setUp(self):
@@ -311,13 +363,17 @@ class SubmissionServiceTests(unittest.TestCase):
         self.group = self.service.create_expense_report_group("Travel")
         self.service._settings_path().write_text(json.dumps({
             "legacy_url": "https://oracle.example.test", "approver": "Manager",
+            "portal_expense_types": ["Hotel"],
         }))
         save_expense_lines_cache(self.root, [{
-            "line_id": "card-one", "merchant_name": "Hotel", "amount": "25.00",
-            "transaction_date": "2026-07-12", "currency": "USD",
+            "line_id": "p0:r1", "merchant_name": "Hotel", "amount": "25.00",
+            "transaction_date": "2026-07-12", "currency": "USD", "page_index": 2, "row_index": 4,
         }])
-        self.service.assign_transactions_to_report(["card-one"], self.group.id)
-        self.service.mark_receipt_missing("card-one")
+        self.service.assign_transactions_to_report(["p0:r1"], self.group.id)
+        self.service.mark_receipt_missing("p0:r1")
+        matches = load_receipt_line_matches(self.root)
+        matches["p0:r1"]["suggested_expense_type"] = "Hotel"
+        save_receipt_line_matches(self.root, matches)
         self.store = ManualExpenseStore(self.root)
         self.cash = self.store.save(
             kind="cash", transaction_date=CASH.date, description=CASH.description,
@@ -339,16 +395,32 @@ class SubmissionServiceTests(unittest.TestCase):
         self.factory = patch("browser.submitter.ReportSubmitter", return_value=self.submitter)
         self.factory.start()
         self.addCleanup(self.factory.stop)
-        self.classification = patch.object(self.service, "_auto_classify_unclassified")
-        self.classification.start()
-        self.addCleanup(self.classification.stop)
 
     def test_default_does_not_read_drafts_and_card_payload_is_unchanged(self):
         with patch.object(ManualExpenseStore, "list", side_effect=AssertionError("Must not read drafts")):
             self.service.run_submission(self.group.id)
         payload = self.submitter.submit.call_args.args[1]
         self.assertEqual(payload.manual_lines, [])
-        self.assertEqual([r.line_id for r in payload.lines], ["card-one"])
+        self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
+        self.assertEqual(ReportSubmitter._step2_line_locator(payload.lines[0]), (2, 4))
+
+    def test_submission_uses_rich_description_only_if_enabled_for_the_approved_receipt(self):
+        receipt = self.root / "sample.jpg"
+        receipt.write_bytes(b"synthetic receipt")
+        save_receipt_line_matches(self.root, {"p0:r1": {
+            "best_receipt": str(receipt), "confidence": 0.99,
+            "suggested_expense_type": "Hotel", "rich_description": "Hotel stay in Munich",
+        }})
+        save_approved_matches(self.root, {"p0:r1": {"source_file": str(receipt), "approved": True}})
+        self.service.run_submission(self.group.id)
+        line = self.submitter.submit.call_args.args[1].lines[0]
+        self.assertEqual(line.expense_type, "Hotel")
+        self.assertEqual(line.description, "")
+        settings = json.loads(self.service._settings_path().read_text())
+        settings["generate_rich_descriptions"] = True
+        self.service._settings_path().write_text(json.dumps(settings))
+        self.service.run_submission(self.group.id)
+        self.assertEqual(self.submitter.submit.call_args.args[1].lines[0].description, "Hotel stay in Munich")
 
     def test_opt_in_is_independent_and_report_scoped(self):
         for cash, mileage, expected in (
@@ -359,7 +431,7 @@ class SubmissionServiceTests(unittest.TestCase):
                 self.service.run_submission(self.group.id, include_cash=cash, include_mileage=mileage)
                 payload = self.submitter.submit.call_args.args[1]
                 self.assertEqual([r.id for r in payload.manual_lines], expected)
-                self.assertEqual([r.line_id for r in payload.lines], ["card-one"])
+                self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
         self.assertEqual(len(self.store.list()), 3)
         state = self.service._load_submission_state()
         self.assertTrue(state["completed"])

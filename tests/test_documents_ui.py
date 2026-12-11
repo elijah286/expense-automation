@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,7 +32,6 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.service = ExpenseService(self.data_dir)
         for patcher in (
             patch.object(documents, "svc", self.service),
-            patch.object(self.service, "_auto_classify_unclassified", return_value=False),
             patch.object(documents, "page_frame"),
             patch.object(core, "loop", asyncio.get_running_loop()),
             patch.object(ui, "timer"),
@@ -68,11 +68,11 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
             used_only: {"line_id": "used"},
         })
 
-    def render(self, report=""):
+    async def render(self, report=""):
         self.client = Client(ui.page("/documents-test"), request=None)
         self.addCleanup(self.client.delete)
         with self.client:
-            documents.page_documents(Request({"type": "http", "query_string": f"report={report}".encode()}))
+            await documents.page_documents(Request({"type": "http", "query_string": f"report={report}".encode()}))
 
     def labels(self):
         return {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
@@ -85,7 +85,7 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
             search._handle_event({"listener_id": listener.id, "args": query})
 
     async def test_total_uses_each_linked_usd_transaction_once(self):
-        self.render()
+        await self.render()
         self.assertIn("· USD transaction total: $1,022.85", self.labels())
         self.assertFalse(any("Extracted totals:" in text for text in self.labels()))
         self.search("unmatched.png")
@@ -94,12 +94,12 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_total_follows_search_and_report_scope(self):
         report = self.service.create_expense_report_group("Travel")
         self.service.assign_transactions_to_report(["hotel", "cafe", "unlinked"], report.id)
-        self.render(report.id)
+        await self.render(report.id)
         self.assertIn("· USD transaction total: $1,020.55", self.labels())
         self.search("hotel")
         self.assertIn("1 of 2 receipts", self.labels())
         self.assertIn("· USD transaction total: $1,000.30", self.labels())
-        self.render("__uncategorized__")
+        await self.render("__uncategorized__")
         self.assertIn("· USD transaction total: -$0.20", self.labels())
 
     async def test_manually_linked_receipt_counts_before_it_is_scanned(self):
@@ -107,7 +107,7 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         path.touch()
         atomic_write_json(self.data_dir / "state.json", {"receipt_paths": [str(path)]})
         self.service.set_manual_match("unlinked", str(path))
-        self.render()
+        await self.render()
         self.search("manual.png")
         self.assertIn("· USD transaction total: $405.27", self.labels())
 
@@ -116,5 +116,39 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.lines[2].update(amount="NaN")
         self.lines[3].update(amount="10", currency="")
         save_expense_lines_cache(self.data_dir, self.lines)
-        self.render()
+        await self.render()
         self.assertIn("· USD transaction total: $1,000.30 (3 without USD amounts)", self.labels())
+
+    def test_clearing_scans_preserves_files_and_links_after_reopening(self):
+        names = ("hotel.png", "cafe.png", "duplicate.png", "used.png", "unmatched.png", "unscanned.png")
+        paths = {name: str(self.data_dir / name) for name in names}
+        for path in paths.values():
+            Path(path).write_bytes(b"synthetic receipt contents")
+        state_path = self.data_dir / "state.json"
+        report = self.service.create_expense_report_group("Travel")
+        atomic_write_json(state_path, {
+            "receipt_paths": [paths["cafe.png"], paths["unscanned.png"]],
+            "analyses": [{"source_file": paths["cafe.png"], "vendor": "Legacy Cafe"}],
+            "receipt_report_assignments": {paths["cafe.png"]: report.id},
+        })
+
+        self.assertTrue(self.service.clear_receipt_analyses())
+
+        reopened = ExpenseService(self.data_dir)
+        receipts = {r.filename: r for r in reopened.get_receipts()}
+        self.assertEqual(receipts.keys(), paths.keys())
+        self.assertTrue(all(not r.analyzed and not r.raw_analysis and not r.vendor and not r.total
+                            for r in receipts.values()))
+        self.assertEqual(receipts["hotel.png"].matched_line_ids, ["hotel", "refund"])
+        self.assertEqual(receipts["used.png"].used_by_line_ids, ["used"])
+        self.assertEqual(reopened.get_receipt_report_assignments(), {paths["cafe.png"]: report.id})
+        for path in paths.values():
+            self.assertEqual(Path(path).read_bytes(), b"synthetic receipt contents")
+        self.assertNotIn("analyses", json.loads(state_path.read_text(encoding="utf-8")))
+        self.assertFalse(reopened.clear_receipt_analyses())
+
+    def test_clearing_scans_leaves_analyses_intact_if_receipt_state_cannot_be_read(self):
+        (self.data_dir / "state.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            self.service.clear_receipt_analyses()
+        self.assertIn("Tokyo Hotel", {r.vendor for r in self.service.get_receipts()})

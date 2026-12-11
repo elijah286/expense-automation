@@ -74,9 +74,11 @@ def main() -> None:
                 print("Verified bundled llama.cpp, pinned Qwen weights, and first-install scan", flush=True)
                 page.goto(base + "/documents", wait_until="domcontentloaded")
                 scan = page.get_by_role("button", name="Scan Unreviewed (1)", exact=True)
+                progress = page.get_by_role("region", name="Local Qwen progress")
                 scan.click(timeout=30000)
                 expect(warning.get_by_text("scan unreviewed receipts with Qwen", exact=False)).to_be_visible()
                 proceed.click()
+                expect(warning).to_have_count(0)
                 for _ in range(100):
                     workers = [process for process in psutil.process_iter(["name", "exe"])
                                if process.info["name"] == "llama-mtmd-cli.exe" and process.info["exe"]
@@ -86,9 +88,9 @@ def main() -> None:
                     time.sleep(0.1)
                 else:
                     raise RuntimeError("The installed Windows app did not start native inference")
-                expect(warning).to_be_visible()
-                warning.get_by_role("button", name="Cancel", exact=True).click()
-                expect(warning).to_have_count(0, timeout=10000)
+                expect(progress).to_be_visible()
+                progress.get_by_role("button", name="Cancel", exact=True).click()
+                expect(progress).to_be_hidden(timeout=10000)
                 assert not any(worker.is_running() for worker in workers), "Cancellation left inference running"
                 assert not (app_dir / "receipt_analyses_snapshot.json").exists(), "Canceled scan was saved"
                 print("Canceled native inference without leaving a process or partial receipt analysis.", flush=True)
