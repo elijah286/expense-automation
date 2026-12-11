@@ -5517,6 +5517,7 @@ def page_matching(request: Request):
                     q.receipt.source_file if q.receipt else "",
                     q.receipt.vendor if q.receipt else "",
                     q.receipt.filename if q.receipt else "",
+                    tuple(receipt.source_file for receipt in q.alternatives),
                 )
                 for q in queue
             )
@@ -6280,7 +6281,7 @@ def page_matching(request: Request):
                         def _on_picked():
                             _refresh_queue()
                             _render_all()
-                        _open_manual_pick_dialog(lid, all_receipts, _on_picked)
+                        _open_manual_pick_dialog(lid, all_receipts, _on_picked, alternatives=item.alternatives)
 
                     async def _rescan_single(lid=lid):
                         await _rescan_matches([lid], "match this transaction")
@@ -6341,7 +6342,9 @@ def page_matching(request: Request):
                                 on_click=lambda _, lid=lid: _toggle_receipt_missing(lid, True),
                             ).props("no-caps outline size=sm").classes("action-btn")
 
-                        ui.button("Manual Pick", icon="image_search", on_click=_manual_pick).props(
+                        count = len(item.alternatives)
+                        pick_label = f"Review {count} possible receipt{'s' if count != 1 else ''}" if count else "Manual Pick"
+                        ui.button(pick_label, icon="image_search", on_click=_manual_pick).props(
                             "no-caps outline size=sm"
                         ).classes("action-btn")
 
@@ -6423,17 +6426,25 @@ def page_matching(request: Request):
         ui.timer(2.0, _check_matching_done)
 
 
-def _open_manual_pick_dialog(line_id: str, receipts: list[ReceiptDoc], on_done):
+def _open_manual_pick_dialog(
+    line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
+):
+    suggested_paths = {receipt.source_file for receipt in alternatives or []}
+    ordered = list(alternatives or []) + [receipt for receipt in receipts if receipt.source_file not in suggested_paths]
     with ui.dialog().props("maximized") as dlg, ui.card().classes("w-full h-full"):
         with ui.row().classes("items-center justify-between w-full px-6 py-4 bg-slate-50 border-b"):
             ui.label("Select a Receipt").classes("text-lg font-semibold text-slate-800")
             ui.button(icon="close", on_click=dlg.close).props("flat round")
 
         with ui.scroll_area().classes("w-full flex-grow p-6"):
+            if suggested_paths:
+                ui.label("Possible receipts are shown first. Nothing is attached until you choose a receipt.").classes(
+                    "text-sm text-slate-600 mb-4"
+                )
             with ui.element("div").style(
                 "display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;"
             ):
-                for r in receipts:
+                for r in ordered:
                     with ui.card().classes("cursor-pointer hover:shadow-lg transition-shadow").on(
                         "click",
                         lambda _, rid=r.source_file: (
@@ -6443,6 +6454,8 @@ def _open_manual_pick_dialog(line_id: str, receipts: list[ReceiptDoc], on_done):
                             on_done(),
                         ),
                     ):
+                        if r.source_file in suggested_paths:
+                            ui.label("Possible match").classes("text-xs font-semibold text-amber-700")
                         if r.is_image and Path(r.source_file).is_file():
                             ui.image(_img_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"

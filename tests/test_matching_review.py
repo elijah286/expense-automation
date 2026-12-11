@@ -140,6 +140,20 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.button("Approved (1)").text, "Approved (1)")
         self.navigate.assert_not_called()
 
+    async def test_possible_receipt_is_shown_for_review_without_attaching_it(self):
+        save_receipt_line_matches(self.data_dir, {
+            "one": {
+                "best_receipt": None, "confidence": 0.0, "reason": "Review possible receipts.",
+                "review_receipts": [str(self.receipt_path)],
+            },
+        })
+        self.build_page()
+        self.click(self.button("Review 1 possible receipt"))
+        await asyncio.sleep(0)
+        self.assertIn("Possible match", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})
+        self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
+        self.assertEqual(load_approved_matches(self.data_dir), {})
+
     async def test_displays_model_category_and_city_without_a_category_picker(self):
         atomic_write_json(self.service._settings_path(), {
             "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,

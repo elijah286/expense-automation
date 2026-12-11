@@ -209,9 +209,12 @@ def _parse_single_line_match_response(
     gap = selected.evidence.date_gap
     return {
         "best_receipt": selected.path,
-        "confidence": 0.90 if gap is not None and gap <= 2 else 0.75,
+        "confidence": 0.90 if gap is not None and gap <= 2 and not selected.evidence.merchant_variant else 0.75,
         "decision": "match",
-        "reason": "Matched by merchant, date, and stated charge.",
+        "reason": (
+            "Amount and date agree. Review the merchant's billing-name variant before accepting."
+            if selected.evidence.merchant_variant else "Matched by merchant, date, and stated charge."
+        ),
         "translated_merchant_name": str(decision.get("translated_merchant_name") or "").strip() or None,
     }
 

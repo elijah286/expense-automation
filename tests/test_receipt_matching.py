@@ -122,6 +122,35 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.assertIn("Review needed", saved["line-1"]["reason"])
             self.assertEqual(saved["line-2"], initial["line-2"])
 
+    def test_local_matching_learns_archived_alias_and_lists_weak_candidate_without_linking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            old_path = root / "historical.pdf"
+            old_path.write_bytes(b"synthetic archived receipt")
+            service.history.create({
+                "submitted_at": "2026-03-10",
+                "expenses": [{
+                    "kind": "credit_card", "merchant": "Different Billing Alias",
+                    "approval": {"approved": True, "source_file": str(old_path)},
+                }],
+                "receipts": [{"source_file": str(old_path), "analysis": RECEIPT}],
+            })
+            new = {**LINE, "merchant_name": "Different Billing Alias", "transaction_date": RECEIPT["receipt_date"]}
+            weak = {**new, "line_id": "line-2", "merchant_name": "Unrelated Vendor", "amount": "40.00"}
+            uncertain = {**RECEIPT, "source_file": "/sample/uncertain.pdf", "total_amount": 40.0}
+            reserved = {**uncertain, "source_file": "/sample/reserved.pdf"}
+            save_expense_lines_cache(root, [new, weak])
+            save_analyses_snapshot(root, [RECEIPT, uncertain, reserved])
+            save_approved_matches(root, {"protected": {"source_file": reserved["source_file"], "approved": True}})
+            summary = service.run_full_matching_pipeline(ai=ReceiptAIConfig("local", "", mode="local"))
+            self.assertEqual(summary, {"deterministic_updated": 1, "llm_updated": 0, "total": 2})
+            saved = load_receipt_line_matches(root)
+            self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+            self.assertIsNone(saved["line-2"]["best_receipt"])
+            self.assertEqual(saved["line-2"]["review_receipts"], [uncertain["source_file"]])
+            self.build.assert_not_called()
+
 
 class MatchedExpenseDetailsTests(unittest.TestCase):
     def setUp(self):

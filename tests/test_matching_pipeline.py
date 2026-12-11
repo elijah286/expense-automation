@@ -85,3 +85,66 @@ class MerchantEvidenceTests(unittest.TestCase):
         aliases = approved_merchant_aliases([original, new], [receipt, other], approved)
         result, = match_transactions_to_receipts([new], [receipt], merchant_aliases=aliases)
         self.assertIsNone(result["receipt_id"])
+
+    def test_billing_name_variant_requires_exact_charge_and_stays_out_of_high_confidence(self):
+        line = {**self.transaction, "merchant_name": "TST *River Cafe Midtown"}
+        result, = match_transactions_to_receipts([line], [self.receipt])
+        self.assertEqual(result["receipt_id"], "receipt-1")
+        self.assertEqual(result["confidence_level"], "medium")
+        weak, = match_transactions_to_receipts([line], [{**self.receipt, "total_amount": "18.70"}])
+        self.assertIsNone(weak["receipt_id"])
+        self.assertEqual(weak["review_receipts"], ["receipt-1"])
+        generic, = match_transactions_to_receipts(
+            [{**line, "merchant_name": "Airport Parking Terminal"}],
+            [{**self.receipt, "vendor": "Airport Parking"}],
+        )
+        self.assertIsNone(generic["receipt_id"])
+
+    def test_refund_amount_cannot_link_a_positive_charge(self):
+        result, = match_transactions_to_receipts(
+            [{**self.transaction, "amount": "(18.50) USD", "currency": ""}], [self.receipt],
+        )
+        self.assertIsNone(result["receipt_id"])
+        self.assertEqual(result["review_receipts"], [])
+
+    def test_exact_amount_on_nearby_date_can_be_reviewed_but_not_linked_to_unrelated_merchant(self):
+        plausible = {**self.receipt, "vendor": "Oak Pharmacy"}
+        dated = {**plausible, "receipt_id": "stale", "receipt_date": "2025-03-10"}
+        result, = match_transactions_to_receipts([self.transaction], [dated, plausible])
+        self.assertIsNone(result["receipt_id"])
+        self.assertEqual(result["review_receipts"], ["receipt-1"])
+
+    def test_single_amount_only_candidate_with_missing_date_is_review_only(self):
+        unknown = {**self.receipt, "receipt_date": "", "vendor": ""}
+        one, = match_transactions_to_receipts([self.transaction], [unknown])
+        self.assertIsNone(one["receipt_id"])
+        self.assertEqual(one["review_receipts"], ["receipt-1"])
+        two, = match_transactions_to_receipts(
+            [self.transaction], [unknown, {**unknown, "receipt_id": "other"}],
+        )
+        self.assertIsNone(two["receipt_id"])
+        self.assertEqual(two["review_receipts"], [])
+
+    def test_archive_only_teaches_explicit_nonconflicting_approvals(self):
+        line = {**self.transaction, "merchant_name": "Different Billing Name"}
+        path = "/archive/original.pdf"
+        report = {
+            "expenses": [{
+                "kind": "credit_card", "merchant": line["merchant_name"], "approval": {"source_file": path},
+            }],
+            "receipts": [{"source_file": path, "analysis": self.receipt}],
+        }
+        aliases = approved_merchant_aliases([], [], {}, history=[report])
+        result, = match_transactions_to_receipts([line], [self.receipt], merchant_aliases=aliases)
+        self.assertIsNone(result["receipt_id"])
+        report["expenses"][0]["approval"]["approved"] = True
+        aliases = approved_merchant_aliases([], [], {}, history=[report])
+        result, = match_transactions_to_receipts([line], [self.receipt], merchant_aliases=aliases)
+        self.assertEqual(result["receipt_id"], "receipt-1")
+
+        current = {**self.receipt, "source_file": "/sample/other.pdf", "vendor": "Oak Pharmacy"}
+        aliases = approved_merchant_aliases(
+            [line], [current], {"line-1": {"source_file": current["source_file"], "approved": True}}, history=[report],
+        )
+        result, = match_transactions_to_receipts([line], [self.receipt], merchant_aliases=aliases)
+        self.assertIsNone(result["receipt_id"])

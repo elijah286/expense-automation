@@ -109,6 +109,7 @@ class TransactionRow:
     approved: bool = False
     report_id: str = ""
     report_name: str = ""
+    review_receipts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -202,6 +203,33 @@ def _protected_receipt_lines(
     }
 
 
+def _record_receipt_review(matches: dict[str, dict[str, Any]], line_id: str, row: dict[str, Any]) -> None:
+    current = matches.get(line_id, {})
+    if current.get("best_receipt") or current.get("reason") == "Rejected by user.":
+        return
+    paths = row.get("review_receipts")
+    if paths:
+        matches[line_id] = {
+            **current, "best_receipt": None, "confidence": 0.0, "decision": "review",
+            "reason": row["reasoning"], "review_receipts": paths,
+        }
+    elif "review_receipts" in current:
+        current.pop("review_receipts")
+        current["reason"] = row["reasoning"]
+
+
+def _record_ai_match(matches: dict[str, dict[str, Any]], line_id: str, result: dict[str, Any]) -> None:
+    paths = matches.get(line_id, {}).get("review_receipts")
+    matches[line_id] = {**result, "review_receipts": paths} if paths and not result.get("best_receipt") else result
+
+
+def _unreserved_receipts(
+    analyses: list[dict[str, Any]], approved: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    reserved = {str(entry.get("source_file") or "").strip() for entry in approved.values()}
+    return [receipt for receipt in analyses if str(receipt.get("source_file") or "").strip() not in reserved]
+
+
 class ExpenseService:
     def __init__(self, app_dir: Path | None = None):
         self.app_dir = app_dir or APP_DIR
@@ -253,6 +281,7 @@ class ExpenseService:
 
             rid = grouped_map.get(lid, "")
             rname = report_groups.get(rid, "") if rid else ""
+            candidates = m.get("review_receipts")
 
             rows.append(TransactionRow(
                 line_id=lid,
@@ -270,6 +299,7 @@ class ExpenseService:
                 approved=lid in approved,
                 report_id=rid,
                 report_name=rname,
+                review_receipts=tuple(p for p in candidates if isinstance(p, str)) if isinstance(candidates, list) else (),
             ))
         return rows
 
@@ -453,7 +483,10 @@ class ExpenseService:
         items: list[MatchReviewItem] = []
         for t in txns:
             receipt = receipts_by_path.get(t.matched_receipt) if t.matched_receipt else None
-            items.append(MatchReviewItem(transaction=t, receipt=receipt))
+            alternatives = [
+                receipts_by_path[path] for path in t.review_receipts if path in receipts_by_path
+            ] if receipt is None else []
+            items.append(MatchReviewItem(transaction=t, receipt=receipt, alternatives=alternatives))
 
         order = {"unmatched": 0, "low": 1, "medium": 2, "high": 3}
         items.sort(key=lambda x: (order.get(x.transaction.match_status, 4), -x.transaction.match_confidence))
@@ -995,6 +1028,18 @@ class ExpenseService:
             "total": len(lid_set),
         }
 
+    def _matching_merchant_aliases(
+        self, lines: list[dict[str, Any]], analyses: list[dict[str, Any]], approved: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        from web.activity_log import activity_log
+
+        try:
+            history = self.history.list()
+        except (OSError, ValueError, KeyError) as exc:
+            activity_log.emit("warning", f"Could not load approved merchant aliases from report history: {type(exc).__name__}.")
+            history = []
+        return approved_merchant_aliases(lines, analyses, approved, history=history)
+
     def run_matching_pipeline(self, on_status=None) -> dict[str, Any]:
         """Run deterministic + LLM matching. Returns summary dict."""
         from matching.pipeline import match_transactions_to_receipts
@@ -1010,15 +1055,21 @@ class ExpenseService:
         existing_matches = load_receipt_line_matches(self.app_dir)
         approved = load_approved_matches(self.app_dir)
         protected = _protected_receipt_lines(existing_matches, approved)
-        aliases = approved_merchant_aliases(lines, analyses, approved)
-        deterministic = match_transactions_to_receipts(lines, analyses, merchant_aliases=aliases)
+        aliases = self._matching_merchant_aliases(lines, analyses, approved)
+        deterministic = match_transactions_to_receipts(
+            [line for line in lines if str(line.get("line_id") or "").strip() not in protected],
+            _unreserved_receipts(analyses, approved), merchant_aliases=aliases,
+        )
 
         updated_ids: set[str] = set()
         for row in deterministic:
             tid = str(row.get("transaction_id", "")).strip()
             rid = str(row.get("receipt_id") or "").strip()
             conf = float(row.get("confidence", 0))
-            if not tid or not rid or conf < 0.60 or tid in protected:
+            if not tid or tid in protected:
+                continue
+            if not rid or conf < 0.60:
+                _record_receipt_review(existing_matches, tid, row)
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
@@ -1134,8 +1185,12 @@ class ExpenseService:
         )
         approved = load_approved_matches(self.app_dir)
         protected = _protected_receipt_lines(existing_matches, approved)
-        aliases = approved_merchant_aliases(lines, analyses, approved)
-        deterministic = match_transactions_to_receipts(lines, analyses, merchant_aliases=aliases)
+        aliases = self._matching_merchant_aliases(lines, analyses, approved)
+        available_analyses = _unreserved_receipts(analyses, approved)
+        deterministic = match_transactions_to_receipts(
+            [line for line in lines if str(line.get("line_id") or "").strip() not in protected],
+            available_analyses, merchant_aliases=aliases,
+        )
 
         ai = ai or self.get_receipt_ai_config()
         deterministic_ids: set[str] = set()
@@ -1146,7 +1201,10 @@ class ExpenseService:
                 conf = float(row.get("confidence", 0))
             except (TypeError, ValueError):
                 conf = 0.0
-            if not tid or not rid or conf < 0.60 or tid in protected:
+            if not tid or tid in protected:
+                continue
+            if not rid or conf < 0.60:
+                _record_receipt_review(existing_matches, tid, row)
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
@@ -1232,13 +1290,13 @@ class ExpenseService:
                     api_key=ai.api_key,
                     model=ai.model,
                     line=line,
-                    analyses=analyses,
+                    analyses=available_analyses,
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=lambda msg: activity_log.emit("llm", msg),
                 )
                 consecutive_connection_errors = 0
-                matches[lid] = result
+                _record_ai_match(matches, lid, result)
                 if result.get("best_receipt"):
                     rname = Path(str(result["best_receipt"])).name
                     rconf = float(result.get("confidence", 0))
@@ -1336,13 +1394,13 @@ class ExpenseService:
                 if taken:
                     already_taken.add(taken)
         available_analyses = [
-            a for a in analyses
+            a for a in _unreserved_receipts(analyses, approved)
             if str(a.get("source_file", "")).strip() not in already_taken
         ]
 
         activity_log.emit("step", f"Rescanning {len(target_lines)} line(s)")
 
-        aliases = approved_merchant_aliases(lines, analyses, approved)
+        aliases = self._matching_merchant_aliases(lines, analyses, approved)
         det_results = match_transactions_to_receipts(target_lines, available_analyses, merchant_aliases=aliases)
         deterministic_ids: set[str] = set()
         for row in det_results:
@@ -1352,7 +1410,10 @@ class ExpenseService:
                 conf = float(row.get("confidence", 0))
             except (TypeError, ValueError):
                 conf = 0.0
-            if not tid or not rid or conf < 0.60 or tid not in lid_set:
+            if not tid or tid not in lid_set:
+                continue
+            if not rid or conf < 0.60:
+                _record_receipt_review(matches, tid, row)
                 continue
             matches[tid] = {
                 "best_receipt": rid,
@@ -1384,7 +1445,7 @@ class ExpenseService:
                         on_status=lambda msg: activity_log.emit("llm", msg),
                     )
                     consecutive_connection_errors = 0
-                    matches[lid] = result
+                    _record_ai_match(matches, lid, result)
                     if result.get("best_receipt"):
                         llm_ids.add(lid)
                 except Exception as exc:
@@ -1431,7 +1492,8 @@ class ExpenseService:
         analyses = load_analyses_snapshot(self.app_dir)
         matches = load_receipt_line_matches(self.app_dir)
         approved = load_approved_matches(self.app_dir)
-        aliases = approved_merchant_aliases(lines, analyses, approved)
+        aliases = self._matching_merchant_aliases(lines, analyses, approved)
+        available_analyses = _unreserved_receipts(analyses, approved)
         protected = _protected_receipt_lines(matches, approved)
 
         unmatched = []
@@ -1456,13 +1518,13 @@ class ExpenseService:
                     api_key=ai.api_key,
                     model=ai.model,
                     line=line,
-                    analyses=analyses,
+                    analyses=available_analyses,
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=log,
                 )
                 consecutive_connection_errors = 0
-                matches[lid] = result
+                _record_ai_match(matches, lid, result)
                 if result.get("best_receipt"):
                     updated_ids.add(lid)
             except Exception as exc:
