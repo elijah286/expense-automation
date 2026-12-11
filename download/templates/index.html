@@ -44,7 +44,7 @@
 <dialog id="app-about" class="about-dialog" aria-labelledby="app-about-title">
   <h2 id="app-about-title">About Expense Automator</h2>
   <p>Written by Elijah Kerry. Expense Automator is an independent, open-source project and is provided as is, without warranty.</p>
-  <p>The app is free. The local model (Qwen beta) has no API cost. OpenAI is the default, requires an API key, and may incur usage charges.</p>
+  <p>The app is free. The local model (Qwen) has no API cost. OpenAI is the default, requires an API key, and may incur usage charges.</p>
   <p><a href="https://github.com/elijah286/expense-automation">Source on GitHub</a> &middot;
     <a href="https://github.com/elijah286/expense-automation/releases/latest">Latest release</a></p>
   <form method="dialog">
@@ -65,7 +65,7 @@
       <div class="feature-card">
         <div class="feature-icon">🧾</div>
         <h3>Matches Receipts</h3>
-        <p>Reads receipt images and PDFs on your device or with OpenAI. You can review extracted fields and matches before submitting.</p>
+        <p>Reads receipt images and PDFs and reviews possible matches with on-device Qwen or OpenAI. You can check the extracted fields and matches before submitting.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">📝</div>
@@ -89,15 +89,15 @@
       <div class="step">
         <div class="step-number">1</div>
         <div class="step-content">
-          <h3>Export receipts</h3>
-          <p>Take photos of your receipts or export them from your photo library. The app reads amounts, dates, and vendor names using AI.</p>
+          <h3>Import receipts</h3>
+          <p>Drop photos or PDFs into the app. The dashboard shows what needs attention, from adding receipts to reviewing matches.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-number">2</div>
         <div class="step-content">
           <h3>Scan &amp; match</h3>
-          <p>The app logs into Oracle, scrapes your credit card transactions, and matches each one to the right receipt.</p>
+          <p>The app imports card transactions from Oracle and looks for matching receipts. The activity banner shows what the app is doing and lets you cancel or open the Terminal.</p>
         </div>
       </div>
       <div class="step">

@@ -31,6 +31,23 @@ To work on the code or docs, start with the [contributor guide](CONTRIBUTING.md)
 
 ---
 
+## Dashboard
+
+Once setup is complete, the dashboard shows your open card transactions,
+receipt files, and matches to review across active reports and unassigned
+transactions. Drop photos or PDFs on the dashboard or choose files to add
+them to Documents. If you already have receipts, run **Auto-Match** to check
+them before treating unmatched transactions as missing receipts. Charges
+you explicitly mark as receipt missing are excluded from the receipt-gap count.
+
+**Personal impact** estimates time saved this month and all time on this
+device. The pilot uses **2 estimated minutes per assisted card transaction**,
+not measured time. A transaction counts once when you mark its report as
+submitted, if the app matched the receipt and confirmed that it filled the
+expense details in Oracle. Uploads, retries, and manually matched lines do
+not earn credit. The estimate uses newly recorded automation and local
+History; it does not send usage or savings metrics anywhere.
+
 ## Expense types and descriptions
 
 During **Matching**, the selected model chooses an Oracle expense type for each
@@ -188,14 +205,14 @@ python -m web
 
 When you run from source (`python -m web`), the UI opens in your **default browser** by default. On the **macOS `.app` build**, the UI opens in an **embedded window** (not Safari): one Dock icon and the window is driven by the app’s main thread so Activity Monitor should stay responsive. To use Safari with the installed app instead, set `EXPENSE_AUTOMATOR_USE_BROWSER=1`. For an alternate embedded mode from source, set `EXPENSE_AUTOMATOR_EMBEDDED=1`. `EXPENSE_AUTOMATOR_NATIVE=1` uses NiceGUI’s built-in pywebview path (an extra process and often duplicate Dock icons).
 
-**On first launch, fill in Settings** — enter your Oracle portal URL and approver display name. Under **Receipt processing**, keep **OpenAI (default)** or choose **Local model (BETA)**, then click **Save Receipt AI Settings**. Each Settings card saves independently.
+**On first launch, fill in Settings** — enter your Oracle portal URL and approver display name. Under **Receipt processing**, keep **OpenAI (default)** or choose **Local model**, then click **Save Receipt AI Settings**. Each Settings card saves independently.
 
-- **Local model (BETA)** uses Qwen3-VL-2B-Instruct to read photos and PDFs, then matches with local rules. Click **Install local Qwen** to download about 1.6 GB of verified model weights and run a test scan. The desktop installer includes the runtime; you don't need Ollama, Python, or an API key. On supported 64-bit Macs and Windows PCs, we recommend 16 GB of memory (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal; CPU-only scans can take longer. Large batches may slow other apps and drain the battery faster. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts. Local mode never switches to OpenAI on its own.
+- **Local model** uses Qwen3-VL-2B-Instruct to read photos and PDFs and review possible matches that the local rules don't resolve. Click **Install local Qwen** to download about 1.6 GB of verified model weights and run a test scan. The desktop installer includes the runtime; you don't need Ollama, Python, or an API key. On supported 64-bit Macs and Windows PCs, we recommend 16 GB of memory (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal; CPU-only processing can take longer. Large batches may slow other apps and drain the battery faster. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts. Local mode never switches to OpenAI on its own.
 - **OpenAI** keeps the existing workflow and defaults to `gpt-4.1-mini`. Enter an [OpenAI API key](https://platform.openai.com/api-keys) in the same card. To replace it, click **Replace OpenAI API key**. **Cancel** keeps the current key. **Clear saved key** removes it from the app immediately and cannot be undone. Enter the new key and click **Save Receipt AI Settings**. This does not revoke the key in OpenAI. The app asks before each cloud scan or match.
 
 Changing modes does not change existing receipt analyses or matches; rescan the items you want to reprocess. Select **What is sent to AI?** for details on cloud processing, and only send data your organization allows you to share.
 
-While receipts are scanning, the header and **Terminal** show the percentage of files completed. After you confirm the local Qwen warning, a banner stays at the top during setup, scanning, or matching that uses Qwen. You can keep using the app; **Open Terminal** returns to the active page or item with Terminal expanded. **Cancel** stops Qwen, and the banner stays visible until it exits. Completed scans are kept. For other jobs, click the header pill to open Terminal for the active work or use its separate stop button to request cancellation.
+An activity banner stays at the top while Expense Automator scrapes transactions, scans or matches receipts, prepares a submission in Oracle, or sets up local Qwen. It shows the current step and a percentage when progress can be measured. You can keep using the app; **Open Terminal** returns to the active page or item with Terminal expanded. **Cancel** requests a stop. The banner stays visible until the operation ends, then switches to any work still running. Completed scans are kept.
 
 Oracle username and password are optional: save them to your local system keychain to sign in automatically for transaction scraping and report submission. Enable **Secure storage** first if prompted, then click **Save Oracle Settings** in the Oracle card. Oracle credentials are never saved in a plain-text settings file; a keychain failure is reported rather than falling back to a file.
 
@@ -233,7 +250,7 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 
 1. **Scrape transactions** — the app pulls your credit-card lines from Oracle.
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
-3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. For remaining transactions, the app shortlists receipts locally before asking OpenAI. The selected model categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths. If the evidence is unclear, **Review possible receipts** shows candidates first without attaching any. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
+3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. For remaining transactions, **Auto-Match** and **Rescan selected** use the same local shortlist and link checks with either Qwen or OpenAI. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. If the evidence is unclear, **Review possible receipts** shows candidates first without attaching any. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
 4. **Create & submit the report** — one click fills out the expense report in the portal for you.
 
 A complete scrape refreshes the active transaction list for the same signed-in

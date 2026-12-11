@@ -104,6 +104,7 @@ from llm_query_cache import (
 from classification.service import classify_transactions
 from matching.pipeline import approved_merchant_aliases, match_transactions_to_receipts
 from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
+from receipt_ai import ReceiptAIConfig
 from receipt_matching import (
     REVIEW_CONFIDENCE_THRESHOLD,
     match_one_expense_line_to_receipts,
@@ -5721,8 +5722,7 @@ class ReceiptAutomationUI:
                         )
                     else:
                         result = match_one_expense_line_to_receipts(
-                            api_key=api_key,
-                            model=self.settings.openai_model,
+                            ai=ReceiptAIConfig(self.settings.openai_model, api_key),
                             line=line,
                             analyses=analyses_src,
                             transactions=line_list_full,

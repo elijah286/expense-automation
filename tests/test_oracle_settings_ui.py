@@ -69,15 +69,26 @@ def analyze(on_status=None, *, ai):
                 model_cancelled.set()
                 model_release.wait(5)
                 return {"analyzed": 0}
+    else:
+        on_status("Scanning a test receipt with OpenAI")
+        if not model_release.wait(30):
+            raise TimeoutError("Test did not release the OpenAI scan")
     return {"analyzed": 1}
 def rescan(line_ids, on_status=None, *, ai):
     ai_calls.append(["transactions", ai.label, ai.model, *line_ids])
+    return {"llm_updated": 1}
+def auto_match(on_status=None, *, ai):
+    ai_calls.append(["auto-match", ai.label, ai.model])
+    on_status("Synthetic Auto-Match checked a receipt with Qwen")
+    if not model_release.wait(10):
+        raise TimeoutError("Test did not release Auto-Match")
     return {"llm_updated": 1}
 def scrape(**kwargs):
     ai_calls.append(["oracle-import"])
     return {"scraped": 1, "before": 1, "after": 1, "new": 0, "removed": 0, "ambiguous": 0}
 module.svc.analyze_receipts = analyze
 module.svc.rescan_lines_for_match = rescan
+module.svc.run_full_matching_pipeline = auto_match
 module.svc.run_scrape = scrape
 @module.app.get("/test/ai-calls")
 def recorded_ai_calls():
@@ -202,6 +213,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         page.goto(base + "/settings")
                         ai_card = page.get_by_role("region", name="Receipt AI settings", exact=True)
                         oracle_card = page.get_by_role("region", name="Oracle settings", exact=True)
+                        banner = page.get_by_role("region", name="Background activity")
                         save_ai = ai_card.get_by_role("button", name="Save Receipt AI Settings", exact=True)
                         save_oracle = oracle_card.get_by_role("button", name="Save Oracle Settings", exact=True)
                         page.get_by_role("button", name="Enable secure storage").click()
@@ -254,6 +266,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(page.locator("#terminal-content")).to_contain_text("Oracle approver 'Manager' could not be verified")
 
                         page.goto(base + "/settings")
+                        expect(banner.get_by_role("status")).to_contain_text("Paused:")
                         approver = page.get_by_label("Approver (display name in Oracle)", exact=True)
                         approver.fill("Correct, Manager")
                         save_oracle.click()
@@ -364,8 +377,9 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(disclosure).to_have_count(0)
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), [])
                         scan.click()
+                        self.assertTrue(page.request.post(base + "/test/model-hold").ok)
                         disclosure.get_by_role("button", name="Continue with OpenAI", exact=True).click()
-                        expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis complete")
+                        expect(banner.get_by_role("status")).to_contain_text("Scanning a test receipt with OpenAI")
                         calls = [["documents", "OpenAI", "synthetic-openai-model"]]
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
 
@@ -379,6 +393,10 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(page.locator("#terminal-content")).to_contain_text("Matching complete")
                         calls.append(["transactions", "OpenAI", "synthetic-openai-model", "line-1"])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+                        expect(banner.get_by_role("status")).to_contain_text("Scanning a test receipt with OpenAI")
+                        self.assertTrue(page.request.post(base + "/test/model-release").ok)
+                        expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis complete")
+                        expect(banner).to_be_hidden()
 
                         page.goto(base + "/transactions")
                         page.get_by_role("button", name="Scrape Transactions", exact=True).click()
@@ -388,16 +406,16 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
 
                         page.goto(base + "/settings")
-                        beta_notice = ai_card.get_by_text("BETA: Local model with Qwen", exact=True)
-                        expect(beta_notice).to_be_hidden()
+                        local_notice = ai_card.get_by_text("Local model with Qwen", exact=True)
+                        expect(local_notice).to_be_hidden()
                         expect(ai_card.get_by_role("button", name="OpenAI (default)", exact=True)).to_have_attribute(
                             "aria-pressed", "true",
                         )
-                        ai_card.get_by_role("button", name="Local model (BETA)", exact=True).click()
-                        expect(beta_notice).to_be_visible()
+                        ai_card.get_by_role("button", name="Local model", exact=True).click()
+                        expect(local_notice).to_be_visible()
                         expect(ai_card.get_by_text("Verify extracted fields and matches", exact=False)).to_be_visible()
                         expect(key).to_be_hidden()
-                        model_warning = page.get_by_role("dialog", name="Local model (BETA): performance and battery")
+                        model_warning = page.get_by_role("dialog", name="Local model: performance and battery")
                         install = ai_card.get_by_role("button", name="Install local Qwen", exact=False)
                         install.click()
                         expect(model_warning.get_by_text("battery may drain faster", exact=False)).to_be_visible()
@@ -410,7 +428,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(ai_card.get_by_text("Local Qwen installed. Test scan:", exact=False)).to_be_visible()
                         save_ai.click()
                         expect(ai_card.get_by_role("button", name="Repair local Qwen")).to_be_visible()
-                        expect(beta_notice).to_be_visible()
+                        expect(local_notice).to_be_visible()
                         self.assertEqual(json.loads(settings_path.read_text())["receipt_mode"], "local")
 
                         page.goto(base + "/documents")
@@ -425,26 +443,25 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         page.request.post(base + "/test/model-hold")
                         model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
                         expect(model_warning).to_have_count(0)
-                        qwen_banner = page.get_by_role("region", name="Local Qwen progress")
-                        progress = qwen_banner.get_by_role("progressbar")
-                        expect(qwen_banner.get_by_role("status")).to_contain_text("Scanning a test receipt with Qwen")
+                        progress = banner.get_by_role("progressbar")
+                        expect(banner.get_by_role("status")).to_contain_text("Scanning a test receipt with Qwen")
                         expect(progress).to_be_visible()
                         self.assertTrue(progress.evaluate("(bar) => bar.matches(':indeterminate')"))
 
                         page.goto(base + "/settings")
-                        expect(qwen_banner).to_be_visible()
+                        expect(banner).to_be_visible()
                         page.get_by_role("button", name="Reset to Defaults").click()
                         page.get_by_role("button", name="Reset Everything").click()
                         expect(page.get_by_text("Finish or cancel Qwen before resetting the app.")).to_be_visible()
 
-                        cancel_qwen = qwen_banner.get_by_role("button", name="Cancel", exact=True)
+                        cancel_qwen = banner.get_by_role("button", name="Cancel", exact=True)
                         cancel_qwen.click()
-                        expect(qwen_banner.get_by_role("status")).to_contain_text("Stopping Qwen")
+                        expect(banner.get_by_role("status")).to_contain_text("Stopping Qwen")
                         expect(cancel_qwen).to_be_disabled()
                         self.assertTrue(page.request.get(base + "/test/model-cancelled").json())
-                        expect(qwen_banner).to_be_visible()
+                        expect(banner).to_be_visible()
                         page.request.post(base + "/test/model-release")
-                        expect(qwen_banner).to_be_hidden()
+                        expect(banner).to_be_hidden()
                         expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis stopped by user")
                         calls.append(["documents", "this device", "Qwen3-VL-2B-Instruct"])
                         calls.append(["qwen-cancelled"])
@@ -452,10 +469,33 @@ class OracleSettingsBrowserTests(unittest.TestCase):
 
                         page.goto(base + "/matching?line=line-1")
                         rescan.click()
+                        expect(model_warning.get_by_text("match this transaction with Qwen", exact=False)).to_be_visible()
+                        expect(disclosure).to_have_count(0)
+                        model_warning.get_by_role("button", name="Cancel", exact=True).click()
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+                        rescan.click()
+                        model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
                         expect(page.locator("#terminal-content")).to_contain_text("Matching complete")
                         expect(model_warning).to_have_count(0)
                         expect(disclosure).to_have_count(0)
                         calls.append(["transactions", "this device", "Qwen3-VL-2B-Instruct", "line-1"])
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+
+                        page.goto(base + "/matching")
+                        page.get_by_role("button", name="Run Auto-Match", exact=True).click()
+                        page.get_by_role("button", name="Skip, match anyway", exact=True).click()
+                        expect(model_warning.get_by_text("match receipts with Qwen", exact=False)).to_be_visible()
+                        expect(disclosure).to_have_count(0)
+                        expect(banner).to_be_hidden()
+                        self.assertTrue(page.request.post(base + "/test/model-hold").ok)
+                        model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
+                        expect(banner.get_by_role("status")).to_contain_text(
+                            "Synthetic Auto-Match checked a receipt with Qwen"
+                        )
+                        expect(banner.get_by_text("Matching", exact=True)).to_be_visible()
+                        self.assertTrue(page.request.post(base + "/test/model-release").ok)
+                        expect(banner).to_be_hidden()
+                        calls.append(["auto-match", "this device", "Qwen3-VL-2B-Instruct"])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
                         self.assertEqual(errors, [])
                         browser.close()

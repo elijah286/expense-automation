@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -16,31 +16,44 @@ class LogEntry:
     task_name: str = ""
 
 
+@dataclass
+class _TaskActivity:
+    name: str = ""
+    target: str = ""
+    status: str = ""
+    progress: float | None = None
+    progress_label: str = ""
+    processing_items: set[str] = field(default_factory=set)
+    cancel_requested: bool = False
+    cancel_event: threading.Event | None = None
+
+
 class ActivityLog:
     """Global singleton — background threads write, UI timers read."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: list[LogEntry] = []
-        self._active_task: str = ""
-        self._active_target: str = ""
-        self._active_worker: threading.Thread | None = None
-        self._active_status: str = ""
-        self._progress: float | None = None
-        self._progress_label: str = ""
-        self._processing_items: set[str] = set()
-        self._cancel_requested: bool = False
-        self._cancel_event: threading.Event | None = None
+        self._tasks: dict[threading.Thread, _TaskActivity] = {}
+        self._idle = _TaskActivity()
+
+    def _visible_task(self) -> _TaskActivity:
+        # Show the newest running task, then reveal earlier work as it finishes.
+        return next(reversed(self._tasks.values()), self._idle)
+
+    def _calling_task(self) -> _TaskActivity:
+        return self._tasks.get(threading.current_thread(), self._visible_task())
 
     def emit(self, category: str, message: str, task_name: str = "") -> None:
         with self._lock:
-            if self._active_worker is threading.current_thread():
-                self._active_status = message
+            task = self._tasks.get(threading.current_thread())
+            if task is not None:
+                task.status = message
             self._entries.append(LogEntry(
                 timestamp=time.time(),
                 category=category,
                 message=message,
-                task_name=task_name or self._active_task,
+                task_name=task_name or (task or self._visible_task()).name,
             ))
 
     def set_active_task(
@@ -48,43 +61,29 @@ class ActivityLog:
         cancel_event: threading.Event | None = None,
     ) -> None:
         with self._lock:
-            self._active_task = name
-            self._active_target = target
-            self._active_worker = worker
-            self._active_status = ""
-            self._progress = None
-            self._progress_label = ""
-            self._cancel_requested = False
-            self._cancel_event = cancel_event
+            self._tasks[worker or threading.current_thread()] = _TaskActivity(
+                name=name, target=target, cancel_event=cancel_event,
+            )
 
     def clear_active_task(self) -> None:
         with self._lock:
-            if self._active_worker not in (None, threading.current_thread()):
-                return
-            self._active_task = ""
-            self._active_target = ""
-            self._active_worker = None
-            self._active_status = ""
-            self._progress = None
-            self._progress_label = ""
-            self._processing_items.clear()
-            self._cancel_requested = False
-            self._cancel_event = None
+            self._tasks.pop(threading.current_thread(), None)
+            if not self._tasks:
+                self._idle = _TaskActivity()
 
     def set_progress(self, progress: float | None, label: str = "") -> None:
         with self._lock:
-            if self._active_worker not in (None, threading.current_thread()):
-                return
-            self._progress = min(max(progress, 0.0), 1.0) if progress is not None else None
-            self._progress_label = label
+            task = self._tasks.get(threading.current_thread(), self._idle)
+            task.progress = min(max(progress, 0.0), 1.0) if progress is not None else None
+            task.progress_label = label
 
     def mark_item_processing(self, item_id: str) -> None:
         with self._lock:
-            self._processing_items.add(item_id)
+            self._calling_task().processing_items.add(item_id)
 
     def mark_item_done(self, item_id: str) -> None:
         with self._lock:
-            self._processing_items.discard(item_id)
+            self._calling_task().processing_items.discard(item_id)
 
     def get_entries_since(self, after_index: int = 0) -> tuple[list[LogEntry], int]:
         with self._lock:
@@ -92,16 +91,20 @@ class ActivityLog:
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
+            task = self._visible_task()
+            processing_items = task.processing_items.copy()
+            for other in self._tasks.values():
+                processing_items.update(other.processing_items)
             return {
-                "active_task": self._active_task,
-                "active_target": self._active_target,
-                "active_status": self._active_status,
-                "local_model": self._cancel_event is not None,
-                "cancel_requested": self._cancel_requested,
-                "progress": self._progress,
-                "progress_label": self._progress_label,
+                "active_task": task.name,
+                "active_target": task.target,
+                "active_status": task.status,
+                "local_model": task.cancel_event is not None,
+                "cancel_requested": task.cancel_requested,
+                "progress": task.progress,
+                "progress_label": task.progress_label,
                 "total_entries": len(self._entries),
-                "processing_items": set(self._processing_items),
+                "processing_items": processing_items,
             }
 
     def clear(self) -> None:
@@ -112,17 +115,19 @@ class ActivityLog:
 
     def request_cancel(self) -> None:
         with self._lock:
-            self._cancel_requested = True
-            if self._cancel_event is not None:
-                self._cancel_event.set()
+            task = self._visible_task()
+            task.cancel_requested = True
+            if task.cancel_event is not None:
+                task.cancel_event.set()
 
     def is_cancel_requested(self) -> bool:
         with self._lock:
-            return self._cancel_requested or (self._cancel_event is not None and self._cancel_event.is_set())
+            task = self._calling_task()
+            return task.cancel_requested or (task.cancel_event is not None and task.cancel_event.is_set())
 
     def clear_cancel(self) -> None:
         with self._lock:
-            self._cancel_requested = False
+            self._calling_task().cancel_requested = False
 
 
 activity_log = ActivityLog()

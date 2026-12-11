@@ -68,7 +68,7 @@ class LocalReceiptTests(unittest.TestCase):
             "browser_automation.analyze_receipts_with_llm",
             side_effect=AssertionError("On-device must not upload a receipt"),
         ), patch(
-            "receipt_matching.match_one_expense_line_to_receipts",
+            "receipt_matching.build_openai_client",
             side_effect=AssertionError("On-device must not send transaction data"),
         ):
             root = Path(temp)
@@ -111,7 +111,8 @@ class LocalReceiptTests(unittest.TestCase):
             self.assertEqual(svc.rescan_lines_for_match(["unmatched"]), {"deterministic_updated": 0, "llm_updated": 0})
             matches = load_receipt_line_matches(svc.app_dir)
             self.assertEqual(matches["match"]["best_receipt"], receipt["source_file"])
-            self.assertNotIn("unmatched", matches)
+            self.assertIsNone(matches["unmatched"]["best_receipt"])
+            self.assertEqual(matches["unmatched"]["decision"], "no_match")
 
     def test_missing_model_has_an_actionable_error_without_cloud_fallback(self):
         with tempfile.TemporaryDirectory() as temp, patch(

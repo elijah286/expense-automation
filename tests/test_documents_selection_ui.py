@@ -213,7 +213,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.get_by_text("Cafe 000", exact=True).click()
             drawer.get_by_role("button", name="Rescan", exact=True).click()
             page.get_by_role("button", name="Continue with OpenAI", exact=True).click()
-            expect(page.locator("#global-activity")).to_contain_text("Receipt Rescan")
+            expect(page.get_by_role("region", name="Background activity")).to_contain_text("Receipt Rescan")
             self.assertTrue(page.request.post("/test/advance-scan?pause_snapshot=true").ok)
             page.wait_for_function(
                 "async () => (await (await fetch('/test/snapshot-reading')).json()).reading",
@@ -331,7 +331,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.reload()
             expect(rows.get_by_text("Not yet reviewed", exact=True)).to_have_count(4)
 
-    def test_bulk_rescan_pills_report_progress_and_return_to_the_scoped_page(self):
+    def test_bulk_rescan_banner_reports_progress_and_returns_to_the_scoped_page(self):
         with self._documents_page(count=2, scan_mode="openai") as page:
             documents_url = page.url
             search = page.get_by_placeholder("Search receipts…")
@@ -340,40 +340,49 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.get_by_role("button", name="Rescan selected", exact=True).click()
             page.get_by_role("button", name="Continue with OpenAI", exact=True).click()
 
-            active = page.locator("#global-activity")
+            banner = page.get_by_role("region", name="Background activity")
+            status = banner.get_by_role("status")
+            progress = banner.get_by_role("progressbar")
+            open_terminal = banner.get_by_role("button", name="Open Terminal", exact=True)
             badge = page.locator("#terminal-badge-text")
             terminal = page.locator("#terminal-content")
             at_start = "Receipt Rescan (0%, 0/2 scanned)"
             half_done = "Receipt Rescan (50%, 1/2 scanned)"
             expect(badge).to_have_text(at_start)
+            expect(status).to_contain_text("Receipt Rescan")
+            expect(progress).to_have_attribute("value", "0")
             expect(terminal).to_be_hidden()
-            active.get_by_role("button", name=at_start, exact=True).press("Enter")
+            open_terminal.press("Enter")
             expect(terminal).to_be_visible()
             expect(page).to_have_url(documents_url)
             expect(search).to_have_value("Cafe")
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)
-            expect(active.get_by_role("button", name=half_done, exact=True)).to_be_visible()
+            expect(status).to_contain_text("50% · 1/2 scanned")
+            expect(progress).to_have_attribute("value", "50")
             expect(badge).to_have_text(half_done)
 
             page.goto(urllib.parse.urljoin(documents_url, "/history"))
             expect(terminal).to_be_hidden()
-            active.get_by_role("button", name=half_done, exact=True).click()
+            expect(status).to_contain_text("50% · 1/2 scanned")
+            open_terminal.click()
             expect(page).to_have_url(documents_url)
             expect(terminal).to_be_visible()
             expect(terminal).to_contain_text("Finished receipt-")
 
             page.locator("#terminal-header .terminal-title").click()
-            with page.expect_response("**/api/cancel-task"):
-                active.get_by_role("button", name="Stop operation", exact=True).click()
+            cancel = banner.get_by_role("button", name="Cancel", exact=True)
+            cancel.click()
+            expect(status).to_contain_text("Stopping operation...")
+            expect(cancel).to_be_disabled()
             expect(terminal).to_be_hidden()
             expect(page).to_have_url(documents_url)
             self.assertTrue(page.request.post("/test/advance-scan").ok)
-            expect(active).to_be_hidden()
+            expect(banner).to_be_hidden()
             page.locator("#terminal-header .terminal-title").click()
             expect(terminal).to_contain_text("Receipt Rescan stopped by user")
 
-    def test_rescan_pill_reopens_the_specific_receipt_and_keeps_showing_status(self):
+    def test_rescan_banner_reopens_the_specific_receipt_and_keeps_showing_status(self):
         with self._documents_page(count=2, scan_mode="openai") as page:
             documents_url = page.url
             page.get_by_text("Cafe 001", exact=True).click()
@@ -381,17 +390,17 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             drawer.get_by_role("button", name="Rescan", exact=True).click()
             page.get_by_role("button", name="Continue with OpenAI", exact=True).click()
 
-            active = page.locator("#global-activity")
-            expect(active).to_be_visible()
+            banner = page.get_by_role("region", name="Background activity")
+            expect(banner).to_be_visible()
             page.goto(urllib.parse.urljoin(documents_url, "/history"))
             terminal = page.locator("#terminal-content")
-            active.get_by_role("button", name="Receipt Rescan (0%, 0/1 scanned)", exact=True).click()
+            banner.get_by_role("button", name="Open Terminal", exact=True).click()
             expect(terminal).to_be_visible()
             self.assertTrue(page.url.startswith(documents_url + "&receipt="))
             expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 001")
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)
-            expect(active).to_be_hidden()
+            expect(banner).to_be_hidden()
             expect(terminal).to_contain_text("Receipt Rescan complete")
             expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Scanned receipt-001")
 
@@ -399,20 +408,20 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
         with self._documents_page(count=2, scan_mode="local") as page:
             page.set_viewport_size({"width": 1050, "height": 770})
             documents_url = page.url
-            banner = page.get_by_role("region", name="Local Qwen progress")
+            banner = page.get_by_role("region", name="Background activity")
             progress = banner.get_by_role("progressbar")
             terminal = page.locator("#terminal-content")
             expect(banner).to_be_hidden()
 
             page.get_by_role("checkbox", name="Select all receipts").click()
             page.get_by_role("button", name="Rescan selected", exact=True).click()
-            warning = page.get_by_role("dialog", name="Local model (BETA): performance and battery")
+            warning = page.get_by_role("dialog", name="Local model: performance and battery")
             expect(warning).to_contain_text("rescan 2 receipts")
             warning.get_by_role("button", name="Continue with Qwen").click()
             expect(warning).to_have_count(0, timeout=3000)
-            expect(banner).to_contain_text("drain the battery faster")
+            expect(banner).to_contain_text("Local Qwen")
             expect(banner).to_be_in_viewport(ratio=1)
-            expect(banner.get_by_role("status")).to_have_text("Receipt Rescan (0%, 0/2 scanned)")
+            expect(banner.get_by_role("status")).to_contain_text("0% · 0/2 scanned")
             expect(progress).to_have_attribute("value", "0")
 
             page.get_by_placeholder("Search receipts…").fill("Cafe 001")
@@ -424,7 +433,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             page.get_by_role("link", name="History").click()
             expect(page).to_have_url(re.compile(r"/history$"))
-            expect(banner.get_by_role("status")).to_have_text("Receipt Rescan (50%, 1/2 scanned)")
+            expect(banner.get_by_role("status")).to_contain_text("50% · 1/2 scanned")
             expect(progress).to_have_attribute("value", "50")
             expect(terminal).to_be_hidden()
             banner.get_by_role("button", name="Open Terminal").click()

@@ -15,8 +15,9 @@ import threading
 import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,7 @@ from persistence.report_history import ReportHistoryStore
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode
 
 APP_DIR = Path.home() / ".expense-automator"
+ESTIMATED_MINUTES_PER_ASSISTED_LINE = 2
 
 
 def _clean_expense_type_options(options: object) -> list[str]:
@@ -68,13 +70,13 @@ def _clean_expense_type_options(options: object) -> list[str]:
 
 def _line_expense_type(match: dict, options: list[str]) -> str:
     suggested = match.get("suggested_expense_type")
-    eligible = match.get("best_receipt") or match.get("reason") == _USER_MARKED_RECEIPT_MISSING
+    eligible = match.get("best_receipt") or _receipt_missing_marked(match.get("reason"))
     return suggested if eligible and isinstance(suggested, str) and suggested in options else ""
 
 
 def _approved_receipt_match(match: dict, approval: dict) -> dict:
     source = approval.get("source_file")
-    if match.get("reason") == _USER_MARKED_RECEIPT_MISSING or (source and source == match.get("best_receipt")):
+    if _receipt_missing_marked(match.get("reason")) or (source and source == match.get("best_receipt")):
         return match
     return {}
 
@@ -83,13 +85,18 @@ def _approved_receipt_match(match: dict, approval: dict) -> dict:
 class DashboardStats:
     total_transactions: int = 0
     total_receipts: int = 0
-    matched_high: int = 0
-    matched_medium: int = 0
-    unmatched: int = 0
-    classified: int = 0
-    unclassified: int = 0
-    approved: int = 0
-    ready_to_submit: bool = False
+    not_assessed: int = 0
+    needs_receipt: int = 0
+    needs_review: int = 0
+    needs_expense_type: int = 0
+    needs_report: int = 0
+    ready: int = 0
+
+
+@dataclass(frozen=True)
+class DashboardImpact:
+    lines_this_month: int
+    lines_all_time: int
 
 
 @dataclass
@@ -195,11 +202,15 @@ def _float_safe(val: Any, default: float = 0.0) -> float:
 _USER_MARKED_RECEIPT_MISSING = "Marked as receipt missing by user."
 
 
+def _receipt_missing_marked(reason: object) -> bool:
+    return reason in (_USER_MARKED_RECEIPT_MISSING, "Receipt missing (manually marked).")
+
+
 def _protected_receipt_lines(
     matches: dict[str, dict[str, Any]], approved: dict[str, dict[str, Any]],
 ) -> set[str]:
     return set(approved) | {
-        lid for lid, match in matches.items() if match.get("reason") == _USER_MARKED_RECEIPT_MISSING
+        lid for lid, match in matches.items() if _receipt_missing_marked(match.get("reason"))
     }
 
 
@@ -218,9 +229,27 @@ def _record_receipt_review(matches: dict[str, dict[str, Any]], line_id: str, row
         current["reason"] = row["reasoning"]
 
 
-def _record_ai_match(matches: dict[str, dict[str, Any]], line_id: str, result: dict[str, Any]) -> None:
+def _receipt_assessment_key(analyses: list[dict[str, Any]]) -> str:
+    # A no-match result only applies to the scan data that was checked.
+    return sha256(json.dumps(analyses, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _automatic_match(receipt_path: str, confidence: float, reason: str) -> dict[str, Any]:
+    return {"best_receipt": receipt_path, "confidence": confidence, "reason": reason, "auto_matched": True}
+
+
+def _record_ai_match(
+    matches: dict[str, dict[str, Any]], line_id: str, result: dict[str, Any], assessment_key: str,
+) -> None:
     paths = matches.get(line_id, {}).get("review_receipts")
-    matches[line_id] = {**result, "review_receipts": paths} if paths and not result.get("best_receipt") else result
+    match = dict(result)
+    if match.get("best_receipt"):
+        match["auto_matched"] = True
+    else:
+        match["receipt_assessment"] = assessment_key
+        if paths:
+            match["review_receipts"] = paths
+    matches[line_id] = match
 
 
 def _unreserved_receipts(
@@ -457,22 +486,71 @@ class ExpenseService:
 
     def get_dashboard_stats(self) -> DashboardStats:
         txns = self.get_transactions()
-        receipts = self.get_receipts()
+        receipts = {
+            doc.source_file: doc for doc in self.get_receipts()
+            if Path(doc.source_file).expanduser().is_file()
+        }
+        stats = DashboardStats(total_transactions=len(txns), total_receipts=len(receipts))
+        if not txns:
+            return stats
+
+        matches = load_receipt_line_matches(self.app_dir)
         approved = load_approved_matches(self.app_dir)
-        high = sum(1 for t in txns if t.match_status == "high")
-        med = sum(1 for t in txns if t.match_status == "medium")
-        unmatched = sum(1 for t in txns if t.match_status in ("unmatched", "low"))
-        classified = sum(1 for t in txns if t.expense_type)
-        return DashboardStats(
-            total_transactions=len(txns),
-            total_receipts=len(receipts),
-            matched_high=high,
-            matched_medium=med,
-            unmatched=unmatched,
-            classified=classified,
-            unclassified=len(txns) - classified,
-            approved=len(approved),
-            ready_to_submit=(unmatched == 0 and classified == len(txns) and len(txns) > 0),
+        assessment_key = (
+            _receipt_assessment_key(load_analyses_snapshot(self.app_dir))
+            if receipts and all(doc.analyzed for doc in receipts.values()) else ""
+        )
+        for txn in txns:
+            match = matches.get(txn.line_id, {})
+            receipt = txn.matched_receipt
+            checked = bool(assessment_key and match.get("receipt_assessment") == assessment_key)
+            if not _receipt_missing_marked(txn.match_reason):
+                if receipt and (receipt in receipts or Path(receipt).expanduser().is_file()):
+                    if approved.get(txn.line_id, {}).get("source_file") != receipt:
+                        stats.needs_review += 1
+                        continue
+                elif any(path in receipts for path in txn.review_receipts) or (
+                    checked and match.get("decision") == "review"
+                ):
+                    stats.needs_review += 1
+                    continue
+                else:
+                    if receipt or (checked and match.get("decision") == "no_match"):
+                        stats.needs_receipt += 1
+                    else:
+                        stats.not_assessed += 1
+                    continue
+
+            if not txn.expense_type:
+                stats.needs_expense_type += 1
+            elif not txn.report_id:
+                stats.needs_report += 1
+            else:
+                stats.ready += 1
+        return stats
+
+    def get_dashboard_impact(self) -> DashboardImpact:
+        first_credit: dict[str, datetime] = {}
+        for report in self.history.list():
+            if report.get("recovered"):
+                continue
+            for expense in report["expenses"]:
+                if expense["kind"] != "credit_card":
+                    continue
+                match = expense["match"]
+                if match.get("auto_matched") is not True or match.get("autofilled_for_report") != report["report_id"]:
+                    continue
+                submitted_at = datetime.fromisoformat(report["submitted_at"].replace("Z", "+00:00"))
+                line_id = expense["id"]
+                first_credit[line_id] = min(submitted_at, first_credit.get(line_id, submitted_at))
+
+        month = date.today().replace(day=1)
+        return DashboardImpact(
+            lines_this_month=sum(
+                stamp.astimezone().date().replace(day=1) == month
+                for stamp in first_credit.values()
+            ),
+            lines_all_time=len(first_credit),
         )
 
     def get_match_review_queue(self) -> list[MatchReviewItem]:
@@ -1075,11 +1153,7 @@ class ExpenseService:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
                 if old_conf >= conf:
                     continue
-            existing_matches[tid] = {
-                "best_receipt": rid,
-                "confidence": conf,
-                "reason": str(row.get("reasoning", "Deterministic match")),
-            }
+            existing_matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]))
             updated_ids.add(tid)
 
         self._save_matches_with_details(lines, analyses, existing_matches, self.get_receipt_ai_config())
@@ -1101,7 +1175,7 @@ class ExpenseService:
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             path = str(match.get("best_receipt") or "")
-            if not path and match.get("reason") != _USER_MARKED_RECEIPT_MISSING:
+            if not path and not _receipt_missing_marked(match.get("reason")):
                 continue
             needs_type = not _line_expense_type(match, options)
             needs_description = ai.generate_rich_descriptions and path and not valid_rich_description(
@@ -1160,7 +1234,8 @@ class ExpenseService:
                     save_receipt_line_matches(self.app_dir, current)
 
     def run_full_matching_pipeline(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
-        """Full matching pipeline: deterministic pass then LLM for remaining items."""
+        """Match by rule first, then use the selected model for remaining items."""
+        from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
 
@@ -1171,7 +1246,7 @@ class ExpenseService:
             activity_log.emit("error", "No transactions loaded")
             return {"error": "No transactions loaded"}
         existing_matches = load_receipt_line_matches(self.app_dir)
-        if not analyses and not any(m.get("reason") == _USER_MARKED_RECEIPT_MISSING for m in existing_matches.values()):
+        if not analyses and not any(_receipt_missing_marked(m.get("reason")) for m in existing_matches.values()):
             activity_log.emit("error", "No receipts analyzed")
             return {"error": "No receipts analyzed"}
 
@@ -1215,11 +1290,7 @@ class ExpenseService:
                 "cache",
                 f"{tid[:12]}\u2026 \u2192 {receipt_name} ({int(conf * 100)}%)",
             )
-            existing_matches[tid] = {
-                "best_receipt": rid,
-                "confidence": conf,
-                "reason": str(row.get("reasoning", "Deterministic match")),
-            }
+            existing_matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]))
             deterministic_ids.add(tid)
 
         save_receipt_line_matches(self.app_dir, existing_matches)
@@ -1227,21 +1298,16 @@ class ExpenseService:
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
 
         # -- Phase 2: LLM for remaining --
-        if ai.mode == "local" or not analyses:
+        if not analyses:
             self._save_matches_with_details(lines, analyses, existing_matches, ai)
-        if ai.mode == "local":
-            activity_log.emit("info", "On-device matching complete. Review any unmatched transactions manually.")
             return {"deterministic_updated": det_updated, "llm_updated": 0, "total": len(lines)}
-        if not ai.api_key:
+        if ai.mode == "openai" and not ai.api_key:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
             return {
                 "deterministic_updated": det_updated,
                 "llm_updated": 0,
                 "total": len(lines),
             }
-        if not analyses:
-            return {"deterministic_updated": det_updated, "llm_updated": 0, "total": len(lines)}
-
         matches = load_receipt_line_matches(self.app_dir)
         unmatched: list[dict] = []
         for line in lines:
@@ -1263,13 +1329,13 @@ class ExpenseService:
                 "total": len(lines),
             }
 
-        activity_log.emit(
-            "step", f"Phase 2 \u2014 LLM matching ({len(unmatched)} items)"
-        )
+        provider = "Qwen" if ai.mode == "local" else ai.label
+        activity_log.emit("step", f"Phase 2 \u2014 {provider} matching ({len(unmatched)} items)")
 
         from receipt_matching import match_one_expense_line_to_receipts
 
         llm_ids: set[str] = set()
+        assessment_key = _receipt_assessment_key(analyses)
         consecutive_connection_errors = 0
         _CONNECTION_ERROR_LIMIT = 3
         total_to_check = len(unmatched)
@@ -1283,20 +1349,23 @@ class ExpenseService:
             amount = str(line.get("amount", "")).strip()
 
             activity_log.mark_item_processing(lid)
-            activity_log.emit("llm", f"Sending to LLM: {merchant} ({amount})")
+            activity_log.emit("llm", f"Checking with {provider}: {merchant} ({amount})")
 
             try:
                 result = match_one_expense_line_to_receipts(
-                    api_key=ai.api_key,
-                    model=ai.model,
+                    ai=ai,
+                    app_dir=self.app_dir,
+                    cancel_check=activity_log.is_cancel_requested,
                     line=line,
                     analyses=available_analyses,
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=lambda msg: activity_log.emit("llm", msg),
                 )
+                if ai.mode == "local" and activity_log.is_cancel_requested():
+                    break
                 consecutive_connection_errors = 0
-                _record_ai_match(matches, lid, result)
+                _record_ai_match(matches, lid, result, assessment_key)
                 if result.get("best_receipt"):
                     rname = Path(str(result["best_receipt"])).name
                     rconf = float(result.get("confidence", 0))
@@ -1307,7 +1376,11 @@ class ExpenseService:
                     llm_ids.add(lid)
                 else:
                     activity_log.emit("info", f"{merchant}: {result['reason']}")
+            except LocalScanCancelled:
+                break
             except Exception as exc:
+                if ai.mode == "local":
+                    raise
                 exc_text = f"{exc!r}"
                 is_connection_error = any(
                     kw in exc_text.upper()
@@ -1340,10 +1413,11 @@ class ExpenseService:
 
         self._save_matches_with_details(lines, analyses, matches, ai)
         llm_updated = len(llm_ids)
-        activity_log.emit(
-            "success",
-            f"Pipeline complete \u2014 deterministic: {det_updated}, LLM: {llm_updated}",
-        )
+        if not activity_log.is_cancel_requested():
+            activity_log.emit(
+                "success",
+                f"Pipeline complete \u2014 deterministic: {det_updated}, {provider}: {llm_updated}",
+            )
         return {
             "deterministic_updated": det_updated,
             "llm_updated": llm_updated,
@@ -1354,6 +1428,7 @@ class ExpenseService:
         self, line_ids: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
     ) -> dict[str, Any]:
         """Re-run deterministic + LLM matching for specific line IDs only."""
+        from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
         from receipt_matching import match_one_expense_line_to_receipts
@@ -1382,8 +1457,7 @@ class ExpenseService:
         if not analyses:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
             return {"error": "No receipts analyzed. Existing matches were not changed."}
-        for lid in lid_set:
-            matches.pop(lid, None)
+        previous = {lid: matches.pop(lid) for lid in lid_set if lid in matches}
 
         # Exclude receipts already matched to lines NOT in this rescan set
         # to prevent a rescanned line from "stealing" another line's receipt.
@@ -1415,15 +1489,13 @@ class ExpenseService:
             if not rid or conf < 0.60:
                 _record_receipt_review(matches, tid, row)
                 continue
-            matches[tid] = {
-                "best_receipt": rid,
-                "confidence": conf,
-                "reason": str(row.get("reasoning", "Deterministic match")),
-            }
+            matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]))
             deterministic_ids.add(tid)
 
         llm_ids: set[str] = set()
-        if ai.mode == "openai" and ai.api_key:
+        reviewed_ids: set[str] = set()
+        if ai.mode == "local" or ai.api_key:
+            assessment_key = _receipt_assessment_key(analyses)
             still_unmatched = [
                 l for l in target_lines
                 if str(l.get("line_id", "")).strip() not in matches
@@ -1440,15 +1512,22 @@ class ExpenseService:
                 activity_log.emit("llm", f"Rescanning {i+1}/{len(still_unmatched)}: {merchant}")
                 try:
                     result = match_one_expense_line_to_receipts(
-                        api_key=ai.api_key, model=ai.model,
+                        ai=ai, app_dir=self.app_dir, cancel_check=activity_log.is_cancel_requested,
                         line=line, analyses=available_analyses, transactions=lines, merchant_aliases=aliases,
                         on_status=lambda msg: activity_log.emit("llm", msg),
                     )
+                    if ai.mode == "local" and activity_log.is_cancel_requested():
+                        break
                     consecutive_connection_errors = 0
-                    _record_ai_match(matches, lid, result)
+                    _record_ai_match(matches, lid, result, assessment_key)
+                    reviewed_ids.add(lid)
                     if result.get("best_receipt"):
                         llm_ids.add(lid)
+                except LocalScanCancelled:
+                    break
                 except Exception as exc:
+                    if ai.mode == "local":
+                        raise
                     exc_text = f"{exc!r}"
                     is_conn = any(
                         kw in exc_text.upper()
@@ -1468,12 +1547,20 @@ class ExpenseService:
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
-        elif ai.mode == "openai":
+        else:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
+        cancelled = activity_log.is_cancel_requested()
+        if ai.mode == "local" and cancelled:
+            for lid in lid_set - deterministic_ids - reviewed_ids:
+                if lid in previous:
+                    matches[lid] = previous[lid]
+                else:
+                    matches.pop(lid, None)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
         det_updated, llm_updated = len(deterministic_ids), len(llm_ids)
-        activity_log.emit("success", f"Rescan complete \u2014 det: {det_updated}, LLM: {llm_updated}")
+        if not cancelled:
+            activity_log.emit("success", f"Rescan complete \u2014 det: {det_updated}, LLM: {llm_updated}")
         return {"deterministic_updated": det_updated, "llm_updated": llm_updated}
 
     def run_llm_matching(self, on_status=None) -> dict[str, Any]:
@@ -1506,6 +1593,7 @@ class ExpenseService:
             return {"updated": 0, "message": "All lines already matched"}
 
         updated_ids: set[str] = set()
+        assessment_key = _receipt_assessment_key(analyses)
         consecutive_connection_errors = 0
         for i, line in enumerate(unmatched):
             if activity_log.is_cancel_requested():
@@ -1515,8 +1603,7 @@ class ExpenseService:
             log(f"Matching {i+1}/{len(unmatched)}: {line.get('merchant_name', 'unknown')}")
             try:
                 result = match_one_expense_line_to_receipts(
-                    api_key=ai.api_key,
-                    model=ai.model,
+                    ai=ai,
                     line=line,
                     analyses=available_analyses,
                     transactions=lines,
@@ -1524,7 +1611,7 @@ class ExpenseService:
                     on_status=log,
                 )
                 consecutive_connection_errors = 0
-                _record_ai_match(matches, lid, result)
+                _record_ai_match(matches, lid, result, assessment_key)
                 if result.get("best_receipt"):
                     updated_ids.add(lid)
             except Exception as exc:
@@ -1926,6 +2013,23 @@ class ExpenseService:
     # Submission automation
     # ------------------------------------------------------------------
 
+    def _record_report_autofill(
+        self, report_id: str, assisted_receipts: dict[str, str], applied_line_ids: set[str],
+    ) -> None:
+        credited = assisted_receipts.keys() & applied_line_ids
+        if not credited:
+            return
+        with self._state_lock:
+            matches = load_receipt_line_matches(self.app_dir)
+            changed = False
+            for lid in credited:
+                match = matches.get(lid, {})
+                if match.get("auto_matched") is True and match.get("best_receipt") == assisted_receipts[lid]:
+                    match["autofilled_for_report"] = report_id
+                    changed = True
+            if changed:
+                save_receipt_line_matches(self.app_dir, matches)
+
     def run_submission(
         self,
         report_id: str,
@@ -1979,6 +2083,7 @@ class ExpenseService:
         rich = raw.get("generate_rich_descriptions") is True
 
         submission_lines: list[SubmissionLine] = []
+        assisted_receipts: dict[str, str] = {}
         missing_type = 0
         for lid in sorted(line_ids):
             line = lines_by_id.get(lid, {})
@@ -2002,6 +2107,9 @@ class ExpenseService:
             if not expense_type:
                 missing_type += 1
                 continue
+            if not is_missing and receipt_path and accepted.get("auto_matched") is True:
+                if Path(receipt_path).expanduser().is_file():
+                    assisted_receipts[lid] = receipt_path
             page_index = line.get("page_index")
             row_index = line.get("row_index")
             submission_lines.append(SubmissionLine(
@@ -2070,6 +2178,11 @@ class ExpenseService:
                 "completed": True,
                 "result": result,
             })
+            try:
+                self._record_report_autofill(report_id, assisted_receipts, set(result.get("card_expense_details", {})))
+            except OSError as exc:
+                from web.activity_log import activity_log
+                activity_log.emit("warning", f"Could not record the local time estimate for this report: {exc}")
             return result
         except OracleOperationCancelled:
             self.discard_pending_submission(report_id)

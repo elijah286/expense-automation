@@ -1,4 +1,4 @@
-"""Shortlist receipt analyses locally and let OpenAI confirm or decline a match."""
+"""Shortlist receipt analyses locally and let the selected model confirm or decline a match."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from matching.pipeline import (
     amounts_indistinguishable,
     receipt_match_evidence,
 )
-from receipt_ai import structured_json_format
+from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
 
 
 _PHOTOS_EXPORT_UUID_RE = re.compile(
@@ -182,30 +182,27 @@ def _no_link(reason: str, *, review: bool = False) -> dict[str, Any]:
     }
 
 
-def _parse_single_line_match_response(
-    raw_text: str,
+def _validate_match_decision(
+    decision: object,
     candidates: dict[str, _Candidate],
+    provider: str,
 ) -> dict[str, Any]:
-    try:
-        decision = json.loads(raw_text)
-    except json.JSONDecodeError:
-        raise RuntimeError("OpenAI did not return valid receipt match JSON.") from None
     if not isinstance(decision, dict) or decision.get("decision") not in ("match", "review", "no_match"):
-        raise RuntimeError("OpenAI did not return a valid receipt match decision.")
+        raise RuntimeError(f"{provider} did not return a valid receipt match decision.")
     if decision["decision"] == "no_match":
-        return _no_link("OpenAI found no convincing match.")
+        return _no_link(f"{provider} found no convincing match.")
     if decision["decision"] == "review":
-        return _no_link("OpenAI could not confirm a receipt.", review=True)
+        return _no_link(f"{provider} could not confirm a receipt.", review=True)
 
     selected_id = decision.get("candidate_id")
     if selected_id is None:
-        return _no_link("OpenAI did not select a receipt.", review=True)
+        return _no_link(f"{provider} did not select a receipt.", review=True)
     if not isinstance(selected_id, str) or selected_id not in candidates:
-        raise RuntimeError("OpenAI selected a receipt outside the shortlist.")
+        raise RuntimeError(f"{provider} selected a receipt outside the shortlist.")
     selected = candidates[selected_id]
     best = next(iter(candidates.values()))
     if not selected.can_link or selected.rank != best.rank:
-        return _no_link("OpenAI's choice was not supported by the strongest local evidence.", review=True)
+        return _no_link(f"{provider}'s choice was not supported by the strongest local evidence.", review=True)
     gap = selected.evidence.date_gap
     return {
         "best_receipt": selected.path,
@@ -221,18 +218,17 @@ def _parse_single_line_match_response(
 
 def match_one_expense_line_to_receipts(
     *,
-    api_key: str,
-    model: str,
+    ai: ReceiptAIConfig,
     line: dict[str, Any],
     analyses: list[dict[str, Any]],
     transactions: list[dict[str, Any]] | None = None,
     merchant_aliases: Mapping[str, str] | None = None,
     http_verify_preferred: str | None = None,
     on_status: Callable[[str], None] | None = None,
+    app_dir: Path | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Match one transaction without turning uncertainty into a receipt link."""
-    from openai import APIError
-
     log = on_status or (lambda _s: None)
     lid = str(line.get("line_id") or "").strip()
     if not lid:
@@ -278,20 +274,36 @@ def match_one_expense_line_to_receipts(
         "name to English only when helpful; otherwise set translated_merchant_name=null.\n\n"
         + json.dumps(details, ensure_ascii=False)
     )
-    response_format = structured_json_format("receipt_match", {
+    properties = {
         "decision": {"type": "string", "enum": ["match", "review", "no_match"]},
         "candidate_id": {"type": ["string", "null"], "enum": [*candidates, None]},
         "translated_merchant_name": {"type": ["string", "null"]},
-    })
+    }
+    if ai.mode == "local":
+        from local_qwen import LOCAL_MODEL_NAME, local_reader
+
+        if app_dir is None:
+            raise ValueError(f"{LOCAL_MODEL_NAME} requires an application data directory.")
+        log(f"Qwen: matching line {lid} against {len(candidates)} receipt candidate(s) on this device.")
+        read = local_reader(app_dir, prompt=prompt, schema=json_object_schema(properties))
+        decision = read(None, cancel_check or (lambda: False))
+        return _validate_match_decision(decision, candidates, "Qwen")
+
+    from openai import APIError
+
     log(f"OpenAI: matching line {lid} against {len(candidates)} receipt candidate(s).")
-    with build_openai_client(api_key, http_verify_preferred=http_verify_preferred) as client:
+    with build_openai_client(ai.api_key, http_verify_preferred=http_verify_preferred) as client:
         try:
             response = client.responses.create(
-                model=model, input=prompt, text=response_format, store=False,
+                model=ai.model, input=prompt, text=structured_json_format("receipt_match", properties), store=False,
             )
         except APIError as exc:
             hint = openai_tls_troubleshooting_hint(exc)
             status = getattr(exc, "status_code", None)
             error = f"HTTP {status}" if status is not None else type(exc).__name__
             raise RuntimeError(f"OpenAI match request failed ({error}).{hint}") from None
-    return _parse_single_line_match_response(response.output_text or "", candidates)
+    try:
+        decision = json.loads(response.output_text or "")
+    except json.JSONDecodeError:
+        raise RuntimeError("OpenAI did not return valid receipt match JSON.") from None
+    return _validate_match_decision(decision, candidates, "OpenAI")

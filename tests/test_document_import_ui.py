@@ -2,7 +2,7 @@
 
 import base64
 import io
-import os
+import re
 import socket
 import subprocess
 import sys
@@ -11,10 +11,20 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
+
+from expense_lines_cache import (
+    save_analyses_snapshot,
+    save_approved_matches,
+    save_expense_lines_cache,
+    save_receipt_line_matches,
+)
+from persistence.atomic_json import atomic_write_json
+from web.service import ExpenseService
 
 
 _SERVER = """
@@ -24,9 +34,11 @@ import web.env_paths
 root = Path(sys.argv[1])
 web.env_paths.user_data_dir = lambda: root
 import web.app as module
+from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
 module.svc = ExpenseService(root)
 module.svc.credentials_ready = lambda: (root / 'setup-complete').exists()
+module.svc.get_receipt_ai_config = lambda: ReceiptAIConfig('fixture', '', mode='local')
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
 module._ensure_update_check = lambda: None
@@ -101,7 +113,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.page.route("**/*", lambda route: route.continue_()
                         if route.request.url.startswith(self.base + "/") else route.abort())
 
-    def _drop_files(self, *names):
+    def _drop_files(self, *names, selector=".page-container"):
         transfer = self.page.evaluate_handle(
             """([names, image]) => {
                 const transfer = new DataTransfer();
@@ -113,7 +125,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
         )
         try:
             for event in ("dragenter", "dragover", "drop"):
-                self.page.locator(".page-container").first.dispatch_event(event, {"dataTransfer": transfer})
+                self.page.locator(selector).first.dispatch_event(event, {"dataTransfer": transfer})
         finally:
             transfer.dispose()
 
@@ -163,6 +175,106 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self._drop_files("uncategorized.png")
         expect(self.page).to_have_url(self.base + "/documents")
         self._expect_highlighted("uncategorized.png")
+
+    def test_dashboard_preserves_settings_handoff_then_links_to_oracle_import(self):
+        self.setup_marker.unlink()
+        self.addCleanup(self.setup_marker.touch)
+        self.page.goto(self.base + "/")
+        expect(self.page).to_have_url(self.base + "/settings")
+
+        self.setup_marker.touch()
+        self.page.goto(self.base + "/")
+        self.page.get_by_role("button", name="Import from Oracle").click()
+        expect(self.page).to_have_url(self.base + "/transactions")
+        expect(self.page.get_by_role("button", name="Scrape Transactions")).to_be_visible()
+
+    def test_dashboard_promotes_receipt_upload_only_after_matching_checks_the_files(self):
+        save_expense_lines_cache(self.data_dir, [
+            {"line_id": "one", "merchant_name": "Sample Hotel", "amount": "42.00", "currency": "USD"},
+        ])
+        self.addCleanup(save_expense_lines_cache, self.data_dir, [])
+        self.addCleanup(save_analyses_snapshot, self.data_dir, [])
+        self.page.set_viewport_size({"width": 375, "height": 680})
+        self.page.emulate_media(color_scheme="dark")
+        self.page.goto(self.base + "/")
+        expect(self.page.locator("body")).to_have_class(re.compile(r"\bbody--dark\b"))
+        nav = self.page.locator(".hamburger-btn")
+        transactions = self.page.get_by_role("link", name=re.compile("Transactions$")).first
+        nav.click()
+        transactions.click()
+        expect(self.page).to_have_url(self.base + "/transactions")
+        self.page.goto(self.base + "/")
+        expect(self.page.get_by_role("heading", name="Find matches first")).to_be_visible()
+        expect(self.page.get_by_text("1 not yet assessed", exact=True)).to_be_visible()
+
+        available = ExpenseService(self.data_dir).get_receipts()
+        save_analyses_snapshot(self.data_dir, [{"source_file": receipt.source_file} for receipt in available])
+        self.page.get_by_role("button", name="Run Auto-Match").click()
+        expect(self.page.get_by_text("Local model: performance and battery", exact=True)).to_be_visible()
+        self.page.get_by_role("button", name="Continue with Qwen").click()
+        expect(self.page.get_by_role("heading", name="1 transaction needs a receipt")).to_be_visible(timeout=10000)
+
+        dashboard = self.page.locator(".dashboard")
+        hero = self.page.get_by_role("region", name="Next up")
+        snapshot = self.page.get_by_role("region", name="Workspace snapshot")
+        self.assertTrue(dashboard.evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertLess(hero.bounding_box()["y"], snapshot.bounding_box()["y"])
+        choose = hero.get_by_role("button", name="Choose files")
+        expect(choose).to_be_in_viewport()
+        self.page.set_viewport_size({"width": 1280, "height": 720})
+        self.page.emulate_media(color_scheme="light")
+        with self.page.expect_file_chooser() as picker:
+            choose.focus()
+            choose.press("Enter")
+        picker.value.set_files({"name": "dashboard-picker.png", "mimeType": "image/png", "buffer": self.image})
+        expect(self.page).to_have_url(self.base + "/documents")
+        self._expect_highlighted("dashboard-picker.png")
+
+        self.page.goto(self.base + "/")
+        expect(self.page.get_by_role("heading", name="Find matches first")).to_be_visible()
+        self._drop_files("dashboard-drop.png", selector=".dashboard-drop")
+        expect(self.page).to_have_url(self.base + "/documents")
+        self._expect_highlighted("dashboard-drop.png")
+
+    def test_dashboard_shows_ready_action_and_local_time_estimate(self):
+        service = ExpenseService(self.data_dir)
+        receipt = str(self.data_dir / "fixture.png")
+        save_expense_lines_cache(self.data_dir, [{"line_id": "ready", "merchant_name": "Sample Hotel"}])
+        self.addCleanup(save_expense_lines_cache, self.data_dir, [])
+        save_receipt_line_matches(self.data_dir, {
+            "ready": {"best_receipt": receipt, "confidence": 0.95, "suggested_expense_type": "Hotel"},
+        })
+        self.addCleanup(save_receipt_line_matches, self.data_dir, {})
+        save_approved_matches(self.data_dir, {"ready": {"source_file": receipt}})
+        self.addCleanup(save_approved_matches, self.data_dir, {})
+        atomic_write_json(service._settings_path(), {"portal_expense_types": ["Hotel"]})
+        self.addCleanup(service._settings_path().unlink, missing_ok=True)
+        service.assign_transactions_to_report(["ready"], self.report_id)
+        self.addCleanup(service.assign_transactions_to_report, ["ready"], None)
+
+        previous = service.history.create({
+            "report_name": "Earlier report",
+            "report_id": "earlier",
+            "submitted_at": datetime.now(timezone.utc).isoformat(),
+            "receipts": [],
+            "expenses": [
+                {"kind": "credit_card", "id": f"completed-{i}", "match": {
+                    "auto_matched": True, "autofilled_for_report": "earlier",
+                }} for i in range(24)
+            ],
+        })
+        self.addCleanup((service.history.root / previous / "report.json").unlink)
+
+        self.page.goto(self.base + "/")
+        expect(self.page.get_by_role("heading", name="Ready for Oracle")).to_be_visible()
+        expect(self.page.get_by_text("1 of 1 ready", exact=True)).to_be_visible()
+        impact = self.page.get_by_role("region", name="Personal impact")
+        expect(impact.get_by_text("48 min", exact=True)).to_be_visible()
+        expect(impact.get_by_text("On this device", exact=True)).to_be_visible()
+        impact.get_by_text("How this is estimated", exact=True).click()
+        expect(impact.get_by_text("24 assisted card lines this month", exact=False)).to_be_visible()
+        self.page.get_by_role("button", name="Open Submit").click()
+        expect(self.page).to_have_url(self.base + "/submit")
 
 
 if __name__ == "__main__":

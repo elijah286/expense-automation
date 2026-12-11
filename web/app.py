@@ -62,7 +62,17 @@ else:
     except Exception:
         pass
 
-from web.service import ExpenseService, ExpenseReportGroup, MatchReviewItem, ReceiptDoc, ReportReadiness, TransactionRow
+from web.service import (
+    ESTIMATED_MINUTES_PER_ASSISTED_LINE,
+    DashboardImpact,
+    DashboardStats,
+    ExpenseReportGroup,
+    ExpenseService,
+    MatchReviewItem,
+    ReceiptDoc,
+    ReportReadiness,
+    TransactionRow,
+)
 from web.activity_log import activity_log
 from web.manual_expenses import ManualExpenseStore
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
@@ -194,7 +204,7 @@ async def _run_local_model(
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
     on_done: Callable[[Any], None] | None = None,
 ) -> None:
-    title = "Local model (BETA): performance and battery"
+    title = "Local model: performance and battery"
     with ui.dialog().props(f'persistent aria-label="{title}"') as dialog, ui.card().classes(
         "w-full max-w-lg gap-4 rounded-xl p-6"
     ):
@@ -483,7 +493,7 @@ async def _run_matching_job(
     ai = await _confirm_receipt_ai(action)
     if not ai:
         return
-    if ai.mode == "local" and (ai.generate_rich_descriptions or svc.get_portal_expense_types()):
+    if ai.mode == "local":
         await _run_local_model(
             "Matching", action, lambda on_status, _: fn(ai, on_status),
             target=target, on_started=on_started,
@@ -494,14 +504,14 @@ async def _run_matching_job(
             on_started()
 
 
-async def _start_auto_match(*, report_id: str = ""):
+async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], None] | None = None):
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
     target = _activity_target("/matching", report_id)
 
     async def _match():
         await _run_matching_job(
             "match receipts", lambda ai, on_status: svc.run_full_matching_pipeline(on_status=on_status, ai=ai),
-            "Matching complete", target=target,
+            "Matching complete", target=target, on_started=on_started,
         )
 
     unscanned = [r for r in svc.get_receipts() if not r.analyzed]
@@ -549,6 +559,7 @@ async def _start_auto_match(*, report_id: str = ""):
                     "scan and match receipts",
                     _do_scan,
                     target=target,
+                    on_started=on_started,
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -765,16 +776,9 @@ _TERMINAL_JS = """\
   hdr.addEventListener('click',function(){
     setCollapsed(!wrap.classList.contains('terminal-collapsed'));
   });
-  document.getElementById('global-activity-open')?.addEventListener('click',function(){
-    emitEvent('open_active_work');
-  });
-  function stopTask(){
-    fetch('/api/cancel-task',{method:'POST'});
-  }
-  document.getElementById('global-activity-stop')?.addEventListener('click',stopTask);
   document.getElementById('terminal-stop-btn')?.addEventListener('click',function(e){
     e.stopPropagation();
-    stopTask();
+    fetch('/api/cancel-task',{method:'POST'});
     this.style.display='none';
   });
 
@@ -863,7 +867,7 @@ _TERMINAL_JS = """\
 """
 
 
-def _build_terminal(update_local_banner: Callable[[dict[str, Any], str], None] | None = None):
+def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | None = None):
     """Inject the live terminal panel at the bottom of every page."""
     ui.html(_TERMINAL_HTML)
     ui.run_javascript(_TERMINAL_JS)
@@ -915,17 +919,14 @@ def _build_terminal(update_local_banner: Callable[[dict[str, Any], str], None] |
             )
             seen[0] = new_count
 
-        active = state.get("active_task", "")
-        local_model = state["local_model"]
-        badge_text = ""
+        active = state["active_task"]
+        details = [state["progress_label"]] if state["progress_label"] else []
+        if (progress := state["progress"]) is not None:
+            percent = 100 if progress == 1.0 else min(99, round(progress * 100))
+            details.insert(0, f"{percent}%")
         if active:
-            label = state["progress_label"]
-            details = [label] if label else []
-            if (progress := state["progress"]) is not None:
-                percent = 100 if progress == 1.0 else min(99, round(progress * 100))
-                details.insert(0, f"{percent}%")
             badge_text = f"{active} ({', '.join(details)})" if details else active
-            show_stop = "none" if local_model and state["cancel_requested"] else "inline"
+            show_stop = "none" if state["cancel_requested"] else "inline"
             js.append(
                 'var b=document.getElementById("terminal-badge");'
                 'if(b)b.classList.add("terminal-badge-active");'
@@ -933,10 +934,6 @@ def _build_terminal(update_local_banner: Callable[[dict[str, Any], str], None] |
                 f'if(bt)bt.textContent={json.dumps(badge_text)};'
                 'var sb=document.getElementById("terminal-stop-btn");'
                 f'if(sb)sb.style.display="{show_stop}";'
-                'var ga=document.getElementById("global-activity");'
-                f'if(ga)ga.classList.toggle("ga-on",{json.dumps(not local_model)});'
-                'var gat=document.getElementById("global-activity-text");'
-                f'if(gat)gat.textContent={json.dumps(badge_text)};'
             )
         else:
             js.append(
@@ -944,12 +941,13 @@ def _build_terminal(update_local_banner: Callable[[dict[str, Any], str], None] |
                 'if(b)b.classList.remove("terminal-badge-active");'
                 'var sb=document.getElementById("terminal-stop-btn");'
                 'if(sb)sb.style.display="none";'
-                'var ga=document.getElementById("global-activity");'
-                'if(ga)ga.classList.remove("ga-on");'
             )
 
-        if update_local_banner:
-            update_local_banner(state, badge_text)
+        if update_activity:
+            update_activity(
+                state,
+                f"Paused: {pause[1]}" if pause and decision is not None else " · ".join(details),
+            )
 
         processing = list(state.get("processing_items", set()))
         pjson = json.dumps(processing)
@@ -1249,20 +1247,82 @@ body.body--dark .q-drawer { background: #0f172a !important; border-right: 1px so
     align-self: flex-end;
 }
 
-.stat-card {
+.dashboard {
+    --dashboard-accent: #304fbf;
+    display: grid;
+    gap: 16px;
+    padding-top: clamp(24px, 4vw, 44px);
+    padding-inline: clamp(16px, 4vw, 40px);
+    max-width: 1220px;
+}
+body.body--dark .dashboard { --dashboard-accent: #a8c1ff; }
+.dashboard h1, .dashboard h2 { margin: 0; color: var(--text-primary); font-weight: 700; }
+.dashboard h1 { font-size: clamp(1.8rem, 4vw, 2.55rem); line-height: 1.13; letter-spacing: -0.045em; }
+.dashboard h2 { font-size: 1rem; line-height: 1.25; letter-spacing: -0.015em; }
+.dashboard-heading { margin-bottom: 4px; }
+.dashboard-heading .dashboard-muted { margin-top: 6px; }
+.dashboard-muted { color: var(--text-muted); }
+.dashboard-eyebrow {
+    font-size: .69rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .12em;
+    color: var(--dashboard-accent);
+}
+.dashboard-hero, .dashboard-details {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    gap: 16px;
+}
+.dashboard-hero, .dashboard-snapshot, .dashboard-panel {
     background: var(--bg-card);
-    border-radius: 12px;
-    padding: 24px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
-    transition: box-shadow 0.2s;
-    height: 90px;
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+}
+.dashboard-hero {
+    padding: clamp(14px, 3vw, 24px);
+    align-items: center;
+    background: linear-gradient(120deg, var(--bg-row-selected), var(--bg-card) 80%);
+}
+.dashboard-next { display: grid; gap: 6px; justify-items: start; min-width: 0; }
+.dashboard-next h2 { font-size: clamp(1.25rem, 2.6vw, 1.65rem); }
+.dashboard-next .dashboard-action { margin-top: 7px; }
+.dashboard .dashboard-primary { background: #2d49b3; color: #fff; border-radius: 8px; }
+.dashboard-drop {
     display: flex;
     align-items: center;
-    cursor: pointer;
+    gap: 10px 12px;
+    flex-wrap: wrap;
+    min-width: 0;
+    padding: clamp(12px, 2vw, 18px);
+    border: 1px dashed var(--dashboard-accent);
+    border-radius: 10px;
+    background: var(--bg-card);
 }
-.stat-card:hover { box-shadow: 0 4px 12px rgba(0,0,0,0.12); }
-.stat-number { font-size: 2rem; font-weight: 700; line-height: 1.2; }
-.stat-label { font-size: 0.85rem; color: var(--text-muted); margin-top: 4px; font-weight: 500; }
+.dashboard-drop .q-icon { color: var(--dashboard-accent); }
+.dashboard-drop .q-btn { margin-inline-start: auto; }
+.dashboard-snapshot {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.dashboard-stat {
+    display: block;
+    min-width: 0;
+    padding: 11px clamp(9px, 2vw, 17px);
+    color: var(--text-primary);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+}
+.dashboard-stat + .dashboard-stat { border-inline-start: 1px solid var(--border-default); }
+.dashboard-stat:hover { background: var(--bg-row-hover-blue); border-radius: 12px; }
+.dashboard-stat:focus-visible { outline: 2px solid var(--dashboard-accent); outline-offset: -2px; border-radius: 12px; }
+.dashboard-number { font-size: clamp(1.3rem, 3vw, 1.7rem); font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.dashboard-panel { padding: 16px; min-width: 0; }
+.dashboard-panel-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; justify-content: space-between; margin-bottom: 10px; }
+.dashboard-pill { border-radius: 999px; border: 1px solid var(--border-default); padding: 3px 8px; }
+.dashboard-progress { margin-bottom: 8px; }
+.dashboard-link { color: var(--dashboard-accent); font-weight: 600; text-decoration: underline; }
+.dashboard details summary { cursor: pointer; margin-top: 6px; }
 
 .confidence-badge {
     display: inline-flex;
@@ -1828,48 +1888,61 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
     vertical-align: middle;
 }
 
-/* ---- Global header activity indicator ---- */
+/* ---- Shared activity banner ---- */
 
-.global-activity {
-    display: none;
-    align-items: center;
-    margin-left: 16px;
-    border-radius: 20px;
-    background: #eff6ff;
-    border: 1px solid #bfdbfe;
-    max-width: 360px;
+.activity-banner {
+    --activity-accent: #1d4ed8;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+    overflow: hidden;
 }
-.global-activity.ga-on { display: inline-flex; }
-.global-activity button {
-    display: inline-flex;
-    align-items: center;
+body.body--dark .activity-banner { --activity-accent: #93c5fd; }
+.activity-banner-icon {
+    padding: 7px;
+    border-radius: 8px;
+    background: var(--bg-row-selected);
+    color: var(--activity-accent);
+}
+.activity-banner-detail {
+    max-width: 100%;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.activity-banner .q-btn {
+    min-height: 32px;
+    padding-inline: 8px;
+    border-radius: 6px;
+    font-size: 0.8125rem;
+}
+.activity-banner-open { color: var(--activity-accent); }
+.activity-banner-open .q-icon { font-size: 1.2em; }
+.activity-banner-cancel { color: var(--text-body); }
+.activity-banner-progress {
+    display: block;
+    width: 100%;
+    height: 4px;
+    appearance: none;
     border: 0;
-    border-radius: inherit;
-    background: transparent;
-    cursor: pointer;
+    background: var(--border-default);
 }
-.ga-open { gap: 8px; min-width: 0; padding: 4px 2px 4px 12px; }
-.ga-open:hover .ga-text { text-decoration: underline; }
-.ga-spinner {
-    width: 13px; height: 13px;
-    border: 2px solid #3b82f6;
-    border-top-color: transparent;
-    border-radius: 50%;
-    animation: match-spin 0.8s linear infinite;
-    flex-shrink: 0;
+.activity-banner-progress::-webkit-progress-bar { background: transparent; }
+.activity-banner-progress::-webkit-progress-value { background: #3b82f6; }
+.activity-banner-progress::-moz-progress-bar { background: #3b82f6; }
+.activity-banner-progress:indeterminate {
+    background: linear-gradient(90deg, transparent, #3b82f6, transparent)
+        left / 35% 100% no-repeat var(--border-default);
+    animation: activity-sweep 1.6s ease-in-out infinite alternate;
 }
-.ga-text {
-    font-size: 0.78rem; font-weight: 600; color: #1d4ed8;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+.activity-banner-progress:indeterminate::-moz-progress-bar { background: transparent; }
+@keyframes activity-sweep { to { background-position: right; } }
+@media (prefers-reduced-motion: reduce) {
+    .activity-banner-progress:indeterminate { animation: none; }
 }
-.ga-stop {
-    color: #ef4444; flex-shrink: 0; padding: 4px 12px 4px 6px;
-    transition: color 0.15s;
-}
-.ga-stop .material-icons { font-size: 16px; }
-.ga-stop:hover { color: #dc2626; }
-body.body--dark .global-activity { background: #1e293b; border-color: #334155; }
-body.body--dark .ga-text { color: #93c5fd; }
 
 /* ---- Dark mode: Quasar component overrides ---- */
 
@@ -2065,13 +2138,12 @@ def shared_header(nav_drawer=None, *, report_id: str = "") -> Callable[[dict[str
         else:
             ui.run_javascript("window.__termExpand?.();")
 
-    def cancel_local_model() -> None:
+    def cancel_active_work() -> None:
         state = activity_log.get_state()
-        if state["local_model"] and not state["cancel_requested"]:
+        if state["active_task"] and not state["cancel_requested"]:
             _request_task_cancel()
             cancel_button.disable()
 
-    ui.on("open_active_work", open_active_work)
     with ui.header().classes("items-center px-4 ea-header").style(
         "box-shadow: none"
     ):
@@ -2084,58 +2156,52 @@ def shared_header(nav_drawer=None, *, report_id: str = "") -> Callable[[dict[str
             ui.button("Expense Automator", on_click=_open_about_dialog).props(
                 'flat dense no-caps aria-haspopup="dialog"'
             ).classes("text-lg font-bold tracking-tight header-title app-about-trigger")
-            ui.html(
-                '<div id="global-activity" class="global-activity">'
-                '<button type="button" id="global-activity-open" class="ga-open"'
-                ' title="Go to active work and open Terminal">'
-                '<span class="ga-spinner" aria-hidden="true"></span>'
-                '<span id="global-activity-text" class="ga-text"></span>'
-                '</button>'
-                '<button type="button" id="global-activity-stop" class="ga-stop"'
-                ' title="Stop operation" aria-label="Stop operation">'
-                '<span class="material-icons" aria-hidden="true">stop_circle</span></button>'
-                '</div>'
-            )
             ui.html(_THEME_SWITCHER_HTML).style("margin-left: auto")
-        with ui.column().classes("w-full gap-2 rounded-lg px-3 py-2").style(
-            "background:rgba(245,158,11,0.12);border:1px solid #d97706;color:var(--text-primary)"
-        ).props('role=region aria-label="Local Qwen progress"') as local_banner:
-            with ui.row().classes("w-full items-center justify-between gap-x-4 gap-y-1"):
-                with ui.column().classes("min-w-0 gap-0").style("flex:1 1 260px"):
-                    ui.label("Local model (BETA)").classes("text-xs font-bold")
-                    local_status = ui.label("").classes("text-sm font-semibold break-words").props("role=status")
-                    ui.label(
-                        "Qwen may slow this computer and drain the battery faster. Receipts stay on this device."
-                    ).classes("text-xs")
-                with ui.row().classes("items-center gap-2"):
-                    ui.button("Open Terminal", on_click=open_active_work).props("flat dense no-caps color=primary")
-                    cancel_button = ui.button("Cancel", on_click=cancel_local_model).props(
-                        "outline dense no-caps color=negative"
-                    )
-            progress_bar = ui.element("progress").classes("w-full").props(
-                'max=100 aria-label="Local model progress"'
-            ).style("height:6px;accent-color:#d97706")
-        local_banner.set_visibility(False)
+        with ui.column().classes("activity-banner w-full gap-0").props(
+            'role=region aria-label="Background activity"'
+        ) as banner:
+            with ui.row().classes("w-full items-center gap-x-4 gap-y-2 px-3 py-2"):
+                with ui.row().classes("min-w-0 items-center flex-nowrap gap-3").style("flex:1 1 240px"):
+                    ui.icon("sync", size="18px").classes("activity-banner-icon shrink-0").props("aria-hidden=true")
+                    with ui.column().classes("min-w-0 flex-1 gap-0").props("role=status"):
+                        with ui.row().classes("items-baseline gap-x-2 gap-y-0"):
+                            task_title = ui.label("").classes("text-sm font-semibold")
+                            local_tag = ui.label("Local Qwen").classes("activity-banner-detail text-xs")
+                        task_detail = ui.label("").classes("activity-banner-detail text-xs")
+                with ui.row().classes("ml-auto items-center flex-nowrap gap-1"):
+                    ui.button("Open Terminal", icon="terminal", on_click=open_active_work, color=None).props(
+                        "flat dense no-caps"
+                    ).classes("activity-banner-open")
+                    cancel_button = ui.button("Cancel", on_click=cancel_active_work, color=None).props(
+                        "flat dense no-caps"
+                    ).classes("activity-banner-cancel")
+            progress_bar = ui.element("progress").classes("activity-banner-progress").props(
+                'max=100 aria-label="Operation progress"'
+            )
+        banner.set_visibility(False)
 
-    def update_local_banner(state: dict[str, Any], badge_text: str) -> None:
-        local_banner.set_visibility(state["local_model"])
-        if not state["local_model"]:
+    def update_activity(state: dict[str, Any], progress_text: str) -> None:
+        active = state["active_task"]
+        banner.set_visibility(bool(active))
+        if not active:
             return
         stopping = state["cancel_requested"]
+        local = state["local_model"]
+        task_title.set_text(active)
+        local_tag.set_visibility(local)
         cancel_button.set_enabled(not stopping)
-        status = badge_text
         if stopping:
-            status = "Stopping Qwen and freeing resources..."
-        elif not state["progress_label"] and state["active_status"]:
-            status = f"{badge_text}: {state['active_status']}"
-        local_status.set_text(status)
+            detail = "Stopping Qwen and freeing resources..." if local else "Stopping operation..."
+        else:
+            detail = progress_text or state["active_status"] or "Starting..."
+        task_detail.set_text(detail)
         progress = state["progress"]
         if progress is None:
             progress_bar.props(remove="value")
         else:
             progress_bar.props(f"value={progress * 100:g}")
 
-    return update_local_banner
+    return update_activity
 
 
 def shared_nav(active: str, report_id: str = ""):
@@ -2145,7 +2211,7 @@ def shared_nav(active: str, report_id: str = ""):
     Quasar's breakpoint prop auto-hides the drawer on narrow viewports.
     """
     _REPORT_NAV_PAGES = {"documents", "transactions", "cash", "mileage", "matching", "submit"}
-    drawer = ui.left_drawer(value=True, fixed=True, bordered=False).classes(
+    drawer = ui.left_drawer(fixed=True, bordered=False).classes(
         ""
     ).props('width=170 :breakpoint=768')
     with drawer:
@@ -2636,10 +2702,9 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     ui.add_head_html(_receipt_import_html(report_id))
     ui.add_head_html(_DARK_MODE_JS)
     nav_drawer = shared_nav(active, report_id)
-    update_local_banner = shared_header(nav_drawer, report_id=report_id)
-    _build_terminal(update_local_banner)
+    _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
-    if active not in {"Settings", "History", "Documents"} and not svc.credentials_ready():
+    if active not in {"Dashboard", "Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     _launch_splash()
     return report_select
@@ -3004,90 +3069,184 @@ def _launch_splash() -> None:
 # Dashboard
 # ---------------------------------------------------------------------------
 
-@ui.page("/")
-def page_dashboard():
-    page_frame("Dashboard")
+def _dashboard_next_step(
+    stats: DashboardStats, matching: bool, start_matching: Callable[[], Awaitable[None]],
+) -> None:
+    primary: tuple[str, str, str] | None = None
+    matching_link = False
+    if matching:
+        title, detail = "Checking your receipts", "Follow the progress in the activity bar below."
+    elif not stats.total_transactions:
+        title, detail = "Bring in your card transactions", "Open Transactions to import your card charges from Oracle."
+        primary = ("Import from Oracle", "cloud_download", "/transactions")
+    elif stats.needs_receipt:
+        count = stats.needs_receipt
+        title = "1 transaction needs a receipt" if count == 1 else f"{count:,} transactions need a receipt"
+        detail = "Add the receipts you have, or review the remaining items in Matching."
+        matching_link = True
+    elif stats.not_assessed and not stats.total_receipts:
+        title, detail = "Add your receipts", "Drop photos or PDFs to start pairing them with your card charges."
+    elif stats.not_assessed:
+        title = "Find matches first"
+        detail = "Run Auto-Match to check your receipts. Unmatched transactions are not necessarily missing a receipt."
+        primary = ("Run Auto-Match", "auto_fix_high", "")
+    elif stats.needs_review:
+        title, detail = "Review your receipt matches", "Confirm the receipts that go with each card charge."
+        primary = ("Review matches", "fact_check", "/matching")
+    elif stats.needs_expense_type:
+        title, detail = "Finish expense details", "Run Auto-Match to suggest the remaining Oracle expense types."
+        primary = ("Run Auto-Match", "auto_fix_high", "")
+    elif stats.needs_report:
+        title, detail = "Group your card transactions", "Assign the remaining card charges to an expense report."
+        primary = ("Assign to a report", "folder_open", "/transactions?report=__uncategorized__")
+    else:
+        title, detail = "Ready for Oracle", "Open Submit to prepare or review your expense reports."
+        primary = ("Open Submit", "send", "/submit")
 
-    with ui.element("div").classes("page-container"):
-        ui.html('<div class="section-title">Dashboard</div>')
-        ui.html('<div class="section-subtitle">Overview of your expense report</div>')
-
-        stats = svc.get_dashboard_stats()
-
-        with ui.row().classes("gap-4 w-full flex-wrap"):
-            _stat_card("credit_card", str(stats.total_transactions), "Transactions", "#3b82f6", "/transactions")
-            _stat_card("receipt", str(stats.total_receipts), "Receipts", "#8b5cf6", "/documents")
-            _stat_card("o_check_circle", str(stats.matched_high), "High Confidence", "#16a34a", "/matching")
-            _stat_card("help_outline", str(stats.matched_medium), "Need Review", "#d97706", "/matching")
-            _stat_card("error_outline", str(stats.unmatched), "Unmatched", "#dc2626", "/matching")
-            _stat_card("task_alt", str(stats.approved), "Approved", "#0891b2", "/submit")
-
-        ui.separator().classes("my-6")
-
-        # Workflow guidance
-        with ui.card().classes("w-full").style(
-            "border-radius: 16px; padding: 32px; border: 2px solid var(--border-default)"
-        ):
-            if stats.total_transactions == 0:
-                ui.html(
-                    '<div style="font-size:1.1rem;font-weight:600;color:var(--text-primary);margin-bottom:8px">'
-                    "Get Started</div>"
-                )
-                ui.label(
-                    "No transactions loaded. Use the Scrape Transactions button "
-                    "to pull credit card transactions from Oracle, then import your receipts."
-                ).classes("text-slate-500")
-            elif stats.unmatched > 0:
-                ui.html(
-                    '<div style="font-size:1.1rem;font-weight:600;color:var(--text-primary);margin-bottom:8px">'
-                    f'{stats.unmatched} transaction{"s" if stats.unmatched != 1 else ""} need matching</div>'
-                )
-                ui.label(
-                    "Run the matching pipeline, then review and resolve remaining items."
-                ).classes("text-slate-500 mb-4")
-                with ui.row().classes("items-center gap-3"):
-                    ui.button(
-                        "Run Auto-Match",
-                        icon="auto_fix_high",
-                        on_click=_start_auto_match,
-                    ).props("color=primary no-caps unelevated").classes("action-btn")
-                    ui.button("Go to Matching", on_click=lambda: ui.navigate.to("/matching")).props(
-                        "no-caps outline"
-                    ).classes("action-btn")
-            elif stats.approved < stats.total_transactions:
-                pending = stats.total_transactions - stats.approved
-                ui.html(
-                    '<div style="font-size:1.1rem;font-weight:600;color:var(--text-primary);margin-bottom:8px">'
-                    f"{pending} match{'es' if pending != 1 else ''} pending approval</div>"
-                )
-                ui.label("Review and approve matches to proceed.").classes(
-                    "text-slate-500 mb-4"
-                )
-                ui.button("Go to Submit", on_click=lambda: ui.navigate.to("/submit")).props(
-                    "color=primary no-caps unelevated"
-                ).classes("action-btn")
-            else:
-                ui.html(
-                    '<div style="font-size:1.1rem;font-weight:600;color:#16a34a;margin-bottom:8px">'
-                    "Ready to Submit</div>"
-                )
-                ui.label("All transactions are matched and approved.").classes(
-                    "text-slate-500 mb-4"
-                )
-                ui.button("Go to Submit", on_click=lambda: ui.navigate.to("/submit")).props(
-                    "color=positive no-caps unelevated"
-                ).classes("action-btn")
-
-
-def _stat_card(icon: str, value: str, label: str, color: str, href: str = "/"):
-    with ui.element("div").classes("stat-card flex-1").style("min-width: 180px").on(
-        "click", lambda _, h=href: ui.navigate.to(h)
-    ):
-        with ui.row().classes("items-center gap-3"):
-            ui.icon(icon).style(f"color: {color}; font-size: 1.5rem")
+    with ui.element("section").classes("dashboard-hero").props('aria-label="Next up"'):
+        with ui.element("div").classes("dashboard-next"):
+            ui.label("Next up").classes("dashboard-eyebrow")
+            ui.html(title, tag="h2")
+            ui.label(detail).classes("dashboard-muted").props("role=status")
+            if primary:
+                label, icon, destination = primary
+                ui.button(
+                    label, icon=icon, color=None,
+                    on_click=(lambda: ui.navigate.to(destination)) if destination else start_matching,
+                ).props("no-caps unelevated").classes("dashboard-action dashboard-primary")
+            elif matching_link:
+                ui.link("Open Matching", "/matching").classes("dashboard-action dashboard-link")
+        with ui.element("div").classes("dashboard-drop").props('role=group aria-label="Import receipts"'):
+            ui.icon("file_upload", size="sm").props('aria-hidden="true"')
             with ui.column().classes("gap-0"):
-                ui.html(f'<div class="stat-number" style="color:{color}">{value}</div>')
-                ui.html(f'<div class="stat-label">{label}</div>')
+                ui.label("Drop receipts here").classes("font-semibold")
+                ui.label("Photos or PDFs").classes("dashboard-muted text-xs")
+            pick = ui.button("Choose files", color=None).props("no-caps").on(
+                "click", js_handler="() => window.eaReceiptImport.pickFiles()",
+            )
+            if primary or matching:
+                pick.props("outline").style("color:var(--dashboard-accent)")
+            else:
+                pick.props("unelevated").classes("dashboard-primary")
+
+
+def _dashboard_progress(stats: DashboardStats) -> None:
+    with ui.element("section").classes("dashboard-panel").props('aria-label="Report progress"'):
+        with ui.element("div").classes("dashboard-panel-header"):
+            ui.html("Report progress", tag="h2")
+            if stats.total_transactions:
+                ui.label(f"{stats.ready:,} of {stats.total_transactions:,} ready").classes("dashboard-muted text-sm")
+        if not stats.total_transactions:
+            ui.label("No open card transactions.").classes("dashboard-muted text-sm")
+            return
+        ui.linear_progress(stats.ready / stats.total_transactions, size="6px", show_value=False, color="positive").props(
+            'rounded aria-label="Card transactions ready"',
+        ).classes("dashboard-progress")
+        progress = " · ".join(
+            f"{count:,} {label}" for count, label in (
+                (stats.needs_receipt, "without a receipt"),
+                (stats.needs_review, "to review"),
+                (stats.not_assessed, "not yet assessed"),
+                (stats.needs_expense_type, "without an expense type"),
+                (stats.needs_report, "unassigned"),
+            ) if count
+        )
+        ui.label(progress or "All card transactions are ready.").classes("dashboard-muted text-sm")
+
+
+def _dashboard_duration(minutes: int) -> str:
+    hours, remainder = divmod(minutes, 60)
+    if not hours:
+        return f"{remainder} min"
+    return f"{hours:,} h {remainder} min" if remainder else f"{hours:,} h"
+
+
+def _dashboard_impact(impact: DashboardImpact | None) -> None:
+    with ui.element("section").classes("dashboard-panel").props('aria-label="Personal impact"'):
+        with ui.element("div").classes("dashboard-panel-header"):
+            ui.html("Personal impact", tag="h2")
+            ui.label("On this device").classes("dashboard-pill dashboard-muted text-xs")
+        if impact is None:
+            ui.label("Time estimate unavailable. Check History or the activity log.").classes("dashboard-muted text-sm")
+            return
+        minutes = ESTIMATED_MINUTES_PER_ASSISTED_LINE
+        with ui.row().classes("items-baseline gap-x-2 gap-y-0"):
+            ui.label(_dashboard_duration(minutes * impact.lines_this_month)).classes("dashboard-number")
+            ui.label("estimated saved this month").classes("dashboard-muted text-sm")
+        ui.label(f"{_dashboard_duration(minutes * impact.lines_all_time)} all time").classes("dashboard-muted text-sm")
+        with ui.element("details").classes("text-sm"):
+            ui.html("How this is estimated", tag="summary").classes("dashboard-link")
+            ui.label(
+                f"{impact.lines_this_month:,} assisted card lines this month at {minutes} estimated minutes per line. "
+                "A line counts once, after you mark its report as submitted, if the app matched its receipt "
+                "and filled its expense details in Oracle. This is a pilot estimate, not measured time."
+            ).classes("dashboard-muted mt-1")
+
+
+@ui.page("/")
+async def page_dashboard():
+    page_frame("Dashboard")
+    if not svc.credentials_ready():
+        ui.navigate.to("/settings")
+        return
+
+    def _matching_active() -> bool:
+        return _is_task_running("Matching") or _is_task_running("Scan & Match")
+
+    matching = _matching_active()
+    stats = await run.io_bound(svc.get_dashboard_stats)
+    if stats is None:
+        return
+    try:
+        impact = await run.io_bound(svc.get_dashboard_impact)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        activity_log.emit("warning", f"Could not calculate the local time estimate: {exc}")
+        impact = None
+
+    def _match_started() -> None:
+        nonlocal matching
+        if not matching:
+            matching = True
+            _render_workspace.refresh()
+
+    async def _match() -> None:
+        await _start_auto_match(on_started=_match_started)
+
+    @ui.refreshable
+    def _render_workspace():
+        _dashboard_next_step(stats, matching, _match)
+        with ui.element("section").classes("dashboard-snapshot").props('aria-label="Workspace snapshot"'):
+            for value, label, href in (
+                (stats.total_transactions, "Open card transactions", "/transactions"),
+                (stats.total_receipts, "Receipt files", "/documents"),
+                (stats.needs_review, "Matches to review", "/matching"),
+            ):
+                with ui.link(target=href).classes("dashboard-stat"):
+                    ui.label(f"{value:,}").classes("dashboard-number")
+                    ui.label(label).classes("dashboard-muted text-sm")
+        with ui.element("div").classes("dashboard-details"):
+            _dashboard_progress(stats)
+            _dashboard_impact(impact)
+
+    async def _poll_matching() -> None:
+        nonlocal matching, stats
+        active = _matching_active()
+        if active == matching:
+            return
+        if not active:
+            current = await run.io_bound(svc.get_dashboard_stats)
+            if current is None or _matching_active():
+                return
+            stats = current
+        matching = active
+        _render_workspace.refresh()
+
+    with ui.element("main").classes("page-container dashboard"):
+        with ui.element("header").classes("dashboard-heading"):
+            ui.html("Your expenses", tag="h1")
+            ui.label("See what's open and what to do next.").classes("dashboard-muted")
+        _render_workspace()
+    ui.timer(0.5, _poll_matching)
 
 
 # ---------------------------------------------------------------------------
@@ -7065,7 +7224,7 @@ def page_settings():
 
             current = svc.get_settings()
             ui.label("Receipt processing").classes("text-base font-bold text-slate-800")
-            modes = {"openai": "OpenAI (default)", "local": "Local model (BETA)"}
+            modes = {"openai": "OpenAI (default)", "local": "Local model"}
             current_mode = current["receipt_mode"]
             mode = ui.toggle(modes, value=current_mode if current_mode in ("openai", "local") else None).props(
                 'no-caps aria-label="Receipt processing mode"'
@@ -7127,13 +7286,13 @@ def page_settings():
 
             with ui.column().classes("w-full gap-2").bind_visibility_from(mode, "value", backward=lambda v: v == "local"):
                 with ui.row().classes("w-full flex-nowrap items-start gap-3 rounded-lg p-3").style(
-                    "background:rgba(245,158,11,0.12);border:1px solid #d97706;color:var(--text-primary)"
+                    "background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary)"
                 ):
-                    ui.icon("science").classes("text-2xl text-amber-600").props("aria-hidden=true")
+                    ui.icon("computer").classes("text-2xl text-blue-600").props("aria-hidden=true")
                     with ui.column().classes("gap-1"):
-                        ui.label("BETA: Local model with Qwen").classes("text-lg font-bold")
+                        ui.label("Local model with Qwen").classes("text-lg font-bold")
                         ui.label(
-                            "Local scans may slow down your computer and drain its battery faster. "
+                            "Local scanning and matching may slow down your computer and drain its battery faster. "
                             "Verify extracted fields and matches before submitting."
                         ).classes("text-sm")
                 ui.label(

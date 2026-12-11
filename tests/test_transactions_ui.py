@@ -119,6 +119,10 @@ class TransactionsBrowserTests(unittest.TestCase):
 
     def test_completed_scrape_shows_actual_additions_and_removals(self):
         with self._transactions_page() as page:
+            banner = page.get_by_role("region", name="Background activity")
+            status = banner.get_by_role("status")
+            feedback = page.locator(".page-container").get_by_role("status")
+            expect(banner).to_be_hidden()
             page.evaluate("""() => {
                 for (const [object, entries] of [
                     [window, {screenX: -1480, screenY: 0, outerWidth: 1240, outerHeight: 820}],
@@ -136,26 +140,32 @@ class TransactionsBrowserTests(unittest.TestCase):
             expect(notice.get_by_text("Sign in to Oracle in the browser window", exact=False)).to_be_visible()
             notice.get_by_role("button", name="VPN is on", exact=True).click()
 
-            opening = page.get_by_role("status").filter(has_text="Opening Chromium for Oracle")
+            opening = feedback.filter(has_text="Opening Chromium for Oracle")
             expect(opening.get_by_text("A bouncing or flashing icon", exact=False)).to_be_visible()
+            expect(status).to_contain_text("Opening Chromium for Oracle")
+            expect(banner.get_by_role("progressbar")).to_be_visible()
+            self.assertTrue(banner.get_by_role("progressbar").evaluate("(bar) => bar.matches(':indeterminate')"))
             expect(scrape).to_be_disabled()
             expect(page.get_by_role("button", name="Show Chromium")).to_be_hidden()
             bounds = page.request.get("/test/scrape-window").json()
             self.assertEqual(bounds, {"left": -908, "top": 0, "width": 896, "height": 800})
 
             self.assertTrue(page.request.post("/test/scrape/portal").ok)
-            signin = page.get_by_role("status").filter(has_text="Waiting for Oracle sign-in")
+            signin = feedback.filter(has_text="Waiting for Oracle sign-in")
             expect(signin.get_by_text("two-factor verification", exact=False)).to_be_visible()
             expect(signin.get_by_text("The scrape continues automatically", exact=False)).to_be_visible()
+            expect(status).to_contain_text("Waiting for Oracle sign-in")
             page.get_by_role("button", name="Show Chromium").click()
             self.assertTrue(page.request.post("/test/scrape/signed-in").ok)
-            expect(page.get_by_role("status").filter(has_text="Scraping Oracle transactions")).to_be_visible()
+            expect(feedback.filter(has_text="Scraping Oracle transactions")).to_be_visible()
+            expect(status).to_contain_text("Scraping Oracle transactions")
             expect(page.get_by_role("button", name="Show Chromium")).to_be_hidden()
             self.assertTrue(page.request.post("/test/scrape/complete").ok)
 
             summary = page.get_by_role("dialog").filter(has_text="Scrape Complete")
             expect(summary.get_by_text("1 added, 5 no longer available in Oracle", exact=True)).to_be_visible()
-            expect(page.get_by_role("status").filter(has_text="Scraping Oracle transactions")).to_be_hidden()
+            expect(feedback.filter(has_text="Scraping Oracle transactions")).to_be_hidden()
+            expect(banner).to_be_hidden()
             summary.get_by_role("button", name="OK", exact=True).click()
             expect(_transaction_row(page, "New charge")).to_be_visible()
             expect(_transaction_row(page, "Delta Trip")).to_be_visible()

@@ -1,8 +1,9 @@
 import json
 import tempfile
 import unittest
+from datetime import date, datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from expense_lines_cache import (
     load_expense_lines_cache,
@@ -162,6 +163,49 @@ class ReportHistoryTests(unittest.TestCase):
         mileage = report["expenses"][1]
         self.assertEqual(mileage["oracle_amount"], "5.00")
         self.assertEqual(mileage["miles"], "10")
+
+    def test_estimate_credits_assisted_lines_once_when_marked_submitted(self):
+        atomic_write_json(self.svc._settings_path(), {
+            "legacy_url": "https://oracle.example.test", "approver": "Manager",
+            "portal_expense_types": ["Hotel"],
+        })
+        line_ids = ["one", "not-filled", "manual-match"]
+        save_expense_lines_cache(self.root, [
+            {"line_id": key, "merchant_name": key, "amount": "42.00"} for key in line_ids
+        ])
+        self.svc.assign_transactions_to_report(line_ids, self.report.id)
+        save_receipt_line_matches(self.root, {
+            key: {
+                "best_receipt": str(self.receipt), "confidence": 0.95, "suggested_expense_type": "Hotel",
+                "auto_matched": key != "manual-match",
+            } for key in line_ids
+        })
+        self.svc.approve_matches(line_ids)
+        submitter = Mock(_cdp_http_url=None, scraped_expense_type_options=[])
+        submitter.submit.return_value = {
+            "card_expense_details": {key: {"expense_type": "Hotel"} for key in ("one", "manual-match")},
+        }
+        with patch("browser.submitter.ReportSubmitter", return_value=submitter):
+            self.svc.run_submission(self.report.id)
+        self.assertEqual(self.svc.get_dashboard_impact().lines_all_time, 0)
+
+        # Preparing a second report must not erase the first report's credit.
+        self.svc._save_submission_state({"completed": True, "report_id": "another-report"})
+        with patch("web.service.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
+            self.svc.mark_report_submitted(self.report.id, keep_documents=True)
+            self.svc.restore_report(self.report.id)
+            clock.now.return_value = datetime(2026, 2, 15, 12, tzinfo=timezone.utc)
+            self.svc.mark_report_submitted(self.report.id, keep_documents=True)
+
+        restarted = ExpenseService(self.root)
+        with patch("web.service.date", wraps=date) as calendar:
+            calendar.today.return_value = date(2026, 1, 31)
+            january = restarted.get_dashboard_impact()
+            calendar.today.return_value = date(2026, 2, 1)
+            february = restarted.get_dashboard_impact()
+        self.assertEqual((january.lines_this_month, january.lines_all_time), (1, 1))
+        self.assertEqual((february.lines_this_month, february.lines_all_time), (0, 1))
 
     def test_invalid_ids_and_corrupt_history_fail_explicitly_without_overwrite(self):
         for invalid in ("../outside", "", "not-an-id"):

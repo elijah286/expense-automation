@@ -17,6 +17,7 @@ from playwright.sync_api import expect, sync_playwright
 _SERVER = """
 import sys
 from pathlib import Path
+from threading import Event
 import web.env_paths
 web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import portal_expense_types
@@ -34,16 +35,18 @@ module.svc.get_report_readiness = lambda rid: ReportReadiness(
 module.svc.prepare_report_for_submission = lambda rid: {"approved": 1, "total": 1}
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
-def fake_submission(rid, **kwargs):
-    module.ui.notify(
-        f"Submission options: cash={kwargs.get('include_cash', False)}, mileage={kwargs.get('include_mileage', False)}"
-    )
+submission_released = Event()
+@module.app.post("/test/release-submission")
+def release_submission():
+    submission_released.set()
+
+def fake_submission(rid, *, on_status, include_cash, include_mileage, **kwargs):
+    on_status(f"Submission options: cash={include_cash}, mileage={include_mileage}")
+    if not submission_released.wait(10):
+        raise TimeoutError("Test did not release the report submission")
     return {"manual_expenses": {"entered": [], "warnings": []}}
 module.svc.run_submission = fake_submission
 module.svc.get_settings = lambda: {"oracle_login_saved": True}
-module._run_background = lambda name, fn, msg, **kwargs: fn(
-    on_status=lambda msg: None, on_recovery=lambda step, error: False,
-)
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -91,16 +94,25 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         errors = []
                         page.on("pageerror", lambda exc: errors.append(str(exc)))
                         page.goto(base + "/submit")
+                        banner = page.get_by_role("region", name="Background activity")
+                        terminal = page.locator("#terminal-content")
+                        credit_only = terminal.get_by_text("Submission options: cash=False, mileage=False", exact=True)
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         vpn_dialog = page.get_by_role("dialog", name="Turn VPN on")
                         expect(vpn_dialog).to_be_visible()
                         vpn_dialog.get_by_role("button", name="Cancel", exact=True).click()
                         expect(vpn_dialog).to_be_hidden()
-                        expect(page.get_by_text("Submission options:", exact=False)).to_have_count(0)
+                        expect(banner).to_be_hidden()
+                        expect(credit_only).to_have_count(0)
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         _confirm_vpn_on(page)
-                        expect(page.get_by_text("Submission options: cash=False, mileage=False", exact=True)).to_be_visible()
+                        expect(banner.get_by_role("status")).to_contain_text("Report Submission")
+                        expect(banner.get_by_role("progressbar")).to_be_visible()
+                        expect(credit_only).to_have_count(1)
                         expect(page.get_by_text("Include cash or mileage?", exact=True)).to_have_count(0)
+                        self.assertTrue(page.request.post(base + "/test/release-submission").ok)
+                        expect(banner).to_be_hidden()
+                        expect(terminal).to_contain_text("Report Submission complete")
 
                         page.goto(base + "/cash")
                         expect(page.locator('a[href="/mileage"]')).to_be_visible()
@@ -155,7 +167,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
-                        expect(page.get_by_text("Submission options: cash=False, mileage=False", exact=True)).to_be_visible()
+                        expect(credit_only).to_have_count(2)
 
                         for cash, mileage in ((True, False), (False, True), (True, True)):
                             page.goto(base + "/submit")
@@ -169,9 +181,9 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                                     expect(checkbox).not_to_be_checked()
                             dialog.get_by_role("button", name="Include selected expenses", exact=True).click()
                             _confirm_vpn_on(page)
-                            expect(page.get_by_text(
+                            expect(terminal.get_by_text(
                                 f"Submission options: cash={cash}, mileage={mileage}", exact=True,
-                            )).to_be_visible()
+                            )).to_have_count(1)
 
                         page.goto(base + "/mileage")
                         page.get_by_role("button", name="Delete", exact=True).click()
