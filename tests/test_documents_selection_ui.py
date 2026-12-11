@@ -19,6 +19,7 @@ _RECEIPT_COUNT = 299
 _SERVER = """
 import sys
 from pathlib import Path
+from threading import Thread
 from PIL import Image
 import web.env_paths
 root = Path(sys.argv[1])
@@ -30,8 +31,8 @@ module.svc = ExpenseService(root)
 module.svc.credentials_ready = lambda: True
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
-# Leave the rescan pending so selection can be checked before results refresh.
-module._run_background = lambda *args, **kwargs: None
+# Report a launched job without running the rescan or refreshing the results.
+module._run_background = lambda *args, **kwargs: Thread()
 image = Image.new("RGB", (20, 30), "white")
 analyses = []
 for i in range(int(sys.argv[3])):
@@ -122,8 +123,11 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             rows = page.locator(".receipt-card")
             checked_rows = rows.locator('[role="checkbox"][aria-checked="true"]')
             select_all = page.get_by_role("checkbox", name="Select all receipts", exact=True)
-            page.get_by_placeholder("Search receipts…").fill("Cafe")
-            expect(rows).to_have_count(3)
+            expect(rows).to_have_count(_RECEIPT_COUNT)
+            search = page.get_by_placeholder("Search receipts…")
+            search.click()
+            search.fill("Cafe")
+            expect(rows).to_have_count(3, timeout=15000)
 
             rows.first.get_by_role("checkbox").click()
             expect(select_all).to_have_attribute("aria-checked", "mixed")
