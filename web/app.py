@@ -26,7 +26,7 @@ from nicegui import app, run, ui
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
-from receipt_ai import DEFAULT_RECEIPT_AI_MODELS, RECEIPT_AI_LABELS, RECOMMENDED_RECEIPT_AI, ReceiptAIConfig
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
 from web.env_paths import user_data_dir
 
 
@@ -110,7 +110,7 @@ def _is_llm_task(task_name: str) -> bool:
 def _open_llm_connection_dialog(message: str = "") -> None:
     detail = (
         "The app could not connect to the LLM service. This often happens when a "
-        "corporate VPN or network filter blocks the selected AI provider."
+        "corporate VPN or network filter blocks OpenAI."
     )
     with ui.dialog() as dlg, ui.card().style(
         "min-width:420px;max-width:540px;border-radius:16px;padding:28px"
@@ -173,19 +173,19 @@ async def _receipt_ai_privacy_dialog(
             ui.label(f"You're about to {action} using {ai.label}.").classes("font-semibold text-sm")
         with ui.column().classes("gap-3 text-sm").style("color:var(--text-body)"):
             ui.label(
-                "Receipt scans send the full receipt image or PDF to your selected AI provider. "
-                "The provider reads purchase details such as the merchant, date, and amount, and can see "
+                "Receipt scans send the full receipt image or PDF to OpenAI. "
+                "OpenAI reads purchase details such as the merchant, date, and amount, and can see "
                 "any time, location, or other information printed on the receipt."
             )
             ui.label(
                 "AI matching sends transaction details (merchant, date, amount, and currency) "
-                "and extracted receipt details, including file paths, to the same provider to suggest "
-                "which receipt goes with each transaction."
+                "and extracted fields from a locally shortlisted set of receipts to OpenAI to suggest "
+                "which receipt goes with each transaction. Matching does not send files or their paths."
             )
             ui.label(
                 "Do not use Receipt AI for receipts or transactions that contain confidential or "
                 "proprietary company information, details of confidential purchases, or other sensitive data. "
-                "Only continue if your organization allows you to share the data with this provider."
+                "Only continue if your organization allows you to share the data with OpenAI."
             ).classes("font-semibold")
             if ai:
                 ui.label("Disconnect from your VPN before continuing.")
@@ -206,11 +206,7 @@ async def _receipt_ai_privacy_dialog(
 
 
 async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
-    try:
-        ai = svc.get_receipt_ai_config()
-    except ValueError as exc:
-        ui.notify(str(exc), type="warning")
-        return None
+    ai = svc.get_receipt_ai_config()
     if not ai.api_key:
         ui.notify(ai.missing_key_message, type="warning")
         return None
@@ -1835,14 +1831,13 @@ def _open_about_dialog():
             "Expense Automator has no central service that collects or stores your "
             "organization's private data. The app keeps its own data on your machine. "
             "It connects to your organization's Oracle portal to work with expense reports. "
-            "If you use receipt AI, relevant receipt or expense details are sent to the provider "
-            "selected in Settings (OpenAI, Google Gemini, or Anthropic Claude). "
-            "Optional AI expense-type suggestions still use OpenAI."
+            "If you use receipt AI, relevant receipt or expense details are sent to OpenAI. "
+            "Optional AI expense-type suggestions also use OpenAI."
         )
         with ui.column().classes("gap-1"):
             ui.label("AI cost per receipt").classes("font-bold")
             ui.label(
-                "The app is free. API charges depend on your selected provider and plan. "
+                "The app is free. API charges depend on your OpenAI model and usage. "
                 "As a rough estimate with the default GPT-4.1 mini model, scanning a single "
                 "receipt photo costs about $0.002 USD (about $0.20 for 100 similar receipts)."
             )
@@ -2235,7 +2230,7 @@ def _setup_required_overlay():
                     <li style="margin:0 0 6px 0">Matches receipts to lines and fills your Oracle report using your browser.</li>
                     <li style="margin:0 0 6px 0">Optionally save Oracle sign-in in your <b>system keychain</b> in Settings. MFA still happens in the browser.</li>
                     <li style="margin:0 0 6px 0">The app stores its own data on this computer.</li>
-                    <li style="margin:0">Receipt AI sends receipt or transaction details to your selected provider. Only share data your organization allows you to send.</li>
+                    <li style="margin:0">Receipt AI sends receipt or transaction details to OpenAI. Only share data your organization allows you to send.</li>
                   </ul>
                 </div>
                 """
@@ -6860,74 +6855,32 @@ def page_settings():
         @ui.refreshable
         def _receipt_ai_settings():
             current = svc.get_settings()
-            ui.label("Receipt AI provider").classes("text-base font-bold text-slate-800")
-            providers = RECEIPT_AI_LABELS
-            recommended_provider, recommended_model = RECOMMENDED_RECEIPT_AI
+            ui.label("Receipt AI (OpenAI)").classes("text-base font-bold text-slate-800")
             ui.label(
-                "You only need one API key. Choose a provider, enter its key, and save. "
-                "Only the provider you save here scans receipts and matches transactions."
-            ).classes("text-sm text-slate-600")
-            ui.label(
-                f"Currently recommended: {providers[recommended_provider]} ({recommended_model})."
-            ).classes("text-sm font-semibold text-slate-800")
-            ui.label(
-                "Our recommendation may change as we benchmark providers and models. "
-                "Choose the tools you prefer; you can save other keys and switch providers later."
+                f"Uses OpenAI to scan receipts and suggest matches. Default model: {DEFAULT_OPENAI_MODEL}."
             ).classes("text-sm text-slate-600")
 
-            current_provider = current["receipt_ai_provider"]
-            provider_input = ui.toggle(
-                providers, value=current_provider if current_provider in tuple(providers) else None,
-            ).props('no-caps aria-label="Receipt AI provider"')
-            if current_provider in tuple(providers):
-                ui.label(f"Current provider: {providers[current_provider]}").classes("text-xs text-slate-500")
-
-            key_urls = {
-                "openai": "https://platform.openai.com/api-keys",
-                "gemini": "https://aistudio.google.com/apikey",
-                "claude": "https://platform.claude.com/keys/api-keys",
-            }
-            key_inputs = {}
-            openai_model_input = None
-            for provider, label in providers.items():
-                with ui.column().classes("w-full gap-2").bind_visibility_from(
-                    provider_input, "value", backward=lambda value, choice=provider: value == choice,
-                ):
-                    has_key = current[f"{provider}_key_set"]
-                    if has_key:
-                        with ui.row().classes("items-center gap-2 text-sm text-green-700"):
-                            ui.icon("check_circle").props("aria-hidden=true")
-                            ui.label(f"{label} API key saved ({current[f'{provider}_key_hint']})")
-                    key_inputs[provider] = ui.input(
-                        label=f"Replace {label} API key" if has_key else f"{label} API key",
-                        password=True, password_toggle_button=True,
-                        placeholder="Leave blank to keep saved key" if has_key else "",
-                    ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
-                        "pointer-events:auto"
-                    )
-                    ui.link(f"Get an API key from {label}", key_urls[provider], new_tab=True)
-                    if provider == "openai":
-                        openai_model_input = ui.input(
-                            label="Model", value=current["openai_model"],
-                        ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
-                    else:
-                        ui.label(
-                            f"Model: {DEFAULT_RECEIPT_AI_MODELS[provider]}. Keys are saved in secure storage."
-                        ).classes("text-xs text-slate-500")
+            has_key = current["openai_key_set"]
+            if has_key:
+                with ui.row().classes("items-center gap-2 text-sm text-green-700"):
+                    ui.icon("check_circle").props("aria-hidden=true")
+                    ui.label(f"OpenAI API key saved ({current['openai_key_hint']})")
+            key_input = ui.input(
+                label="Replace OpenAI API key" if has_key else "OpenAI API key",
+                password=True, password_toggle_button=True,
+                placeholder="Leave blank to keep saved key" if has_key else "",
+            ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
+                "pointer-events:auto"
+            )
+            ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
+            openai_model_input = ui.input(
+                label="Model", value=current["openai_model"],
+            ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
 
             def _save_receipt_ai():
-                provider = provider_input.value
-                if provider not in key_inputs:
-                    ui.notify("Choose a receipt AI provider before saving.", type="warning")
-                    return
-                key = key_inputs[provider].value or None
-                model = openai_model_input.value if provider == "openai" and openai_model_input is not None else None
                 warnings = svc.save_settings(
-                    receipt_ai_provider=provider,
-                    openai_key=key if provider == "openai" else None,
-                    openai_model=model,
-                    gemini_key=key if provider == "gemini" else None,
-                    claude_key=key if provider == "claude" else None,
+                    openai_key=key_input.value or None,
+                    openai_model=openai_model_input.value,
                 )
                 _notify_save("Receipt AI", warnings)
                 _receipt_ai_settings.refresh()
@@ -6940,7 +6893,7 @@ def page_settings():
                 ui.button("Save Receipt AI Settings", icon="save", on_click=_save_receipt_ai).props(
                     "no-caps unelevated color=primary"
                 ).classes("action-btn")
-            ui.label("Optional expense-type suggestions still use OpenAI.").classes("text-xs text-slate-500")
+            ui.label("Optional expense-type suggestions use the same OpenAI key.").classes("text-xs text-slate-500")
 
         @ui.refreshable
         def _oracle_settings():

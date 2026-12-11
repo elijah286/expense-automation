@@ -102,7 +102,7 @@ from llm_query_cache import (
     llm_pending_file,
 )
 from classification.service import classify_transactions
-from matching.pipeline import match_transactions_to_receipts
+from matching.pipeline import approved_merchant_aliases, match_transactions_to_receipts
 from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
 from receipt_matching import (
     REVIEW_CONFIDENCE_THRESHOLD,
@@ -5673,11 +5673,13 @@ class ReceiptAutomationUI:
 
                 n_total = len(line_list)
                 out_path = receipt_line_match_path(APP_DIR)
+                aliases = approved_merchant_aliases(line_list_full, analyses_src, approved_prev)
                 deterministic_rows = match_transactions_to_receipts(
                     line_list,
                     analyses_src,
                     amount_tolerance=0.5,
                     date_window_days=3,
+                    merchant_aliases=aliases,
                 )
                 deterministic_by_line = {
                     str(row.get("transaction_id", "") or "").strip(): row
@@ -5723,6 +5725,8 @@ class ReceiptAutomationUI:
                             model=self.settings.openai_model,
                             line=line,
                             analyses=analyses_src,
+                            transactions=line_list_full,
+                            merchant_aliases=aliases,
                             http_verify_preferred=self.settings.openai_http_verify,
                             on_status=_status,
                         )

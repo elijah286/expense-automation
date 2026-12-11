@@ -1,20 +1,29 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date
+import math
 import re
 from typing import Any
+import unicodedata
+
+from expense_match_normalize import parse_to_iso_date
+
+
+DEFAULT_AMOUNT_TOLERANCE = 0.50
+DEFAULT_DATE_WINDOW_DAYS = 3
 
 
 def _to_date(value: object) -> date | None:
     s = str(value or "").strip()
     if not s:
         return None
-    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%b-%y", "%m/%d/%Y", "%m/%d/%y"):
-        try:
-            return datetime.strptime(s, fmt).date()
-        except ValueError:
-            continue
-    return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        iso = parse_to_iso_date(s)
+        return date.fromisoformat(iso) if iso else None
 
 
 def _to_amount(value: object) -> float | None:
@@ -25,40 +34,48 @@ def _to_amount(value: object) -> float | None:
     if not m:
         return None
     try:
-        return float(m.group(0))
+        amount = float(m.group(0))
+        return amount if math.isfinite(amount) else None
     except ValueError:
         return None
 
 
-def _norm_tokens(value: object) -> set[str]:
-    return {
-        token
-        for token in re.findall(r"[^\W_]{2,}", str(value or "").casefold())
-        if any(char.isalpha() for char in token)
+_BILLING_PREFIX = re.compile(r"^(?:(?:sq|tst|sp|card|paypal|pos)\s*\*+\s*|payment\s+)")
+_COMPANY_SUFFIXES = {"inc", "llc", "ltd", "corp", "plc", "gmbh"}
+_GENERIC_MERCHANTS = {"cafe", "hotel", "market", "parking", "paypal", "restaurant", "square", "store", "unknown"}
+
+
+def _merchant_key(value: object) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").strip().casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = _BILLING_PREFIX.sub("", text)
+    tokens = re.findall(r"[^\W_]+", text)
+    while tokens and (tokens[-1].isdigit() or tokens[-1] in _COMPANY_SUFFIXES):
+        tokens.pop()
+    key = "".join(tokens)
+    return key if key not in _GENERIC_MERCHANTS and any(char.isalpha() for char in key) else ""
+
+
+def approved_merchant_aliases(
+    transactions: list[dict[str, Any]],
+    receipts: list[dict[str, Any]],
+    approved: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    merchants = {
+        str(txn.get("line_id") or "").strip(): _merchant_key(txn.get("merchant_name") or txn.get("merchant"))
+        for txn in transactions
     }
-
-
-def _merchant_similarity(a: object, b: object) -> float:
-    ta = _norm_tokens(a)
-    tb = _norm_tokens(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
-
-
-def _correct_ddmmyy_misparse(receipt_d: date, txn_d: date) -> date | None:
-    """Detect when an LLM returned DD.MM.YY as YYYY-MM-DD and correct it."""
-    if abs((txn_d - receipt_d).days) <= 180:
-        return None
-    candidate_day = receipt_d.year % 100
-    candidate_year = 2000 + receipt_d.day
-    try:
-        corrected = date(candidate_year, receipt_d.month, candidate_day)
-    except ValueError:
-        return None
-    if abs((txn_d - corrected).days) <= 7:
-        return corrected
-    return None
+    vendors = {
+        str(receipt.get("source_file") or "").strip(): _merchant_key(receipt.get("vendor"))
+        for receipt in receipts
+    }
+    seen: dict[str, set[str]] = {}
+    for line_id, match in approved.items():
+        merchant = merchants.get(line_id)
+        vendor = vendors.get(str(match.get("source_file") or "").strip())
+        if match.get("approved") and merchant and vendor:
+            seen.setdefault(merchant, set()).add(vendor)
+    return {merchant: next(iter(known)) for merchant, known in seen.items() if len(known) == 1}
 
 
 def _confidence_level(c: float) -> str:
@@ -84,130 +101,130 @@ def _txn_currency(txn: dict[str, Any]) -> str:
     return t_cur
 
 
-def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any], t_amt: float | None) -> float | None:
-    """Smallest |txn amount - receipt amount signal| across all plausible signals.
-
-    Besides the receipt total / matched / card-charged amount, this also considers
-    the printed subtotal, individual line items, and subset sums of line items
-    (e.g. fare + booking fee excluding a separately-charged tip). Corporate portals
-    frequently bill only the base charge while the tip posts as a separate
-    transaction, so the expense line can equal the subtotal rather than the total.
-    Returns None when no signal is available.
-    """
-    if t_amt is None:
-        return None
+def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | None:
+    """Compare only stated amounts in the transaction's currency, not FX estimates."""
+    t_amt = _to_amount(txn.get("amount"))
     t_cur = _txn_currency(txn)
+    if t_amt is None or not t_cur:
+        return None
     deltas: list[float] = []
 
-    # Native (document-currency) signals: only trust them when the txn currency
-    # is unknown or matches the receipt's own currency.
     nat_cur = str(receipt.get("currency") or "").strip().upper()
-    if not t_cur or not nat_cur or nat_cur == t_cur:
+    if nat_cur == t_cur:
         for key in ("matched_amount", "total_amount", "subtotal"):
             a = _to_amount(receipt.get(key))
             if a is not None:
                 deltas.append(abs(t_amt - a))
-        items = receipt.get("line_items")
-        if isinstance(items, list):
-            all_amts: list[float] = []
-            non_tip_amts: list[float] = []
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                a = _to_amount(it.get("amount"))
-                if a is None:
-                    continue
-                all_amts.append(a)
-                deltas.append(abs(t_amt - a))
-                if not _is_tip_item(it.get("description")):
-                    non_tip_amts.append(a)
-            if all_amts:
-                deltas.append(abs(t_amt - sum(all_amts)))
+
+    items = receipt.get("line_items")
+    if isinstance(items, list):
+        all_amts: list[float] = []
+        non_tip_amts: list[float] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            currency = str(item.get("currency") or nat_cur).strip().upper()
+            amt = _to_amount(item.get("amount"))
+            if currency != t_cur or amt is None:
+                continue
+            all_amts.append(amt)
+            deltas.append(abs(t_amt - amt))
+            if not _is_tip_item(item.get("description")):
+                non_tip_amts.append(amt)
+        # A subtotal can be the sum of the fare and fees, excluding a separate tip.
+        if all_amts and len(all_amts) == len(items):
+            deltas.append(abs(t_amt - sum(all_amts)))
             if non_tip_amts and len(non_tip_amts) != len(all_amts):
                 deltas.append(abs(t_amt - sum(non_tip_amts)))
 
-    # Card-charged signal carries its own currency.
     cc_amt = _to_amount(receipt.get("card_charged_amount"))
     cc_cur = str(receipt.get("card_charged_currency") or "").strip().upper()
-    if cc_amt is not None and (not t_cur or not cc_cur or cc_cur == t_cur):
+    if cc_amt is not None and cc_cur == t_cur:
         deltas.append(abs(t_amt - cc_amt))
 
-    return min(deltas) if deltas else None
+    return round(min(deltas), 6) if deltas else None
+
+
+@dataclass(frozen=True)
+class ReceiptMatchEvidence:
+    amount_delta: float | None
+    date_gap: int | None
+    merchant_matches: bool
+
+
+def receipt_match_evidence(
+    txn: dict[str, Any], receipt: dict[str, Any], merchant_aliases: Mapping[str, str] | None = None,
+) -> ReceiptMatchEvidence:
+    merchant = _merchant_key(txn.get("merchant_name") or txn.get("merchant"))
+    vendor = _merchant_key(receipt.get("vendor"))
+    known_vendor = (merchant_aliases or {}).get(merchant)
+    t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
+    r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
+    return ReceiptMatchEvidence(
+        amount_delta=_best_amount_delta(txn, receipt),
+        date_gap=abs((t_date - r_date).days) if t_date and r_date else None,
+        merchant_matches=bool(vendor and (vendor == merchant or vendor == known_vendor)),
+    )
+
+
+def amounts_indistinguishable(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    currency = _txn_currency(first)
+    if not currency or currency != _txn_currency(second):
+        return False
+    amount, other = _to_amount(first.get("amount")), _to_amount(second.get("amount"))
+    return amount is not None and other is not None and round(abs(amount - other), 6) <= 0.05
 
 
 def match_transactions_to_receipts(
     transactions: list[dict[str, Any]],
     receipts: list[dict[str, Any]],
     *,
-    amount_tolerance: float = 0.5,
-    date_window_days: int = 3,
+    amount_tolerance: float = DEFAULT_AMOUNT_TOLERANCE,
+    date_window_days: int = DEFAULT_DATE_WINDOW_DAYS,
+    merchant_aliases: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Deterministic first-pass matcher:
-    - Require a matching amount signal and shared merchant name text
-    - Prefer dates within +/- N days; keep near-exact amounts with distant dates for review
-
-    Uses greedy assignment: each receipt is assigned to at most one
-    transaction (the one with the highest score).
+    Require a stated amount, compatible currency, agreeing merchant, and nearby date.
+    Leave competing candidates unlinked rather than breaking ties by input order.
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
-    # Each entry: (score, txn_index, receipt_key, receipt_obj, date_overridden)
-    candidates: list[tuple[float, int, str, dict[str, Any], bool]] = []
+    candidates: dict[str, list[tuple[float, int]]] = {}
+    ambiguous: set[int] = set()
     txn_ids: list[str] = []
 
     for ti, txn in enumerate(transactions):
         txn_id = str(txn.get("line_id") or txn.get("transaction_id") or "").strip()
         txn_ids.append(txn_id)
-        t_amt = _to_amount(txn.get("amount"))
-        t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
-        t_merchant = str(txn.get("merchant_name") or txn.get("merchant") or "").strip()
+        line_candidates: dict[str, float] = {}
         for receipt in receipts:
-            if t_amt is None:
+            evidence = receipt_match_evidence(txn, receipt, merchant_aliases)
+            delta, gap = evidence.amount_delta, evidence.date_gap
+            if not evidence.merchant_matches or delta is None or delta > amount_tolerance:
                 continue
-            delta = _best_amount_delta(txn, receipt, t_amt)
-            if delta is None or delta > amount_tolerance:
+            if gap is None or gap > date_window_days:
                 continue
-            merchant_score = _merchant_similarity(t_merchant, receipt.get("vendor"))
-            if not merchant_score:
-                continue
-            r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
-            if t_date and r_date:
-                corrected = _correct_ddmmyy_misparse(r_date, t_date)
-                if corrected is not None:
-                    r_date = corrected
-            date_out_of_window = bool(
-                t_date and r_date and abs((t_date - r_date).days) > date_window_days
-            )
-            # With merchant evidence, keep near-exact amounts for review even
-            # when the dates disagree.
-            amount_is_exact = delta <= 0.05
-            if date_out_of_window and not amount_is_exact:
-                continue
-            if date_out_of_window:
-                # Review band [0.60, 0.69): persisted, but flagged for review.
-                score = min(0.69, 0.60 + 0.09 * merchant_score)
-            else:
-                amount_score = max(0.0, 1.0 - (delta / max(amount_tolerance, 0.01)))
-                date_score = 1.0
-                if t_date and r_date:
-                    date_score = max(0.0, 1.0 - (abs((t_date - r_date).days) / max(1.0, float(date_window_days))))
-                score = 0.55 * amount_score + 0.30 * date_score + 0.15 * merchant_score
+            amount_score = 1.0 - delta / max(amount_tolerance, 0.01)
+            date_score = 1.0 - gap / max(date_window_days, 1)
+            score = 0.55 * amount_score + 0.30 * date_score + 0.15
             r_key = str(receipt.get("source_file") or receipt.get("receipt_id") or "").strip()
             if r_key:
-                candidates.append((score, ti, r_key, receipt, date_out_of_window))
+                line_candidates[r_key] = max(score, line_candidates.get(r_key, 0.0))
+        ranked = sorted(line_candidates.items(), key=lambda item: item[1], reverse=True)
+        if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.05:
+            ambiguous.add(ti)
+        elif ranked and ranked[0][1] >= 0.60:
+            r_key, score = ranked[0]
+            candidates.setdefault(r_key, []).append((score, ti))
 
-    # Phase 2: greedy assignment — highest score first, each receipt used once.
-    candidates.sort(key=lambda c: c[0], reverse=True)
-    assigned_txns: set[int] = set()
-    assigned_receipts: set[str] = set()
-    txn_result: dict[int, tuple[float, str, dict[str, Any], bool]] = {}
-
-    for score, ti, r_key, receipt, date_overridden in candidates:
-        if ti in assigned_txns or r_key in assigned_receipts:
+    txn_result: dict[int, tuple[float, str]] = {}
+    for r_key, contenders in candidates.items():
+        contenders.sort(reverse=True)
+        score, ti = contenders[0]
+        if len(contenders) > 1 and score - contenders[1][0] < 0.05:
+            ambiguous.update(index for _, index in contenders)
             continue
-        txn_result[ti] = (score, r_key, receipt, date_overridden)
-        assigned_txns.add(ti)
-        assigned_receipts.add(r_key)
+        txn_result[ti] = (score, r_key)
 
     # Phase 3: build output for every transaction.
     output: list[dict[str, Any]] = []
@@ -220,27 +237,23 @@ def match_transactions_to_receipts(
                     "receipt_id": None,
                     "confidence": 0.15,
                     "confidence_level": "low",
-                    "reasoning": "No eligible receipt remained after amount, merchant, and date checks.",
+                    "reasoning": (
+                        "Competing receipts or transactions have comparable evidence; choose a receipt manually."
+                        if ti in ambiguous else "No eligible receipt remained after amount, merchant, and date checks."
+                    ),
                 }
             )
             continue
 
-        conf_raw, r_key, receipt, date_overridden = txn_result[ti]
-        conf = round(float(conf_raw), 4)
-        if date_overridden:
-            reasoning = (
-                "Amount and merchant match, but the receipt date is outside the expected window "
-                "— flagged for review."
-            )
-        else:
-            reasoning = "Matched by amount, date proximity, and shared merchant name text."
+        score, r_key = txn_result[ti]
+        conf = round(score, 4)
         output.append(
             {
                 "transaction_id": txn_id,
                 "receipt_id": r_key or None,
                 "confidence": conf,
                 "confidence_level": _confidence_level(conf),
-                "reasoning": reasoning,
+                "reasoning": "Matched by amount, currency, date proximity, and merchant.",
             }
         )
     return output

@@ -44,7 +44,7 @@
 <dialog id="app-about" class="about-dialog" aria-labelledby="app-about-title">
   <h2 id="app-about-title">About Expense Automator</h2>
   <p>Written by Elijah Kerry. Expense Automator is an independent, open-source project and is provided as is, without warranty.</p>
-  <p>The app is free. If you use receipt AI, the provider you select in Settings (OpenAI, Google Gemini, or Anthropic Claude) may charge for API usage. You only need an API key for the provider you select.</p>
+  <p>The app is free. Receipt AI uses OpenAI, which may charge for API usage. Add an OpenAI API key in Settings to use it.</p>
   <p><a href="https://github.com/elijah286/expense-automation">Source on GitHub</a> &middot;
     <a href="https://github.com/elijah286/expense-automation/releases/latest">Latest release</a></p>
   <form method="dialog">
@@ -65,7 +65,7 @@
       <div class="feature-card">
         <div class="feature-icon">🧾</div>
         <h3>Matches Receipts</h3>
-        <p>Reads receipt images and PDFs with your choice of OpenAI, Google Gemini, or Anthropic Claude. Rule-based matching requires both an amount and merchant match, and you can review suggestions before submitting.</p>
+        <p>Reads receipt images and PDFs with OpenAI. Rule-based matching requires both an amount and merchant match, and you can review suggestions before submitting.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">📝</div>
@@ -118,7 +118,7 @@
     <div class="privacy-grid">
       <div class="privacy-item">
         <strong>Local storage</strong>
-        <p>The app keeps its own data on your machine. Receipt analysis and AI matching send relevant data to the provider you select. AI expense-type suggestions still use OpenAI, and update checks use GitHub.</p>
+        <p>The app keeps its own data on your machine. Receipt analysis, AI matching, and AI expense-type suggestions send relevant data to OpenAI. Update checks use GitHub.</p>
       </div>
       <div class="privacy-item">
         <strong>Keychain storage</strong>

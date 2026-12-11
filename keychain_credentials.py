@@ -156,28 +156,12 @@ def get_keychain_openai_key() -> str:
     return _load_blob().get("openai_api_key", "")
 
 
-def get_keychain_gemini_key() -> str:
-    return _load_blob().get("gemini_api_key", "")
-
-
-def get_keychain_claude_key() -> str:
-    return _load_blob().get("claude_api_key", "")
-
-
 def get_keychain_expense_password() -> str:
     return get_oracle_credentials().get("password", "")
 
 
 def set_keychain_openai_key(key: str) -> str | None:
     return _update_ai_keys(openai_api_key=key.strip())
-
-
-def set_keychain_gemini_key(key: str) -> str | None:
-    return _update_ai_keys(gemini_api_key=key.strip())
-
-
-def set_keychain_claude_key(key: str) -> str | None:
-    return _update_ai_keys(claude_api_key=key.strip())
 
 
 def _update_ai_keys(**keys: str) -> str | None:

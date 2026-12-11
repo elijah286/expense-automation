@@ -43,10 +43,11 @@ from expense_lines_cache import (
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled, OracleRecovery
 from classification.service import choose_expense_type_with_ai, classify_transactions
+from matching.pipeline import approved_merchant_aliases
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from portal_expense_types import get_expense_type_options
-from receipt_ai import DEFAULT_RECEIPT_AI_MODELS, RECEIPT_AI_LABELS, ReceiptAIConfig, ReceiptAIProvider
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -208,6 +209,17 @@ def _float_safe(val: Any, default: float = 0.0) -> float:
         return float(val) if val is not None else default
     except (TypeError, ValueError):
         return default
+
+
+_USER_MARKED_RECEIPT_MISSING = "Marked as receipt missing by user."
+
+
+def _protected_receipt_lines(
+    matches: dict[str, dict[str, Any]], approved: dict[str, dict[str, Any]],
+) -> set[str]:
+    return set(approved) | {
+        lid for lid, match in matches.items() if match.get("reason") == _USER_MARKED_RECEIPT_MISSING
+    }
 
 
 class ExpenseService:
@@ -510,7 +522,7 @@ class ExpenseService:
         matches[line_id] = {
             "best_receipt": None,
             "confidence": 0.0,
-            "reason": "Marked as receipt missing by user.",
+            "reason": _USER_MARKED_RECEIPT_MISSING,
         }
         save_receipt_line_matches(self.app_dir, matches)
         approved = load_approved_matches(self.app_dir)
@@ -1093,14 +1105,17 @@ class ExpenseService:
             return {"error": "No receipts analyzed"}
 
         existing_matches = load_receipt_line_matches(self.app_dir)
-        deterministic = match_transactions_to_receipts(lines, analyses)
+        approved = load_approved_matches(self.app_dir)
+        protected = _protected_receipt_lines(existing_matches, approved)
+        aliases = approved_merchant_aliases(lines, analyses, approved)
+        deterministic = match_transactions_to_receipts(lines, analyses, merchant_aliases=aliases)
 
         updated = 0
         for row in deterministic:
             tid = str(row.get("transaction_id", "")).strip()
             rid = str(row.get("receipt_id") or "").strip()
             conf = float(row.get("confidence", 0))
-            if not tid or not rid or conf < 0.60:
+            if not tid or not rid or conf < 0.60 or tid in protected:
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
@@ -1142,7 +1157,10 @@ class ExpenseService:
             "match", "Phase 1 \u2014 Deterministic matching (amount \u00b7 date \u00b7 merchant)"
         )
         existing_matches = load_receipt_line_matches(self.app_dir)
-        deterministic = match_transactions_to_receipts(lines, analyses)
+        approved = load_approved_matches(self.app_dir)
+        protected = _protected_receipt_lines(existing_matches, approved)
+        aliases = approved_merchant_aliases(lines, analyses, approved)
+        deterministic = match_transactions_to_receipts(lines, analyses, merchant_aliases=aliases)
 
         det_updated = 0
         for row in deterministic:
@@ -1152,7 +1170,7 @@ class ExpenseService:
                 conf = float(row.get("confidence", 0))
             except (TypeError, ValueError):
                 conf = 0.0
-            if not tid or not rid or conf < 0.60:
+            if not tid or not rid or conf < 0.60 or tid in protected:
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
@@ -1187,7 +1205,7 @@ class ExpenseService:
         unmatched: list[dict] = []
         for line in lines:
             lid = str(line.get("line_id", "")).strip()
-            if not lid:
+            if not lid or lid in protected:
                 continue
             m = matches.get(lid, {})
             best = str(m.get("best_receipt") or "").strip()
@@ -1230,12 +1248,14 @@ class ExpenseService:
                 result = match_one_expense_line_to_receipts(
                     api_key=ai.api_key,
                     model=ai.model,
-                    provider=ai.provider,
                     line=line,
                     analyses=analyses,
+                    transactions=lines,
+                    merchant_aliases=aliases,
                     on_status=lambda msg: activity_log.emit("llm", msg),
                 )
                 consecutive_connection_errors = 0
+                matches[lid] = result
                 if result.get("best_receipt"):
                     rname = Path(str(result["best_receipt"])).name
                     rconf = float(result.get("confidence", 0))
@@ -1243,10 +1263,9 @@ class ExpenseService:
                         "llm",
                         f"\u2190 {merchant} \u2192 {rname} ({int(rconf * 100)}%)",
                     )
-                    matches[lid] = result
                     llm_updated += 1
                 else:
-                    activity_log.emit("info", f"No match found for {merchant}")
+                    activity_log.emit("info", f"{merchant}: {result['reason']}")
             except Exception as exc:
                 exc_text = f"{exc!r}"
                 is_connection_error = any(
@@ -1313,6 +1332,11 @@ class ExpenseService:
         if not target_lines:
             return {"error": "None of the specified lines found"}
 
+        approved = load_approved_matches(self.app_dir)
+        lid_set.difference_update(approved)
+        target_lines = [line for line in target_lines if str(line.get("line_id", "")).strip() in lid_set]
+        if not target_lines:
+            return {"error": "Unapprove the selected matches before rescanning them."}
         matches = load_receipt_line_matches(self.app_dir)
         for lid in lid_set:
             matches.pop(lid, None)
@@ -1332,7 +1356,8 @@ class ExpenseService:
 
         activity_log.emit("step", f"Rescanning {len(target_lines)} line(s)")
 
-        det_results = match_transactions_to_receipts(target_lines, available_analyses)
+        aliases = approved_merchant_aliases(lines, analyses, approved)
+        det_results = match_transactions_to_receipts(target_lines, available_analyses, merchant_aliases=aliases)
         det_updated = 0
         for row in det_results:
             tid = str(row.get("transaction_id", "")).strip()
@@ -1370,13 +1395,13 @@ class ExpenseService:
                 activity_log.emit("llm", f"Rescanning {i+1}/{len(still_unmatched)}: {merchant}")
                 try:
                     result = match_one_expense_line_to_receipts(
-                        api_key=ai.api_key, model=ai.model, provider=ai.provider,
-                        line=line, analyses=available_analyses,
+                        api_key=ai.api_key, model=ai.model,
+                        line=line, analyses=available_analyses, transactions=lines, merchant_aliases=aliases,
                         on_status=lambda msg: activity_log.emit("llm", msg),
                     )
                     consecutive_connection_errors = 0
+                    matches[lid] = result
                     if result.get("best_receipt"):
-                        matches[lid] = result
                         llm_updated += 1
                 except Exception as exc:
                     exc_text = f"{exc!r}"
@@ -1409,7 +1434,7 @@ class ExpenseService:
         return {"deterministic_updated": det_updated, "llm_updated": llm_updated}
 
     def run_llm_matching(self, on_status=None) -> dict[str, Any]:
-        """Run matching for unmatched items using the selected receipt AI provider."""
+        """Run OpenAI matching for unmatched transactions."""
         from receipt_matching import match_one_expense_line_to_receipts
         from web.activity_log import activity_log
 
@@ -1421,15 +1446,15 @@ class ExpenseService:
         lines, _ = load_expense_lines_cache(self.app_dir)
         analyses = load_analyses_snapshot(self.app_dir)
         matches = load_receipt_line_matches(self.app_dir)
+        approved = load_approved_matches(self.app_dir)
+        aliases = approved_merchant_aliases(lines, analyses, approved)
+        protected = _protected_receipt_lines(matches, approved)
 
-        unmatched = [
-            l for l in lines
-            if str(l.get("line_id", "")).strip()
-            and (
-                str(l.get("line_id", "")).strip() not in matches
-                or not str(matches.get(str(l.get("line_id", "")).strip(), {}).get("best_receipt") or "").strip()
-            )
-        ]
+        unmatched = []
+        for line in lines:
+            lid = str(line.get("line_id") or "").strip()
+            if lid and lid not in protected and not matches.get(lid, {}).get("best_receipt"):
+                unmatched.append(line)
 
         if not unmatched:
             return {"updated": 0, "message": "All lines already matched"}
@@ -1446,14 +1471,15 @@ class ExpenseService:
                 result = match_one_expense_line_to_receipts(
                     api_key=ai.api_key,
                     model=ai.model,
-                    provider=ai.provider,
                     line=line,
                     analyses=analyses,
+                    transactions=lines,
+                    merchant_aliases=aliases,
                     on_status=log,
                 )
                 consecutive_connection_errors = 0
+                matches[lid] = result
                 if result.get("best_receipt"):
-                    matches[lid] = result
                     updated += 1
             except Exception as exc:
                 exc_text = f"{exc!r}"
@@ -1512,7 +1538,7 @@ class ExpenseService:
                 save_analyses_snapshot(self.app_dir, existing)
 
             new_analyses = analyze_receipts_with_llm(
-                new_paths, ai.model, ai.api_key, provider=ai.provider, on_status=log,
+                new_paths, ai.model, ai.api_key, on_status=log,
                 cancel_check=activity_log.is_cancel_requested,
                 on_each=_save_incremental,
             )
@@ -1628,7 +1654,7 @@ class ExpenseService:
         log(f"Rescanning {len(valid)} receipt(s) with {ai.label} ({ai.model})...")
         try:
             new_analyses = analyze_receipts_with_llm(
-                valid, ai.model, ai.api_key, provider=ai.provider, on_status=log,
+                valid, ai.model, ai.api_key, on_status=log,
             )
         except Exception as exc:
             return {"error": str(exc)}
@@ -2003,28 +2029,12 @@ class ExpenseService:
         return str(self._load_settings_raw().get("approver") or "").strip()
 
     def get_receipt_ai_config(self) -> ReceiptAIConfig:
-        raw = self._load_settings_raw()
-        provider = raw.get("receipt_ai_provider", "openai")
-        if provider == "openai":
-            return ReceiptAIConfig(provider, self._get_openai_model(raw), self._get_openai_key())
-        if provider == "gemini":
-            return ReceiptAIConfig(
-                provider, DEFAULT_RECEIPT_AI_MODELS[provider], keychain_credentials.get_keychain_gemini_key(),
-            )
-        if provider == "claude":
-            return ReceiptAIConfig(
-                provider, DEFAULT_RECEIPT_AI_MODELS[provider], keychain_credentials.get_keychain_claude_key(),
-            )
-        raise ValueError("Invalid receipt AI provider. Select a supported provider in Settings.")
+        return ReceiptAIConfig(self._get_openai_model(self._load_settings_raw()), self._get_openai_key())
 
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
         raw = self._load_settings_raw()
-        ai_keys = {
-            "openai": self._get_openai_key(),
-            "gemini": keychain_credentials.get_keychain_gemini_key(),
-            "claude": keychain_credentials.get_keychain_claude_key(),
-        }
+        openai_key = self._get_openai_key()
         oracle_error = ""
         try:
             oracle = keychain_credentials.get_oracle_credentials()
@@ -2035,16 +2045,14 @@ class ExpenseService:
             "oracle_url": raw.get("legacy_url", ""),
             "approver": raw.get("approver", ""),
             "openai_model": self._get_openai_model(raw),
-            "receipt_ai_provider": raw.get("receipt_ai_provider", "openai"),
+            "openai_key_set": bool(openai_key),
+            "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
             "nav_menu_label": raw.get("nav_menu_label", ""),
             "oracle_username": oracle.get("username", ""),
             "oracle_login_saved": bool(oracle.get("password")),
             "oracle_login_rejected": oracle.get("rejected") == "true",
             "oracle_login_error": oracle_error,
         }
-        for provider, key in ai_keys.items():
-            settings[f"{provider}_key_set"] = bool(key)
-            settings[f"{provider}_key_hint"] = f"...{key[-4:]}" if len(key) >= 4 else ""
         return settings
 
     def credentials_ready(self) -> bool:
@@ -2053,19 +2061,15 @@ class ExpenseService:
         return bool(
             s["oracle_url"]
             and str(s.get("approver", "")).strip()
-            and s["receipt_ai_provider"] in tuple(RECEIPT_AI_LABELS)
-            and s[f"{s['receipt_ai_provider']}_key_set"]
+            and s["openai_key_set"]
         )
 
     def missing_credentials(self) -> list[str]:
         """Return human-readable list of credentials still needed."""
         s = self.get_settings()
         missing: list[str] = []
-        provider = s["receipt_ai_provider"]
-        if provider not in tuple(RECEIPT_AI_LABELS):
-            missing.append("Receipt AI provider")
-        elif not s[f"{provider}_key_set"]:
-            missing.append(f"{RECEIPT_AI_LABELS[provider]} API Key")
+        if not s["openai_key_set"]:
+            missing.append("OpenAI API Key")
         if not s["oracle_url"]:
             missing.append("Oracle Portal URL")
         if not str(s.get("approver", "")).strip():
@@ -2081,14 +2085,8 @@ class ExpenseService:
         nav_menu_label: str | None = None,
         oracle_username: str | None = None,
         oracle_password: str | None = None,
-        *,
-        receipt_ai_provider: ReceiptAIProvider | None = None,
-        gemini_key: str | None = None,
-        claude_key: str | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
-        if receipt_ai_provider is not None and receipt_ai_provider not in tuple(RECEIPT_AI_LABELS):
-            return ["Select a supported receipt AI provider in Settings."]
         warnings: list[str] = []
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
@@ -2109,24 +2107,17 @@ class ExpenseService:
                 raw["approver"] = approver.strip()
             if openai_model is not None:
                 raw["openai_model"] = openai_model.strip()
-            if receipt_ai_provider is not None:
-                raw["receipt_ai_provider"] = receipt_ai_provider
             if nav_menu_label is not None:
                 raw["nav_menu_label"] = nav_menu_label.strip()
             raw.pop("expense_username", None)
             raw.pop("expense_portal_password", None)
+            raw.pop("receipt_ai_provider", None)
             atomic_write_json(self._settings_path(), raw)
 
         if openai_key is not None and openai_key.strip():
             w = self._set_openai_key(openai_key.strip())
             if w:
                 warnings.append(w)
-        if gemini_key and gemini_key.strip():
-            if keychain_credentials.set_keychain_gemini_key(gemini_key):
-                warnings.append("Gemini API key was not saved. Enable or unlock secure storage and try again.")
-        if claude_key and claude_key.strip():
-            if keychain_credentials.set_keychain_claude_key(claude_key):
-                warnings.append("Claude API key was not saved. Enable or unlock secure storage and try again.")
 
         os.environ["OPENAI_API_KEY"] = openai_key.strip() if openai_key and openai_key.strip() else self._get_openai_key()
         if openai_model and openai_model.strip():
@@ -2156,7 +2147,7 @@ class ExpenseService:
         return os.environ.get("OPENAI_API_KEY", "") or ""
 
     def _get_openai_model(self, raw: dict[str, Any]) -> str:
-        return raw.get("openai_model") or os.environ.get("OPENAI_MODEL") or DEFAULT_RECEIPT_AI_MODELS["openai"]
+        return raw.get("openai_model") or os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
 
     def _set_openai_key(self, key: str) -> str | None:
         err = keychain_credentials.set_keychain_openai_key(key)
