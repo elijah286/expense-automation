@@ -25,6 +25,7 @@ from nicegui import app, events, run, ui
 
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
+from local_qwen import LocalScanCancelled
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
 from web.env_paths import user_data_dir
@@ -179,6 +180,106 @@ async def _receipt_ai_privacy_dialog(
         dialog.delete()
 
 
+def _run_local_model(
+    task_name: str, action: str, fn: Callable[[Callable[[str], None], Callable[[], bool]], Any], *,
+    details: str = "", on_started: Callable[[], None] | None = None,
+    on_done: Callable[[Any], None] | None = None,
+    on_finished: Callable[[], None] | None = None,
+) -> None:
+    title = "Local model (BETA): performance and battery"
+    cancelled = threading.Event()
+    worker = None
+    result = None
+    latest_status = ""
+    with ui.context.client, ui.dialog().props(f'persistent aria-label="{title}"') as dialog, ui.card().classes(
+        "w-full max-w-lg gap-4 rounded-xl p-6"
+    ):
+        ui.label(title).classes("text-lg font-bold").style("color:var(--text-primary)")
+        ui.label(f"You're about to {action} with Qwen on this computer.").classes("text-sm")
+        ui.label(
+            "Qwen can use significant CPU or GPU and memory. Other apps may slow down, "
+            "fans may run, and the battery may drain faster, especially during large batches."
+        ).classes("text-sm")
+        ui.label(
+            "Plug in your laptop and start with a small batch. You can cancel to stop Qwen "
+            "and release its CPU, GPU, and memory use. No receipts are sent to OpenAI."
+        ).classes("text-sm font-semibold")
+        if details:
+            ui.label(details).classes("text-sm").style("color:var(--text-muted)")
+        status = ui.label("").classes("text-sm font-semibold").props('role=status aria-live="polite"')
+
+        def finish():
+            dialog.delete()
+
+        def cancel():
+            if worker is None:
+                finish()
+                return
+            if not worker.is_alive():
+                return
+            cancelled.set()
+            status.set_text("Stopping Qwen and freeing resources...")
+            stop_button.disable()
+
+        def poll():
+            if worker is None:
+                return
+            if worker.is_alive():
+                if cancelled.is_set():
+                    status.set_text("Stopping Qwen and freeing resources...")
+                    stop_button.disable()
+                else:
+                    state = activity_log.get_state()
+                    status.set_text(state["progress_label"] or latest_status or "Qwen is running on this computer.")
+                return
+            timer.deactivate()
+            try:
+                if cancelled.is_set():
+                    ui.notify("Local model stopped.", type="info")
+                elif isinstance(result, dict) and result.get("error"):
+                    ui.notify(result["error"], type="negative", timeout=8000)
+                elif on_done and result is not None:
+                    on_done(result)
+            finally:
+                finish()
+                if on_finished:
+                    on_finished()
+
+        def start():
+            nonlocal worker
+            if worker is not None:
+                return
+
+            def work(on_status):
+                nonlocal latest_status, result
+
+                def progress(message):
+                    nonlocal latest_status
+                    latest_status = message
+                    on_status(message)
+
+                result = fn(progress, cancelled.is_set)
+                return result
+
+            worker = _run_background(task_name, work, "", cancel_event=cancelled)
+            if worker is None:
+                finish()
+                return
+            continue_button.set_visibility(False)
+            status.set_text("Qwen is running on this computer.")
+            if on_started:
+                on_started()
+            timer.activate()
+
+        with ui.row().classes("w-full justify-end gap-2"):
+            stop_button = ui.button("Cancel", on_click=cancel).props("flat no-caps autofocus")
+            continue_button = ui.button("Continue with Qwen", on_click=start).props(
+                "no-caps unelevated color=primary"
+            ).classes("action-btn")
+        timer = ui.timer(0.2, poll, active=False)
+    dialog.open()
+
+
 async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
     try:
         ai = svc.get_receipt_ai_config()
@@ -250,11 +351,12 @@ def _is_task_running(task_name: str) -> bool:
 
 def _run_background(
     task_name: str, fn, on_done_msg: str, on_done: Callable | None = None, *, oracle: bool = False,
-):
+    cancel_event: threading.Event | None = None,
+) -> threading.Thread | None:
     """Run fn in a background thread, tracking status."""
     with _task_lock:
         if any(
-            task.get("running") and (oracle or task.get("oracle"))
+            task.get("running") and (oracle or task.get("oracle") or cancel_event is not None or task.get("local_model"))
             for task in _running_tasks.values()
         ):
             ui.notify("Finish or cancel the current automation before starting another.", type="warning")
@@ -295,7 +397,7 @@ def _run_background(
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     activity_log.clear_cancel()
-    activity_log.set_active_task(task_name)
+    activity_log.set_active_task(task_name, cancel_event=cancel_event)
     activity_log.emit("step", f"Starting {task_name}\u2026")
     activity_log.emit("info", f"Run log: {log_path}")
 
@@ -345,7 +447,7 @@ def _run_background(
                 _write_run_log("stopped", result)
                 activity_log.emit("info", f"Saved run log: {log_path}")
             else:
-                if _is_llm_task(task_name) and isinstance(result, dict) and result.get("error"):
+                if (cancel_event is not None or _is_llm_task(task_name)) and isinstance(result, dict) and result.get("error"):
                     raise RuntimeError(result["error"])
                 status_lines.append(f"Done: {result}")
                 activity_log.emit("success", f"{task_name} complete")
@@ -365,7 +467,7 @@ def _run_background(
                     ui.timer(0.1, lambda: on_done(result), once=True)
                 except Exception:
                     pass
-        except OracleOperationCancelled:
+        except (OracleOperationCancelled, LocalScanCancelled):
             status_lines.append("Stopped by user")
             activity_log.emit("info", f"{task_name} cancelled")
             _write_run_log("stopped")
@@ -388,10 +490,35 @@ def _run_background(
 
     with _task_lock:
         _running_tasks[task_name] = {
-            "running": True, "oracle": oracle, "status": status_lines, "last_activity": time.time(),
+            "running": True, "oracle": oracle, "local_model": cancel_event is not None,
+            "status": status_lines, "last_activity": time.time(),
         }
     ui.notify(f"Started {task_name}...", type="info")
-    threading.Thread(target=_worker, daemon=True).start()
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    return worker
+
+
+async def _run_receipt_scan(
+    task_name: str, action: str, fn: Callable[[ReceiptAIConfig, Callable[[str], None]], dict[str, Any]], *,
+    details: str = "", on_started: Callable[[], None] | None = None,
+    on_finished: Callable[[], None] | None = None,
+) -> None:
+    ai = await _confirm_receipt_ai(action, details=details)
+    if not ai:
+        return
+    if ai.mode == "local":
+        _run_local_model(
+            task_name, action, lambda on_status, _: fn(ai, on_status),
+            details=details, on_started=on_started, on_finished=on_finished,
+        )
+    else:
+        worker = _run_background(
+            task_name, lambda on_status: fn(ai, on_status), "",
+            on_done=(lambda _: on_finished()) if on_finished else None,
+        )
+        if worker and on_started:
+            on_started()
 
 
 async def _start_auto_match():
@@ -436,11 +563,8 @@ async def _start_auto_match():
 
             async def _scan_first():
                 dlg.close()
-                ai = await _confirm_receipt_ai("scan and match receipts")
-                if not ai:
-                    return
 
-                def _do_scan(on_status):
+                def _do_scan(ai, on_status):
                     result = svc.analyze_receipts(on_status=on_status, ai=ai)
                     if result.get("error"):
                         return result
@@ -448,10 +572,10 @@ async def _start_auto_match():
                         return {"cancelled": True}
                     return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
-                _run_background(
+                await _run_receipt_scan(
                     "Scan & Match",
+                    "scan and match receipts",
                     _do_scan,
-                    "Scan and matching complete",
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -3280,24 +3404,30 @@ def page_documents(request: Request):
                     ).props("color=negative no-caps unelevated").classes("action-btn")
             dlg.open()
 
+        async def _start_rescan(paths: list[str], action: str, *, clear_selection: bool = False):
+            def on_started():
+                if clear_selection:
+                    state["selected"].difference_update(paths)
+                    _sync_doc_selection()
+
+            await _run_receipt_scan(
+                "Receipt Rescan",
+                action,
+                lambda ai, on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
+                details="Rescanning replaces any existing analysis for the selected files." if clear_selection else "",
+                on_started=on_started,
+                on_finished=_render_documents,
+            )
+
         async def _confirm_rescan_selected():
             paths = list(state["selected"])
             n = len(paths)
             if not n:
                 return
-            ai = await _confirm_receipt_ai(
+            await _start_rescan(
+                paths,
                 f"rescan {n} receipt{'s' if n != 1 else ''}",
-                details="Rescanning replaces any existing analysis for the selected files.",
-            )
-            if not ai:
-                return
-            state["selected"] = set()
-            _sync_doc_selection()
-            _run_background(
-                "Receipt Rescan",
-                lambda on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
-                f"Finished rescanning {n} receipt{'s' if n != 1 else ''}",
-                on_done=lambda _: _render_documents(),
+                clear_selection=True,
             )
 
         def _on_search(e):
@@ -3316,15 +3446,7 @@ def page_documents(request: Request):
 
         def _make_rescan_single(path):
             async def _do():
-                ai = await _confirm_receipt_ai("rescan this receipt")
-                if not ai:
-                    return
-                _run_background(
-                    "Receipt Rescan",
-                    lambda on_status: svc.rescan_receipts([path], on_status=on_status, ai=ai),
-                    "Finished rescanning receipt",
-                    on_done=lambda _: _render_documents(),
-                )
+                await _start_rescan([path], "rescan this receipt")
             return _do
 
         def _make_toggle_cb(path):
@@ -3452,24 +3574,21 @@ def page_documents(request: Request):
                             if not cnt:
                                 ui.notify("All receipts already reviewed", type="info")
                                 return
-                            ai = await _confirm_receipt_ai("scan unreviewed receipts")
-                            if not ai:
-                                return
-                            ui.notify(f"Starting receipt scan for {cnt} receipt(s)...", type="info")
-                            # Activate page-level refresh timer
-                            state["_analysis_running"] = True
-                            _analysis_refresh_timer.activate()
+                            def _on_analysis_started():
+                                state["_analysis_running"] = True
+                                _analysis_refresh_timer.activate()
 
-                            def _on_analysis_done(_result):
+                            def _on_analysis_done():
                                 state["_analysis_running"] = False
                                 _analysis_refresh_timer.deactivate()
                                 _render_documents()
 
-                            _run_background(
+                            await _run_receipt_scan(
                                 "Receipt Analysis",
-                                lambda on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
-                                f"Finished analyzing receipts",
-                                on_done=_on_analysis_done,
+                                "scan unreviewed receipts",
+                                lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
+                                on_started=_on_analysis_started,
+                                on_finished=_on_analysis_done,
                             )
 
                         ui.button(
@@ -3886,18 +4005,8 @@ def page_documents(request: Request):
                             on_click=lambda d=doc: _open_receipt_viewer(d),
                         ).props("no-caps outline size=sm").classes("action-btn")
 
-                        async def _rescan_this(sf=doc.source_file):
-                            ai = await _confirm_receipt_ai("rescan this receipt")
-                            if not ai:
-                                return
-                            _run_background(
-                                "Receipt Rescan",
-                                lambda on_status: svc.rescan_receipts([sf], on_status=on_status, ai=ai),
-                                "Rescan complete",
-                            )
-
                         ui.button(
-                            "Rescan", icon="refresh", on_click=_rescan_this,
+                            "Rescan", icon="refresh", on_click=_make_rescan_single(doc.source_file),
                         ).props("no-caps outline size=sm").classes("action-btn")
 
         def _sync_doc_detail_drawer():
@@ -6963,7 +7072,7 @@ def page_settings():
 
             current = svc.get_settings()
             ui.label("Receipt processing").classes("text-base font-bold text-slate-800")
-            modes = {"openai": "OpenAI", "local": "On-device (BETA)"}
+            modes = {"openai": "OpenAI (default)", "local": "Local model (BETA)"}
             current_mode = current["receipt_mode"]
             mode = ui.toggle(modes, value=current_mode if current_mode in ("openai", "local") else None).props(
                 'no-caps aria-label="Receipt processing mode"'
@@ -6995,9 +7104,9 @@ def page_settings():
                 ):
                     ui.icon("science").classes("text-2xl text-amber-600").props("aria-hidden=true")
                     with ui.column().classes("gap-1"):
-                        ui.label("BETA: On-device receipt processing").classes("text-lg font-bold")
+                        ui.label("BETA: Local model with Qwen").classes("text-lg font-bold")
                         ui.label(
-                            "Accuracy and speed can vary by receipt and computer. "
+                            "Local scans may slow down your computer and drain its battery faster. "
                             "Verify extracted fields and matches before submitting."
                         ).classes("text-sm")
                 ui.label(
@@ -7010,23 +7119,26 @@ def page_settings():
                     ("Local Qwen installed." if installed else "Local Qwen not installed.") if supported
                     else "This computer is not supported by the local Qwen runtime."
                 ).classes("text-sm")
-                ui.label("Needs at least 8 GB of memory and 1.7 GB of free storage. CPU-only scans may be slow.").classes(
-                    "text-xs text-slate-500"
-                )
+                ui.label(
+                    "16 GB of memory recommended (8 GB minimum), plus 1.7 GB of free storage. CPU-only scans may be slow."
+                ).classes("text-xs text-slate-500")
 
-                async def _install_model():
-                    install_button.disable()
-                    install_status.set_text("Downloading and testing Qwen. No receipt data is uploaded.")
-                    try:
-                        seconds = await run.io_bound(install_local_qwen, svc.app_dir)
-                    except (OSError, RuntimeError) as exc:
-                        install_status.set_text(str(exc))
-                        ui.notify(str(exc), type="negative", timeout=8000)
-                    else:
+                def _install_model():
+                    def install(on_status, cancel_check):
+                        try:
+                            return install_local_qwen(svc.app_dir, on_status=on_status, cancel_check=cancel_check)
+                        except (OSError, RuntimeError) as exc:
+                            return {"error": str(exc)}
+
+                    def installed_model(seconds: float):
                         install_status.set_text(f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup.")
                         install_button.set_text("Repair local Qwen")
-                    finally:
-                        install_button.enable()
+
+                    _run_local_model(
+                        "Qwen setup", "set up and test the local model", install,
+                        details=f"Setup may download up to {LOCAL_MODEL_DOWNLOAD_GB:.1f} GB of model weights.",
+                        on_done=installed_model,
+                    )
 
                 install_button = ui.button(
                     "Repair local Qwen" if installed else f"Install local Qwen ({LOCAL_MODEL_DOWNLOAD_GB:.1f} GB)",

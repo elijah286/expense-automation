@@ -146,6 +146,8 @@ def analyze_receipts_locally(
                     pages.append(reader(picture, cancel_check))
             except LocalScanCancelled:
                 break
+            if cancel_check():
+                break
             parsed = {
                 **_merge_pages(pages), "source_file": source, "analysis_source": "local",
                 "analysis_model": LOCAL_MODEL_NAME,

@@ -68,6 +68,14 @@ jobs:
         run: choco install innosetup -y --no-progress
       - name: Build installer
         run: iscc packaging\ExpenseAutomator.iss
+      - name: Smoke-test installed Qwen on native Windows
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $python = ".\.venv-build\Scripts\python.exe"
+          & $python -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python packaging\check_qwen_windows.py
       - name: Add stable download filename
         shell: pwsh
         run: |

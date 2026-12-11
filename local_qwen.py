@@ -84,7 +84,7 @@ _PROMPT = (
 
 
 class LocalScanCancelled(Exception):
-    """The user cancelled on-device inference."""
+    """The user cancelled local setup or inference."""
 
 
 def _platform_key() -> tuple[str, str]:
@@ -106,24 +106,34 @@ def _runtime_asset() -> _Asset:
     return _Asset(url, size, digest)
 
 
-def _verified(path: Path, asset: _Asset) -> bool:
+def _check_cancelled(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check and cancel_check():
+        raise LocalScanCancelled()
+
+
+def _verified(path: Path, asset: _Asset, cancel_check: Callable[[], bool] | None = None) -> bool:
     if not path.is_file() or path.stat().st_size != asset.size:
         return False
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
+            _check_cancelled(cancel_check)
             digest.update(chunk)
     return digest.hexdigest() == asset.sha256
 
 
-def _download(client: httpx.Client, asset: _Asset, target: Path) -> None:
+def _download(
+    client: httpx.Client, asset: _Asset, target: Path, cancel_check: Callable[[], bool] | None = None,
+) -> None:
     digest = hashlib.sha256()
     size = 0
+    _check_cancelled(cancel_check)
     # GET only: this installer never receives a receipt path or document.
     with client.stream("GET", asset.url) as response:
         response.raise_for_status()
         with target.open("wb") as stream:
             for chunk in response.iter_bytes(chunk_size=1024 * 1024):
+                _check_cancelled(cancel_check)
                 size += len(chunk)
                 if size > asset.size:
                     raise RuntimeError("A local model download was larger than expected.")
@@ -191,16 +201,21 @@ def _bundled_archive(asset: _Asset) -> Path | None:
     return Path(root) / BUNDLE_FOLDER / asset.filename if root else None
 
 
-def install_local_qwen(app_dir: Path) -> float:
+def install_local_qwen(
+    app_dir: Path, *, on_status: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> float:
     """Install verified weights, run a synthetic test receipt, and return local scan time."""
     from PIL import Image, ImageDraw, ImageFont
     import psutil
 
+    _check_cancelled(cancel_check)
     runtime = _runtime_asset()
     if psutil.virtual_memory().total < 7 * 1024**3:
         raise RuntimeError("On-device Qwen needs at least 8 GB of installed memory.")
     folder = _pack_dir(app_dir)
     with _INSTALL_LOCK:
+        _check_cancelled(cancel_check)
         folder.parent.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(folder.parent).free < sum(asset.size for asset in _WEIGHTS) + 2 * runtime.size:
             raise RuntimeError("Free at least 1.7 GB of disk space before installing on-device Qwen.")
@@ -209,26 +224,35 @@ def install_local_qwen(app_dir: Path) -> float:
             new = stage / "model"
             new.mkdir()
             try:
-                with httpx.Client(timeout=90, follow_redirects=True) as client:
+                # Bound the wait for a stalled network read before cancellation can be observed.
+                with httpx.Client(timeout=10, follow_redirects=True) as client:
                     for asset in _WEIGHTS:
+                        _check_cancelled(cancel_check)
+                        if on_status:
+                            on_status(f"Preparing {asset.filename}...")
                         existing = folder / asset.filename
-                        if _verified(existing, asset):
+                        if _verified(existing, asset, cancel_check):
                             os.link(existing, new / asset.filename)
                         else:
-                            _download(client, asset, new / asset.filename)
+                            _download(client, asset, new / asset.filename, cancel_check)
                     archive = _bundled_archive(runtime)
                     if archive is not None:
-                        if not _verified(archive, runtime):
+                        if not _verified(archive, runtime, cancel_check):
                             raise RuntimeError("The bundled Qwen runtime is damaged. Reinstall Expense Automator.")
                     else:
                         archive = stage / runtime.filename
-                        _download(client, runtime, archive)
+                        _download(client, runtime, archive, cancel_check)
+                _check_cancelled(cancel_check)
                 _unpack_runtime(archive, new / "runtime")
             except httpx.HTTPError as exc:
+                _check_cancelled(cancel_check)
                 raise RuntimeError("Could not download Qwen. Check your connection and try again.") from exc
             except (tarfile.TarError, zipfile.BadZipFile) as exc:
                 raise RuntimeError("Could not read the Qwen runtime archive. Reinstall Expense Automator.") from exc
 
+            _check_cancelled(cancel_check)
+            if on_status:
+                on_status("Running a test scan on this computer...")
             sample = stage / "test-receipt.png"
             image = Image.new("RGB", (880, 480), "white")
             ImageDraw.Draw(image).multiline_text(
@@ -237,8 +261,9 @@ def install_local_qwen(app_dir: Path) -> float:
             )
             image.save(sample)
             start = time.perf_counter()
-            result = _read_image(new, sample, lambda: False)
+            result = _read_image(new, sample, cancel_check or (lambda: False))
             elapsed = time.perf_counter() - start
+            _check_cancelled(cancel_check)
             if result["total_amount"] != 18.5 or result["currency"] != "USD":
                 raise RuntimeError("Qwen could not read the built-in test receipt on this computer.")
 
@@ -303,6 +328,7 @@ def _read_image(folder: Path, picture: Path, cancelled: Callable[[], bool]) -> d
     finally:
         _SCAN_LOCK.release()
 
+    _check_cancelled(cancelled)
     try:
         result = json.loads(output)
     except json.JSONDecodeError:

@@ -27,6 +27,7 @@ class ActivityLog:
         self._progress_label: str = ""
         self._processing_items: set[str] = set()
         self._cancel_requested: bool = False
+        self._cancel_event: threading.Event | None = None
 
     def emit(self, category: str, message: str, task_name: str = "") -> None:
         with self._lock:
@@ -37,11 +38,12 @@ class ActivityLog:
                 task_name=task_name or self._active_task,
             ))
 
-    def set_active_task(self, name: str) -> None:
+    def set_active_task(self, name: str, *, cancel_event: threading.Event | None = None) -> None:
         with self._lock:
             self._active_task = name
             self._progress = 0.0
             self._progress_label = ""
+            self._cancel_event = cancel_event
 
     def clear_active_task(self) -> None:
         with self._lock:
@@ -49,6 +51,7 @@ class ActivityLog:
             self._progress = 0.0
             self._progress_label = ""
             self._processing_items.clear()
+            self._cancel_event = None
 
     def set_progress(self, progress: float, label: str = "") -> None:
         with self._lock:
@@ -86,10 +89,12 @@ class ActivityLog:
     def request_cancel(self) -> None:
         with self._lock:
             self._cancel_requested = True
+            if self._cancel_event is not None:
+                self._cancel_event.set()
 
     def is_cancel_requested(self) -> bool:
         with self._lock:
-            return self._cancel_requested
+            return self._cancel_requested or (self._cancel_event is not None and self._cancel_event.is_set())
 
     def clear_cancel(self) -> None:
         with self._lock:

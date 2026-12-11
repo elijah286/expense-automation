@@ -17,6 +17,8 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 _SERVER = """
 from io import BytesIO
+import threading
+import time
 import sys
 from pathlib import Path
 import keyring
@@ -37,7 +39,8 @@ module.svc = ExpenseService(Path(sys.argv[1]))
 module.svc.save_settings(oracle_url="https://oracle.example.test/login", approver="Manager")
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
-def install_local_qwen(app_dir):
+def install_local_qwen(app_dir, *, on_status, cancel_check):
+    on_status("Running a test scan on this computer...")
     (app_dir / "test-qwen-installed").touch()
     return 0.1
 local_qwen.install_local_qwen = install_local_qwen
@@ -50,8 +53,21 @@ save_expense_lines_cache(module.svc.app_dir, [
     {"line_id": "line-1", "merchant_name": "Sample Cafe", "amount": "18.50", "currency": "USD"},
 ])
 ai_calls = []
+model_release = threading.Event()
+model_release.set()
+model_cancelled = threading.Event()
+
 def analyze(on_status=None, *, ai):
     ai_calls.append(["documents", ai.label, ai.model])
+    if ai.mode == "local":
+        on_status("Scanning a test receipt with Qwen")
+        deadline = time.monotonic() + 10
+        while not model_release.wait(0.05) and time.monotonic() < deadline:
+            if module.activity_log.is_cancel_requested():
+                ai_calls.append(["qwen-cancelled"])
+                model_cancelled.set()
+                model_release.wait(5)
+                return {"analyzed": 0}
     return {"analyzed": 1}
 def rescan(line_ids, on_status=None, *, ai):
     ai_calls.append(["transactions", ai.label, ai.model, *line_ids])
@@ -65,6 +81,15 @@ module.svc.run_scrape = scrape
 @module.app.get("/test/ai-calls")
 def recorded_ai_calls():
     return ai_calls
+@module.app.post("/test/model-hold")
+def hold_model():
+    model_release.clear()
+@module.app.post("/test/model-release")
+def release_model():
+    model_release.set()
+@module.app.get("/test/model-cancelled")
+def wait_for_model_cancelled():
+    return model_cancelled.wait(3)
 @module.app.post("/test/reject")
 def reject():
     credentials.mark_oracle_credentials_rejected(credentials.get_oracle_credentials())
@@ -328,13 +353,25 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
 
                         page.goto(base + "/settings")
-                        beta_notice = ai_card.get_by_text("BETA: On-device receipt processing", exact=True)
+                        beta_notice = ai_card.get_by_text("BETA: Local model with Qwen", exact=True)
                         expect(beta_notice).to_be_hidden()
-                        ai_card.get_by_role("button", name="On-device (BETA)", exact=True).click()
+                        expect(ai_card.get_by_role("button", name="OpenAI (default)", exact=True)).to_have_attribute(
+                            "aria-pressed", "true",
+                        )
+                        ai_card.get_by_role("button", name="Local model (BETA)", exact=True).click()
                         expect(beta_notice).to_be_visible()
                         expect(ai_card.get_by_text("Verify extracted fields and matches", exact=False)).to_be_visible()
                         expect(key).to_be_hidden()
-                        ai_card.get_by_role("button", name="Install local Qwen", exact=False).click()
+                        model_warning = page.get_by_role("dialog", name="Local model (BETA): performance and battery")
+                        install = ai_card.get_by_role("button", name="Install local Qwen", exact=False)
+                        install.click()
+                        expect(model_warning.get_by_text("battery may drain faster", exact=False)).to_be_visible()
+                        expect(model_warning.get_by_text("Setup may download", exact=False)).to_be_visible()
+                        model_warning.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(model_warning).to_have_count(0)
+                        expect(ai_card.get_by_text("Local Qwen not installed.", exact=True)).to_be_visible()
+                        install.click()
+                        model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
                         expect(ai_card.get_by_text("Local Qwen installed. Test scan:", exact=False)).to_be_visible()
                         save_ai.click()
                         expect(ai_card.get_by_role("button", name="Repair local Qwen")).to_be_visible()
@@ -343,9 +380,35 @@ class OracleSettingsBrowserTests(unittest.TestCase):
 
                         page.goto(base + "/documents")
                         scan.click()
-                        expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis complete")
+                        expect(model_warning.get_by_text("scan unreviewed receipts with Qwen", exact=False)).to_be_visible()
                         expect(disclosure).to_have_count(0)
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+                        model_warning.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(model_warning).to_have_count(0)
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+                        scan.click()
+                        page.request.post(base + "/test/model-hold")
+                        model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
+                        expect(model_warning.get_by_role("status")).to_have_text("Scanning a test receipt with Qwen")
+                        page.keyboard.press("Escape")
+                        expect(model_warning).to_be_visible()
+                        model_warning.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(model_warning.get_by_role("status")).to_contain_text("Stopping Qwen")
+                        self.assertTrue(page.request.get(base + "/test/model-cancelled").json())
+                        expect(model_warning).to_be_visible()
+                        page.request.post(base + "/test/model-release")
+                        expect(model_warning).to_have_count(0)
+                        expect(page.locator("#terminal-content")).to_contain_text("Receipt Analysis stopped by user")
                         calls.append(["documents", "this device", "Qwen3-VL-2B-Instruct"])
+                        calls.append(["qwen-cancelled"])
+                        self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
+
+                        page.goto(base + "/matching?line=line-1")
+                        rescan.click()
+                        expect(page.locator("#terminal-content")).to_contain_text("Matching complete")
+                        expect(model_warning).to_have_count(0)
+                        expect(disclosure).to_have_count(0)
+                        calls.append(["transactions", "this device", "Qwen3-VL-2B-Instruct", "line-1"])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
                         self.assertEqual(errors, [])
                         browser.close()

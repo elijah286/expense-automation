@@ -1,8 +1,12 @@
 import hashlib
 import os
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +15,9 @@ import pymupdf
 from PIL import Image
 
 from expense_lines_cache import load_analyses_snapshot, load_receipt_line_matches, save_expense_lines_cache
-from local_qwen import LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _unpack_runtime
+from local_qwen import (
+    LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
+)
 from local_receipts import _merge_pages, analyze_receipts_locally
 from web.service import ExpenseService
 
@@ -119,20 +125,75 @@ class LocalReceiptTests(unittest.TestCase):
             self.assertIn("Install the Qwen model in Settings", svc.analyze_receipts()["error"])
             self.assertEqual(load_analyses_snapshot(svc.app_dir), [])
 
-    def test_cancelled_scan_does_not_save_a_partial_page(self):
+    def test_cancelled_scan_preserves_completed_receipts_but_not_partial_ones(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            photo = root / "synthetic.png"
-            Image.new("RGB", (200, 320), "white").save(photo)
+            photos = [str(root / name) for name in ("completed.png", "interrupted.png")]
+            for photo in photos:
+                Image.new("RGB", (200, 320), "white").save(photo)
+            saved = []
 
-            def read(picture, cancelled):
-                raise LocalScanCancelled()
+            with patch("local_receipts.local_reader") as reader:
+                reader.return_value.side_effect = [_RECEIPT, LocalScanCancelled()]
+                results = analyze_receipts_locally(
+                    photos, root, on_status=lambda _: None, cancel_check=lambda: False, on_each=saved.append,
+                )
+            self.assertEqual([row["source_file"] for row in results], photos[:1])
+            self.assertEqual(saved, results)
 
-            with patch("local_receipts.local_reader", return_value=read):
-                self.assertEqual(analyze_receipts_locally(
-                    [str(photo)], root, on_status=lambda _: None, cancel_check=lambda: False,
-                    on_each=lambda _: self.fail("Incomplete receipt was saved"),
-                ), [])
+    def test_cancellation_reaps_the_running_model_process(self):
+        spawned = []
+        launched = threading.Event()
+        cancelled = threading.Event()
+        popen = subprocess.Popen
+
+        def launch(_args, **kwargs):
+            process = popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            spawned.append(process)
+            launched.set()
+            return process
+
+        with tempfile.TemporaryDirectory() as temp, patch("local_qwen._exe", return_value=Path(temp) / "qwen"), patch(
+            "local_qwen.subprocess.Popen", side_effect=launch,
+        ), ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(_read_image, Path(temp), Path(temp) / "receipt.jpg", cancelled.is_set)
+            try:
+                self.assertTrue(launched.wait(5))
+                self.assertIsNone(spawned[0].poll())
+            finally:
+                cancelled.set()
+            with self.assertRaises(LocalScanCancelled):
+                result.result(timeout=5)
+            self.assertIsNotNone(spawned[0].returncode)
+            self.assertIsNotNone(spawned[0].poll())
+
+    def test_cancelled_install_removes_staged_download_and_preserves_previous_model(self):
+        cancelled = threading.Event()
+        valid = b"synthetic model weights"
+        asset = _Asset("https://example.test/model.gguf", len(valid), hashlib.sha256(valid).hexdigest())
+
+        class CancelledDownload(httpx.SyncByteStream):
+            def __iter__(self):
+                yield valid[:4]
+                cancelled.set()
+                yield valid[4:]
+
+        client = httpx.Client(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, stream=CancelledDownload())
+        ))
+        with tempfile.TemporaryDirectory() as temp, patch("local_qwen._WEIGHTS", (asset,)), patch(
+            "local_qwen._runtime_asset", return_value=asset,
+        ), patch("local_qwen.httpx.Client", return_value=client), patch("local_qwen._read_image") as read:
+            root = Path(temp)
+            folder = root / "local-models" / "previous"
+            folder.mkdir(parents=True)
+            old = folder / asset.filename
+            old.write_bytes(b"previous model")
+            with patch("local_qwen._pack_dir", return_value=folder), self.assertRaises(LocalScanCancelled):
+                install_local_qwen(root, cancel_check=cancelled.is_set)
+            self.assertEqual(old.read_bytes(), b"previous model")
+            self.assertEqual(list(folder.parent.iterdir()), [folder])
+            read.assert_not_called()
 
     def test_download_verifies_checksum_and_archive_cannot_write_outside_runtime(self):
         valid = b"synthetic model weights"
