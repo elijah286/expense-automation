@@ -44,6 +44,8 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         cafe = str(self.data_dir / "cafe.png")
         duplicate = str(self.data_dir / "duplicate.png")
         used_only = str(self.data_dir / "used.png")
+        for path in (hotel, cafe, duplicate, used_only, self.data_dir / "unmatched.png"):
+            Path(path).touch()
         save_analyses_snapshot(self.data_dir, [
             {"source_file": hotel, "vendor": "Tokyo Hotel", "currency": "JPY", "total_amount": 100000},
             {"source_file": cafe, "vendor": "Local Cafe", "currency": "USD", "total_amount": 19.99},
@@ -91,6 +93,18 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Extracted totals:" in text for text in self.labels()))
         self.search("unmatched.png")
         self.assertIn("· USD transaction total: $0.00", self.labels())
+
+    def test_photo_taken_day_is_labeled_without_setting_the_purchase_date(self):
+        path = self.data_dir / "airport.jpg"
+        path.touch()
+        save_analyses_snapshot(self.data_dir, [{
+            "source_file": str(path), "receipt_date": None, "photo_taken_date": "2026-03-20",
+        }])
+        receipt, = self.service.get_receipts()
+        self.assertEqual(receipt.date, "")
+        cells = documents._receipt_cells_html(receipt, scan_state="scanning")
+        self.assertIn("Photo: 2026-03-20", cells)
+        self.assertIn('aria-label="Scanning"', cells)
 
     async def test_total_follows_search_and_report_scope(self):
         report = self.service.create_expense_report_group("Travel")
@@ -140,9 +154,11 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         await self.render()
 
         self.assertIn("1 receipt original unavailable", self.labels())
-        self.assertIn(missing.name, self.labels())
-        self.assertNotIn(archived.name, self.labels())
-        self.assertNotIn(pending.name, self.labels())
+        rows = "\n".join(e.content for e in self.client.elements.values()
+                         if isinstance(e, ui.html) and "receipt-cells" in e.classes)
+        self.assertIn(missing.name, rows)
+        self.assertNotIn(archived.name, rows)
+        self.assertNotIn(pending.name, rows)
 
     def test_clearing_scans_preserves_files_and_links_after_reopening(self):
         names = ("hotel.png", "cafe.png", "duplicate.png", "used.png", "unmatched.png", "unscanned.png")

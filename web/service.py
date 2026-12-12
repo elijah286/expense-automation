@@ -133,6 +133,8 @@ class TransactionRow:
     match_reason: str = ""
     translated_merchant_name: str = ""
     matched_receipt: str = ""
+    receipt_unavailable: bool = False
+    receipt_missing: bool = False
     expense_type: str = ""
     rich_description: str = ""
     approved: bool = False
@@ -148,6 +150,7 @@ class ReceiptDoc:
     filename: str = ""
     vendor: str = ""
     date: str = ""
+    photo_taken_date: str = ""
     currency: str = ""
     total: str = ""
     confidence: float = 0.0
@@ -158,6 +161,7 @@ class ReceiptDoc:
     used_by_line_ids: list[str] = field(default_factory=list)
     matched: bool = False
     matched_line_ids: list[str] = field(default_factory=list)
+    available: bool = True
     analyzed: bool = True
     rescan_pending: bool = False
     date_added: str = ""
@@ -242,6 +246,8 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
         fields["total"] += f" {fields['currency']}"
         del fields["currency"]
     details = [f"{label.capitalize()}: {value}" for label, value in fields.items() if value]
+    if not fields["purchase date"] and (capture_day := parsed.get("photo_taken_date")):
+        details.append(f"Photo taken: {capture_day} (not purchase date)")
     if missing:
         details.append(f"Not found: {', '.join(missing)}")
     filename = " ".join(Path(parsed["source_file"]).name.split())
@@ -256,17 +262,26 @@ def _receipt_missing_marked(reason: object) -> bool:
     return reason in (_USER_MARKED_RECEIPT_MISSING, "Receipt missing (manually marked).")
 
 
+def _receipt_file_exists(path: object) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        return Path(path).expanduser().is_file()
+    except PermissionError:
+        return False
+
+
 def _protected_receipt_lines(
     matches: dict[str, dict[str, Any]], approved: dict[str, dict[str, Any]],
 ) -> set[str]:
-    return set(approved) | {
+    return {lid for lid, match in approved.items() if _receipt_file_exists(match.get("source_file"))} | {
         lid for lid, match in matches.items() if _receipt_missing_marked(match.get("reason"))
     }
 
 
 def _record_receipt_review(matches: dict[str, dict[str, Any]], line_id: str, row: dict[str, Any]) -> None:
     current = matches.get(line_id, {})
-    if current.get("best_receipt") or current.get("reason") == "Rejected by user.":
+    if _receipt_file_exists(current.get("best_receipt")) or current.get("reason") == "Rejected by user.":
         return
     current.pop("review_receipt_scores", None)
     paths = row.get("review_receipts")
@@ -319,20 +334,25 @@ def _existing_split_matches(
     }
 
 
-def _exclude_archived_matches(matches: dict[str, dict[str, Any]], inactive: Callable[[str], bool]) -> None:
+def _exclude_receipt_paths(
+    matches: dict[str, dict[str, Any]], exclude: Callable[[str], bool], *, reason: str,
+) -> bool:
+    changed = False
     for lid, match in matches.items():
-        if inactive(str(match.get("best_receipt") or "")):
+        if exclude(str(match.get("best_receipt") or "")):
             matches[lid] = {
                 "best_receipt": None, "confidence": 0.0,
-                "reason": "The previously matched receipt was archived.",
+                "reason": reason,
             }
+            changed = True
             continue
         paths = match.get("review_receipts")
         if not isinstance(paths, list):
             continue
-        active_paths = [path for path in paths if isinstance(path, str) and not inactive(path)]
+        active_paths = [path for path in paths if isinstance(path, str) and not exclude(path)]
         if active_paths == paths:
             continue
+        changed = True
         match.pop("receipt_assessment", None)
         scores = match.pop("review_receipt_scores", None)
         if active_paths:
@@ -341,6 +361,11 @@ def _exclude_archived_matches(matches: dict[str, dict[str, Any]], inactive: Call
                 match["review_receipt_scores"] = {path: scores[path] for path in active_paths if path in scores}
         else:
             match.pop("review_receipts")
+    return changed
+
+
+def _exclude_archived_matches(matches: dict[str, dict[str, Any]], inactive: Callable[[str], bool]) -> None:
+    _exclude_receipt_paths(matches, inactive, reason="The previously matched receipt was archived.")
 
 
 _PENDING_RECEIPT_RESCANS = "pending_receipt_rescans"
@@ -357,8 +382,12 @@ def _receipt_state_paths(state: dict[str, Any], key: str) -> list[str]:
 
 def _missing_receipt_notice(count: int) -> str:
     if count == 1:
-        return "1 original receipt file is unavailable. Re-import it from Documents > Add Files."
-    return f"{count} original receipt files are unavailable. Re-import them from Documents > Add Files."
+        return "1 original receipt file is unavailable."
+    return f"{count} original receipt files are unavailable."
+
+
+def _missing_receipt_result(count: int) -> dict[str, Any]:
+    return {"notice": _missing_receipt_notice(count), "unavailable_receipt_count": count} if count else {}
 
 
 def _preserved_receipt_sources(report: dict[str, Any]) -> set[str]:
@@ -428,9 +457,8 @@ class ExpenseService:
             m = matches.get(lid, {})
             conf = _float_safe(m.get("confidence"))
             best = str(m.get("best_receipt") or "").strip()
-            status = _confidence_level(conf) if best else "unmatched"
-            if not best and conf < 0.40:
-                status = "unmatched"
+            has_file = _receipt_file_exists(best)
+            status = _confidence_level(conf) if has_file else "unmatched"
 
             merchant = str(line.get("merchant_name", "")).strip()
             etype = _line_expense_type(m, options)
@@ -452,13 +480,15 @@ class ExpenseService:
                 amount=str(line.get("amount", "")).strip(),
                 currency=str(line.get("currency", "USD")).strip(),
                 match_status=status,
-                match_confidence=conf,
+                match_confidence=conf if has_file else 0.0,
                 match_reason=str(m.get("reason", "")).strip(),
                 translated_merchant_name=str(m.get("translated_merchant_name") or "").strip(),
                 matched_receipt=best,
-                expense_type=etype,
-                rich_description=valid_rich_description(m.get("rich_description")) if rich and best else "",
-                approved=lid in approved,
+                receipt_unavailable=bool(best and not has_file),
+                receipt_missing=_receipt_missing_marked(m.get("reason")),
+                expense_type=etype if has_file or not best else "",
+                rich_description=valid_rich_description(m.get("rich_description")) if rich and has_file else "",
+                approved=has_file and approved.get(lid, {}).get("source_file") == best,
                 report_id=rid,
                 report_name=rname,
                 review_receipts=candidates,
@@ -569,12 +599,25 @@ class ExpenseService:
             return {}
 
     def get_unavailable_receipt_files(self, *, inactive: Callable[[str], bool] | None = None) -> list[str]:
-        """Return missing registered originals, not receipts kept in submitted History."""
+        """Return missing active originals, not receipts kept only in submitted History."""
         inactive = inactive or inactive_receipt_filter(self.app_dir)
-        return [
-            path for path in _receipt_state_paths(self._read_receipt_library(), "receipt_paths")
-            if not inactive(path) and not Path(path).is_file()
-        ]
+        _, unavailable = self._matching_receipt_inputs(inactive)
+        return unavailable
+
+    def _matching_receipt_inputs(
+        self, inactive: Callable[[str], bool],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        analyses = self._active_receipt_analyses(inactive)
+        analyzed = [str(row.get("source_file") or "").strip() for row in analyses]
+        registered = _receipt_state_paths(self._read_receipt_library(), "receipt_paths")
+        paths = {
+            path: _receipt_file_exists(path)
+            for path in dict.fromkeys([*analyzed, *registered]) if path and not inactive(path)
+        }
+        return (
+            [row for row, path in zip(analyses, analyzed) if paths.get(path)],
+            [path for path, available in paths.items() if not available],
+        )
 
     def get_receipts(self) -> list[ReceiptDoc]:
         inactive = inactive_receipt_filter(self.app_dir)
@@ -590,6 +633,7 @@ class ExpenseService:
             if not sf:
                 continue
             analyzed_files.add(sf)
+            available = _receipt_file_exists(sf)
             ext = Path(sf).suffix.lower()
             total = a.get("total_amount")
             if total is None or total == "":
@@ -599,27 +643,31 @@ class ExpenseService:
                 filename=Path(sf).name,
                 vendor=str(a.get("vendor", "")).strip(),
                 date=str(a.get("receipt_date") or "").strip(),
+                photo_taken_date=str(a.get("photo_taken_date") or "").strip(),
                 currency=str(a.get("currency") or "").strip(),
                 total=str(total).strip() if total is not None else "",
                 confidence=_float_safe(a.get("confidence")),
                 notes=str(a.get("notes", "")).strip(),
                 rotation=int(a.get("display_rotation_quarter_turns", 0) or 0),
                 is_image=ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tiff"),
+                available=available,
                 analyzed=True,
-                rescan_pending=sf in pending_rescans and Path(sf).is_file(),
-                date_added=self._file_date_added(sf),
+                rescan_pending=available and sf in pending_rescans,
+                date_added=self._file_date_added(sf) if available else "",
                 raw_analysis={k: v for k, v in a.items() if k != "source_file"},
             ))
 
         for p_str in _receipt_state_paths(state, "receipt_paths"):
-            if p_str not in analyzed_files and not inactive(p_str) and Path(p_str).is_file():
+            if p_str not in analyzed_files and not inactive(p_str):
+                available = _receipt_file_exists(p_str)
                 ext = Path(p_str).suffix.lower()
                 docs.append(ReceiptDoc(
                     source_file=p_str,
                     filename=Path(p_str).name,
                     is_image=ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tiff"),
+                    available=available,
                     analyzed=False,
-                    date_added=self._file_date_added(p_str),
+                    date_added=self._file_date_added(p_str) if available else "",
                 ))
 
         for doc in docs:
@@ -637,10 +685,7 @@ class ExpenseService:
 
     def get_dashboard_stats(self) -> DashboardStats:
         txns = self.get_transactions()
-        receipts = {
-            doc.source_file: doc for doc in self.get_receipts()
-            if Path(doc.source_file).expanduser().is_file()
-        }
+        receipts = {doc.source_file: doc for doc in self.get_receipts() if doc.available}
         stats = DashboardStats(total_transactions=len(txns), total_receipts=len(receipts))
         if not txns:
             return stats
@@ -648,7 +693,8 @@ class ExpenseService:
         inactive = inactive_receipt_filter(self.app_dir)
         matches, approved = self._active_receipt_links(inactive)
         assessment_key = (
-            _receipt_assessment_key(self._active_receipt_analyses(inactive))
+            _receipt_assessment_key([row for row in self._active_receipt_analyses(inactive)
+                                     if str(row.get("source_file") or "").strip() in receipts])
             if receipts and all(doc.analyzed for doc in receipts.values()) else ""
         )
         for txn in txns:
@@ -716,11 +762,11 @@ class ExpenseService:
     def get_match_review_queue(self) -> list[MatchReviewItem]:
         """Items sorted: unmatched first, then low confidence, then medium, then high."""
         txns = self.get_transactions()
-        receipts_by_path = {r.source_file: r for r in self.get_receipts()}
+        receipts_by_path = {r.source_file: r for r in self.get_receipts() if r.available}
 
         items: list[MatchReviewItem] = []
         for t in txns:
-            receipt = receipts_by_path.get(t.matched_receipt) if t.matched_receipt else None
+            receipt = receipts_by_path.get(t.matched_receipt) if not t.receipt_unavailable else None
             alternatives = [
                 receipts_by_path[path] for path in t.review_receipts if path in receipts_by_path
             ] if receipt is None else []
@@ -738,7 +784,7 @@ class ExpenseService:
         with self._state_lock:
             matches, approved = self._active_receipt_links()
             best = str(matches.get(line_id, {}).get("best_receipt") or "").strip()
-            if best:
+            if _receipt_file_exists(best):
                 approved[line_id] = {"source_file": best, "approved": True, **payment_reference(matches[line_id])}
                 save_approved_matches(self.app_dir, approved)
 
@@ -749,7 +795,7 @@ class ExpenseService:
             for line_id in line_ids:
                 lid = str(line_id).strip()
                 best = str(matches.get(lid, {}).get("best_receipt") or "").strip()
-                if not lid or not best or approved.get(lid, {}).get("source_file") == best:
+                if not lid or not _receipt_file_exists(best) or approved.get(lid, {}).get("source_file") == best:
                     continue
                 approved[lid] = {"source_file": best, "approved": True, **payment_reference(matches[lid])}
                 count += 1
@@ -823,6 +869,8 @@ class ExpenseService:
             inactive = inactive_receipt_filter(self.app_dir)
             if inactive(receipt_path):
                 raise ValueError("This receipt is archived. Re-add it in Documents before matching it.")
+            if not _receipt_file_exists(receipt_path):
+                raise ValueError("The original receipt file is unavailable.")
             matches = load_receipt_line_matches(self.app_dir, inactive_receipt=inactive)
             approved = load_approved_matches(self.app_dir)
             analyses = self._active_receipt_analyses(inactive)
@@ -854,7 +902,7 @@ class ExpenseService:
             for lid, m in matches.items():
                 conf = _float_safe(m.get("confidence"))
                 best = str(m.get("best_receipt") or "").strip()
-                if best and conf >= 0.85 and lid not in approved:
+                if conf >= 0.85 and _receipt_file_exists(best) and approved.get(lid, {}).get("source_file") != best:
                     approved[lid] = {"source_file": best, "approved": True, **payment_reference(m)}
                     count += 1
             if count:
@@ -1349,7 +1397,11 @@ class ExpenseService:
                 save_analyses_snapshot(self.app_dir, current)
         if changed:
             log(f"Recovered printed purchase dates on {changed} previously scanned receipt(s).")
-        return [receipt for receipt in current if not inactive(str(receipt.get("source_file") or ""))]
+        return [
+            receipt for receipt in current
+            if (source := str(receipt.get("source_file") or "").strip())
+            and not inactive(source) and _receipt_file_exists(source)
+        ]
 
     def _prepare_matching_receipts(
         self, lines: list[dict[str, Any]], analyses: list[dict[str, Any]], reservations: dict[str, set[str]],
@@ -1381,7 +1433,7 @@ class ExpenseService:
         lines, _ = load_expense_lines_cache(self.app_dir)
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
-        analyses = self._active_receipt_analyses(inactive)
+        analyses, _ = self._matching_receipt_inputs(inactive)
         if not lines:
             return {"error": "No transactions loaded"}
         if not analyses:
@@ -1411,7 +1463,7 @@ class ExpenseService:
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
-                if old_conf >= conf:
+                if old_conf >= conf and _receipt_file_exists(existing_matches[tid].get("best_receipt")):
                     continue
             existing_matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]), row)
             updated_ids.add(tid)
@@ -1441,7 +1493,7 @@ class ExpenseService:
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             path = str(match.get("best_receipt") or "")
-            if not path and not _receipt_missing_marked(match.get("reason")):
+            if not _receipt_file_exists(path) and not _receipt_missing_marked(match.get("reason")):
                 continue
             needs_type = not _line_expense_type(match, options)
             needs_description = ai.generate_rich_descriptions and path and not valid_rich_description(
@@ -1468,6 +1520,8 @@ class ExpenseService:
                 continue
             receipt = by_source.get(path, {"source_file": path}) if path else None
             activity_log.set_progress((i - 1) / len(pending), f"Generating expense details {i}/{len(pending)}")
+            lid = str(line["line_id"]).strip()
+            activity_log.mark_item_processing(lid)
             try:
                 suggestion = suggest_receipt_details(
                     line, receipt, options, ai, self.app_dir,
@@ -1481,13 +1535,15 @@ class ExpenseService:
                 if valid_rich_description(match.get("rich_description")):
                     suggestion.pop("rich_description", None)
                 if suggestion:
-                    updates[str(line["line_id"]).strip()] = (match, suggestion)
+                    updates[lid] = (match, suggestion)
             except LocalScanCancelled:
                 break
             except OpenAIError:
                 activity_log.emit("warning", "OpenAI could not suggest expense details; review the match manually.")
             except (OSError, ValueError, RuntimeError) as exc:
                 activity_log.emit("warning", f"Could not suggest expense details: {exc}")
+            finally:
+                activity_log.mark_item_done(lid)
         if updates:
             with self._state_lock:
                 current, _ = self._active_receipt_links()
@@ -1511,9 +1567,8 @@ class ExpenseService:
             return {"error": "No transactions loaded"}
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
-        analyses = self._active_receipt_analyses(inactive)
+        analyses, missing_paths = self._matching_receipt_inputs(inactive)
         input_warnings: list[str] = []
-        missing_paths = self.get_unavailable_receipt_files(inactive=inactive)
         if missing_paths:
             input_warnings.append(_missing_receipt_notice(len(missing_paths)))
         archived_count = _history_receipt_overlap_count(lines, history)
@@ -1523,21 +1578,21 @@ class ExpenseService:
                 f"History lists receipt copies for {archived_count} matching imported {noun}. "
                 "Check their Oracle status before matching or submitting them again."
             )
-        input_notice = {"notice": " ".join(input_warnings)} if input_warnings else {}
+        input_notice = _missing_receipt_result(len(missing_paths))
+        if input_warnings:
+            input_notice["notice"] = " ".join(input_warnings)
         existing_matches, approved = self._active_receipt_links(inactive)
-        if not analyses and not any(_receipt_missing_marked(m.get("reason")) for m in existing_matches.values()):
-            error = " ".join(["No receipts analyzed.", *input_warnings]) if input_warnings else "No receipts analyzed"
-            activity_log.emit("error", error)
-            return {"error": error}
-
-        activity_log.emit(
-            "step", f"Loaded {len(lines)} transactions, {len(analyses)} receipts"
-        )
         for warning in input_warnings:
             if on_status:
                 on_status(f"REVIEW REQUIRED: {warning}")
             else:
                 activity_log.emit("warning", warning)
+        if not analyses and not any(_receipt_missing_marked(m.get("reason")) for m in existing_matches.values()):
+            error = "No available receipts have been scanned."
+            activity_log.emit("error", error)
+            return {"error": error, **input_notice}
+
+        activity_log.emit("step", f"Loaded {len(lines)} transactions, {len(analyses)} receipts")
 
         ai = ai or self.get_receipt_ai_config()
         booked = _existing_split_matches(analyses, existing_matches)
@@ -1545,19 +1600,19 @@ class ExpenseService:
         reservations = receipt_reservations(analyses, approved, booked)
         targets = [line for line in lines if str(line.get("line_id") or "").strip() not in protected]
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
-        analyses, available_analyses = self._prepare_matching_receipts(
-            targets, analyses, reservations, aliases, ai, on_status,
-        )
-        if activity_log.is_cancel_requested():
-            return {"cancelled": True}
+        with activity_log.processing(*(str(line.get("line_id") or "").strip() for line in targets)):
+            analyses, available_analyses = self._prepare_matching_receipts(
+                targets, analyses, reservations, aliases, ai, on_status,
+            )
+            if activity_log.is_cancel_requested():
+                return {"cancelled": True}
 
-        # -- Phase 1: deterministic --
-        activity_log.emit(
-            "match", "Phase 1 \u2014 Deterministic matching (amount \u00b7 date \u00b7 merchant)"
-        )
-        deterministic = match_transactions_to_receipts(
-            targets, available_analyses, merchant_aliases=aliases, reservations=reservations,
-        )
+            activity_log.emit(
+                "match", "Phase 1 \u2014 Deterministic matching (amount \u00b7 date \u00b7 merchant)"
+            )
+            deterministic = match_transactions_to_receipts(
+                targets, available_analyses, merchant_aliases=aliases, reservations=reservations,
+            )
 
         deterministic_ids: set[str] = set()
         for row in deterministic:
@@ -1574,7 +1629,7 @@ class ExpenseService:
                 continue
             if tid in existing_matches:
                 old_conf = _float_safe(existing_matches[tid].get("confidence"))
-                if old_conf >= conf:
+                if old_conf >= conf and _receipt_file_exists(existing_matches[tid].get("best_receipt")):
                     continue
             receipt_name = Path(rid).name if rid else "?"
             activity_log.emit(
@@ -1607,9 +1662,8 @@ class ExpenseService:
             if not lid or lid in protected:
                 continue
             m = matches.get(lid, {})
-            best = str(m.get("best_receipt") or "").strip()
             conf = _float_safe(m.get("confidence"))
-            if not best or conf < 0.60:
+            if not _receipt_file_exists(m.get("best_receipt")) or conf < 0.60:
                 unmatched.append(line)
 
         if not unmatched:
@@ -1744,11 +1798,11 @@ class ExpenseService:
                     bool(matches.get(str(line["line_id"]).strip(), {}).get("review_receipts"))
                     for line in unmatched
                 )
-                unscanned_count = sum(not receipt.analyzed for receipt in self.get_receipts())
+                unscanned_count = sum(receipt.available and not receipt.analyzed for receipt in self.get_receipts())
                 missing_dates = sum(not (r.get("receipt_date") or r.get("transaction_date")) for r in available_analyses)
                 notes = ["No new receipts were linked."]
                 kept = sum(
-                    bool(matches.get(lid, {}).get("best_receipt") or approved.get(lid, {}).get("source_file"))
+                    _receipt_file_exists(matches.get(lid, {}).get("best_receipt"))
                     for line in lines if (lid := str(line.get("line_id") or "").strip())
                 )
                 if kept:
@@ -1764,9 +1818,9 @@ class ExpenseService:
                 notes.extend(input_warnings)
                 if missing_dates:
                     if missing_dates == 1:
-                        notes.append("1 scanned receipt lacks a date; review or rescan it.")
+                        notes.append("1 scanned receipt lacks a purchase date; review or rescan it.")
                     else:
-                        notes.append(f"{missing_dates} scanned receipts lack a date; review or rescan them.")
+                        notes.append(f"{missing_dates} scanned receipts lack a purchase date; review or rescan them.")
                 notice = " ".join(notes)
                 if on_status:
                     on_status(f"REVIEW REQUIRED: {notice}")
@@ -1792,7 +1846,7 @@ class ExpenseService:
         lines, _ = load_expense_lines_cache(self.app_dir)
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
-        analyses = self._active_receipt_analyses(inactive)
+        analyses, missing_paths = self._matching_receipt_inputs(inactive)
         if not lines:
             return {"error": "No transactions loaded"}
 
@@ -1800,6 +1854,9 @@ class ExpenseService:
         if not selected_lines:
             return {"error": "None of the specified lines found"}
 
+        input_notice = _missing_receipt_result(len(missing_paths))
+        if notice := input_notice.get("notice"):
+            log(f"REVIEW REQUIRED: {notice}")
         matches, approved = self._active_receipt_links(inactive)
         lid_set.difference_update(_protected_receipt_lines(matches, approved))
         target_lines = [line for line in selected_lines if str(line.get("line_id", "")).strip() in lid_set]
@@ -1807,10 +1864,10 @@ class ExpenseService:
         if not target_lines:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
             log(f"No transactions needed rescanning; kept {len(selected_lines)} approved or marked receipt missing.")
-            return {"deterministic_updated": 0, "llm_updated": 0}
+            return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
         if not analyses:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
-            return {"error": "No receipts analyzed. Existing matches were not changed."}
+            return {"error": "No available receipts have been scanned. Existing matches were not changed.", **input_notice}
         previous = {lid: matches.pop(lid) for lid in lid_set if lid in matches}
 
         reservations = receipt_reservations(analyses, approved, matches)
@@ -1818,14 +1875,15 @@ class ExpenseService:
         activity_log.emit("step", f"Rescanning {total_to_check} transaction(s)")
 
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
-        analyses, available_analyses = self._prepare_matching_receipts(
-            target_lines, analyses, reservations, aliases, ai, on_status,
-        )
-        if activity_log.is_cancel_requested():
-            return {"cancelled": True}
-        det_results = match_transactions_to_receipts(
-            target_lines, available_analyses, merchant_aliases=aliases, reservations=reservations,
-        )
+        with activity_log.processing(*lid_set):
+            analyses, available_analyses = self._prepare_matching_receipts(
+                target_lines, analyses, reservations, aliases, ai, on_status,
+            )
+            if activity_log.is_cancel_requested():
+                return {"cancelled": True}
+            det_results = match_transactions_to_receipts(
+                target_lines, available_analyses, merchant_aliases=aliases, reservations=reservations,
+            )
         deterministic_ids: set[str] = set()
         for row in det_results:
             tid = str(row.get("transaction_id", "")).strip()
@@ -1940,7 +1998,7 @@ class ExpenseService:
         else:
             category = "info" if cancelled else "success" if checked == total_to_check else "warning"
             activity_log.emit(category, report)
-        return {"deterministic_updated": det_updated, "llm_updated": llm_updated}
+        return {"deterministic_updated": det_updated, "llm_updated": llm_updated, **input_notice}
 
     def run_llm_matching(self, on_status=None) -> dict[str, Any]:
         """Run OpenAI matching for unmatched transactions."""
@@ -1957,7 +2015,7 @@ class ExpenseService:
         lines, _ = load_expense_lines_cache(self.app_dir)
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
-        analyses = self._active_receipt_analyses(inactive)
+        analyses, _ = self._matching_receipt_inputs(inactive)
         matches, approved = self._active_receipt_links(inactive)
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
         reservations = receipt_reservations(analyses, approved, matches)
@@ -1966,7 +2024,7 @@ class ExpenseService:
         unmatched = []
         for line in lines:
             lid = str(line.get("line_id") or "").strip()
-            if lid and lid not in protected and not matches.get(lid, {}).get("best_receipt"):
+            if lid and lid not in protected and not _receipt_file_exists(matches.get(lid, {}).get("best_receipt")):
                 unmatched.append(line)
 
         if not unmatched:
@@ -2028,7 +2086,7 @@ class ExpenseService:
         completed = 0
         needs_review = 0
         activity_log.set_receipt_scan_queue(paths)
-        activity_log.set_progress(0.0, f"0/{total} scanned")
+        activity_log.set_progress(0.0, f"0/{total} scanned", phase="receipt_scan")
 
         def _on_start(path: str) -> None:
             activity_log.set_receipt_scan_state(path, "scanning")
@@ -2042,7 +2100,7 @@ class ExpenseService:
             message, requires_review = _receipt_scan_outcome(parsed)
             completed += 1
             needs_review += requires_review
-            activity_log.set_progress(completed / total, f"{completed}/{total} scanned")
+            activity_log.set_progress(completed / total, f"{completed}/{total} scanned", phase="receipt_scan")
             if on_receipt_status is not None:
                 on_receipt_status(message, parsed["source_file"])
             else:
@@ -2087,18 +2145,14 @@ class ExpenseService:
         existing_files = {str(a.get("source_file", "")).strip() for a in existing}
 
         registered_paths = _receipt_state_paths(self._read_receipt_library(), "receipt_paths")
-        new_paths = [p for p in registered_paths if p not in existing_files and not inactive(p) and Path(p).is_file()]
-        notice = _missing_receipt_notice(len(missing)) if missing else ""
-        if notice:
-            if on_status:
-                on_status(f"REVIEW REQUIRED: {notice}")
-            else:
-                activity_log.emit("warning", notice)
+        new_paths = [p for p in registered_paths if p not in existing_files and not inactive(p) and _receipt_file_exists(p)]
+        input_notice = _missing_receipt_result(len(missing))
+        if notice := input_notice.get("notice"):
+            log(f"REVIEW REQUIRED: {notice}")
         if not new_paths:
-            if notice:
-                return {"analyzed": 0, "message": notice}
-            log("No unscanned receipt files found.")
-            return {"analyzed": 0, "message": "All receipts already analyzed"}
+            if not notice:
+                log("No unscanned receipt files found.")
+            return {"analyzed": 0, **input_notice}
 
         activity_log.emit("step", f"Analyzing {len(new_paths)} receipts using {ai.label}")
         saved = 0
@@ -2119,10 +2173,10 @@ class ExpenseService:
             self._scan_receipt_files(
                 new_paths, ai, log, on_each=_save_incremental, on_receipt_status=on_receipt_status,
             )
-            return {"analyzed": saved}
+            return {"analyzed": saved, **input_notice}
         except Exception as exc:
             activity_log.emit("error", f"Receipt analysis failed: {exc}")
-            return {"error": str(exc)}
+            return {"error": str(exc), **input_notice}
 
     @staticmethod
     def _receipt_import_destination(import_dir: Path, filename: str, inactive: Callable[[str], bool]) -> Path:
@@ -2223,16 +2277,21 @@ class ExpenseService:
             return {"error": ai.missing_key_message}
 
         inactive = inactive_receipt_filter(self.app_dir)
-        archived_count = sum(inactive(p) for p in source_files)
-        valid = list(dict.fromkeys(p for p in source_files if not inactive(p) and Path(p).is_file()))
+        source_files = list(dict.fromkeys(source_files))
+        active = [p for p in source_files if not inactive(p)]
+        archived_count = len(source_files) - len(active)
+        valid = [p for p in active if _receipt_file_exists(p)]
+        input_notice = _missing_receipt_result(len(active) - len(valid))
+        if notice := input_notice.get("notice"):
+            log(f"REVIEW REQUIRED: {notice}")
         if archived_count:
             message = f"Skipped {archived_count} archived receipt(s). Re-add them in Documents before rescanning."
             log(f"REVIEW REQUIRED: {message}")
-            if not valid:
+            if not active:
                 return {"error": message}
         if not valid:
             log("No valid files to rescan.")
-            return {"rescanned": 0, "message": "No valid files to rescan"}
+            return {"rescanned": 0, **input_notice}
 
         log(f"Rescanning {len(valid)} receipt(s) using {ai.label}...")
         saved: set[str] = set()
@@ -2272,7 +2331,9 @@ class ExpenseService:
                 atomic_write_json(self.app_dir / "state.json", state)
         if unfinished:
             log(f"REVIEW REQUIRED: {len(unfinished)} unfinished. Use Resume Rescan in Documents to continue.")
-        return {"error": error} if error is not None else {"rescanned": len(saved)}
+        if error is not None:
+            return {"error": error, **input_notice}
+        return {"rescanned": len(saved), **input_notice}
 
     def update_receipt_fields(self, source_file: str, updates: dict[str, Any]) -> bool:
         """Update specific fields on a receipt's analysis entry and persist."""
@@ -2346,20 +2407,37 @@ class ExpenseService:
     def remove_receipts(self, source_files: list[str]) -> int:
         """Remove specified receipts from the documents view.
 
-        Files are kept on disk but removed from the analyses snapshot
-        and state.json receipt_paths so they no longer appear on the
-        Documents page.
+        Files are kept on disk. Removing unavailable entries also clears any
+        saved links to their missing originals.
         """
         if not source_files:
             return 0
-        paths_to_remove = set(source_files)
+        with self._state_lock:
+            analyses = load_analyses_snapshot(self.app_dir)
+            state = load_receipt_state(self.app_dir)
+            registered = _receipt_state_paths(state, "receipt_paths")
+            known = set(registered) | {str(a.get("source_file") or "").strip() for a in analyses}
+            paths_to_remove = known.intersection(source_files)
+            if not paths_to_remove:
+                return 0
 
-        analyses = load_analyses_snapshot(self.app_dir)
-        kept = [a for a in analyses if str(a.get("source_file", "")).strip() not in paths_to_remove]
-        if len(kept) < len(analyses):
-            save_analyses_snapshot(self.app_dir, kept)
+            unavailable = {path for path in paths_to_remove if not _receipt_file_exists(path)}
+            if unavailable:
+                matches = load_receipt_line_matches(self.app_dir)
+                if _exclude_receipt_paths(
+                    matches, unavailable.__contains__, reason="The previously matched receipt was removed.",
+                ):
+                    save_receipt_line_matches(self.app_dir, matches)
+                approved = load_approved_matches(self.app_dir)
+                kept_approvals = {
+                    lid: match for lid, match in approved.items() if match.get("source_file") not in unavailable
+                }
+                if kept_approvals != approved:
+                    save_approved_matches(self.app_dir, kept_approvals)
 
-        def _remove(state: dict) -> None:
+            kept = [a for a in analyses if str(a.get("source_file", "")).strip() not in paths_to_remove]
+            if len(kept) < len(analyses):
+                save_analyses_snapshot(self.app_dir, kept)
             for key in ("receipt_paths", _PENDING_RECEIPT_RESCANS):
                 paths = state.get(key)
                 if isinstance(paths, list):
@@ -2369,7 +2447,7 @@ class ExpenseService:
                 state["receipt_report_assignments"] = {
                     k: v for k, v in assignments.items() if k not in paths_to_remove
                 }
-        self._update_state_json(_remove)
+            atomic_write_json(self.app_dir / "state.json", state, indent=2, ensure_ascii=False)
 
         return len(paths_to_remove)
 

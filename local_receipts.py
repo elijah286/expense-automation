@@ -12,10 +12,11 @@ from typing import Literal
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
+from matching.location import PLACE_FIELDS, photo_taken_date, scanned_merchant_place
 from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
-from matching.receipt_dates import printed_purchase_date, read_printed_date
+from matching.receipt_dates import has_possible_printed_date, printed_purchase_date, read_printed_date
 from receipt_previews import PDF_RENDERER
 
 
@@ -204,6 +205,7 @@ def _scan_notes(result: dict) -> str:
 
 def with_recovered_purchase_date(receipt: dict, day: str) -> dict:
     updated = {**receipt, "receipt_date": day}
+    updated.pop("photo_taken_date", None)
     if receipt.get("notes") == _scan_notes(receipt):
         updated["notes"] = _scan_notes(updated)
     return updated
@@ -248,21 +250,32 @@ def _merge_pages(pages: list[dict]) -> dict:
     normalize_card_payments(result)
     if len(charge_pairs) > 1 and not result["card_payments"]:
         result["card_charge_conflict"] = True
-    locations = {
-        (city, _text(page.get("merchant_region")), _text(page.get("merchant_country")))
-        for page in pages if (city := _text(page.get("merchant_city")))
-    }
-    if (place := _only(locations)) and (place[1] or place[2]):
-        result["merchant_location"] = {
-            key: value for key, value in zip(("city", "region", "country"), place) if value
-        }
+    places = [scanned_merchant_place(page) for page in pages]
+    agreed_place = {}
+    for field in PLACE_FIELDS:
+        values = {place[field].casefold(): place[field] for place in places if field in place}
+        if len(values) > 1:
+            break
+        if values:
+            agreed_place[field] = next(iter(values.values()))
+    else:
+        if agreed_place:
+            result["merchant_location"] = agreed_place
     result["notes"] = _scan_notes(result)
     return result
 
 
-def _with_printed_facts(path: Path, result: dict, text: str) -> dict:
+def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable[[str], None]) -> dict:
     if (day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
         result["receipt_date"] = day
+    elif result["receipt_date"] and text.strip() and not has_possible_printed_date(text):
+        # A model can supply a calendar date even when readable receipt text contains no date.
+        if capture_day := photo_taken_date(path, on_status):
+            on_status(f"REVIEW REQUIRED: No printed purchase date was verified in {path.name}. Kept the photo taken date separately.")
+            result.update(receipt_date="", photo_taken_date=capture_day)
+    if not result["receipt_date"] and "photo_taken_date" not in result:
+        if capture_day := photo_taken_date(path, on_status):
+            result["photo_taken_date"] = capture_day
     if final := _only(_printed_amounts(text, _PRINTED_TOTAL)):
         if result.get("total_amount") in (None, final[0]) and result.get("currency") in ("", final[1]):
             result.update(total_amount=final[0], matched_amount=final[0], currency=final[1], printed_total_verified=True)
@@ -308,6 +321,7 @@ def read_receipt_details_locally(
 def reread_receipt_for_matching(
     path: Path, app_dir: Path, cancel_check: Callable[[], bool], *,
     receipt_text: str = "", region: ReceiptRegion = "header",
+    on_status: Callable[[str], None] | None = None,
 ) -> dict:
     focus = (
         "This view focuses on the seller header and printed purchase date. "
@@ -317,7 +331,7 @@ def reread_receipt_for_matching(
     reader = local_reader(app_dir, prompt=focus + RECEIPT_SCAN_PROMPT, schema=RECEIPT_SCAN_SCHEMA)
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
         pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
-    return _with_printed_facts(path, _merge_pages(pages), receipt_text)
+    return _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
 
 
 def analyze_receipts_locally(
@@ -349,13 +363,15 @@ def analyze_receipts_locally(
             if cancel_check():
                 break
             parsed = _merge_pages(pages)
+            text = ""
             if supports_purchase_date_recovery(path):
                 try:
-                    _with_printed_facts(path, parsed, read_receipt_text(path))
+                    text = read_receipt_text(path)
                 except (ImportError, OSError, RuntimeError, ValueError):
                     on_status(f"REVIEW REQUIRED: Could not verify the printed receipt fields in {path.name}.")
             if cancel_check():
                 break
+            _with_printed_facts(path, parsed, text, on_status)
             parsed.update(source_file=source, analysis_source="local", analysis_model=LOCAL_MODEL_NAME)
             results.append(parsed)
             if on_each:

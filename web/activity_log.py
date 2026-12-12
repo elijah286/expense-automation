@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -27,6 +29,7 @@ class _TaskActivity:
     status: str = ""
     progress: float | None = None
     progress_label: str = ""
+    phase: str = ""
     processing_items: set[str] = field(default_factory=set)
     receipt_scans: dict[str, ReceiptScanState] = field(default_factory=dict)
     cancel_requested: bool = False
@@ -79,11 +82,12 @@ class ActivityLog:
             if not self._tasks:
                 self._idle = _TaskActivity()
 
-    def set_progress(self, progress: float | None, label: str = "") -> None:
+    def set_progress(self, progress: float | None, label: str = "", *, phase: str = "") -> None:
         with self._lock:
             task = self._tasks.get(threading.current_thread(), self._idle)
             task.progress = min(max(progress, 0.0), 1.0) if progress is not None else None
             task.progress_label = label
+            task.phase = phase
 
     def mark_item_processing(self, item_id: str) -> None:
         with self._lock:
@@ -110,6 +114,18 @@ class ActivityLog:
         with self._lock:
             return {path: state for task in self._tasks.values() for path, state in task.receipt_scans.items()}
 
+    @contextmanager
+    def processing(self, *item_ids: str) -> Iterator[None]:
+        with self._lock:
+            task = self._calling_task()
+            added = set(item_ids) - task.processing_items
+            task.processing_items.update(added)
+        try:
+            yield
+        finally:
+            with self._lock:
+                task.processing_items.difference_update(added)
+
     def get_entries_since(self, after_index: int = 0) -> tuple[list[LogEntry], int]:
         with self._lock:
             return list(self._entries[after_index:]), len(self._entries)
@@ -128,6 +144,7 @@ class ActivityLog:
                 "cancel_requested": task.cancel_requested,
                 "progress": task.progress,
                 "progress_label": task.progress_label,
+                "phase": task.phase,
                 "total_entries": len(self._entries),
                 "processing_items": processing_items,
             }

@@ -188,7 +188,9 @@ class TransactionsBrowserTests(unittest.TestCase):
                 expect(checkbox(merchant)).to_be_checked()
             expect(checkbox("Foxtrot Trip")).not_to_be_checked()
 
-            page.get_by_role("button", name="Deselect", exact=True).click()
+            page.get_by_role("group", name="Transaction selection").get_by_role(
+                "button", name="Clear selection",
+            ).click()
             search = page.get_by_placeholder("Search transactions…")
             search.fill("Trip")
             expect(page.get_by_text("4 of 6 transactions", exact=True)).to_be_visible()
@@ -216,7 +218,7 @@ class TransactionsBrowserTests(unittest.TestCase):
             for merchant in ("Delta Trip", "Bravo Trip", "Echo Trip"):
                 _transaction_row(page, merchant).get_by_role("checkbox").click()
 
-            page.locator(".txn-action-bar").get_by_role("combobox").click()
+            page.get_by_role("group", name="Transaction selection").get_by_role("combobox").click()
             page.get_by_role("option", name="+ New Report", exact=True).click()
             dialog = page.get_by_role("dialog")
             dialog.get_by_label("Report name").fill("Q4")

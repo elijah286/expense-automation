@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PIL import ExifTags, Image
+
 from browser_automation import analyze_receipts_with_llm
 from expense_lines_cache import save_analyses_snapshot
 from receipt_ai import ReceiptAIConfig
@@ -13,11 +15,33 @@ from web.service import ExpenseService
 
 
 class OpenAIReceiptTests(unittest.TestCase):
+    def test_scan_reads_photo_date_locally_and_keeps_printed_seller_place(self):
+        client = Mock()
+        client.responses.create.return_value.output_text = json.dumps({
+            "vendor": "Sample Shop", "receipt_date": None, "total_amount": 3.99, "currency": "USD",
+            "merchant_city": "Riverton", "merchant_venue": "Riverton Airport Terminal 2",
+            "photo_taken_date": "2020-01-01", "merchant_location": {"latitude": "40.1234"},
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ):
+            photo = Path(temp) / "receipt.jpg"
+            exif = Image.Exif()
+            exif[ExifTags.Base.DateTimeOriginal] = "2026:04:21 17:05:12"
+            Image.new("RGB", (100, 150), "white").save(photo, exif=exif)
+            receipt, = analyze_receipts_with_llm([str(photo)], "gpt-4.1-mini", "test-key")
+        self.assertIsNone(receipt["receipt_date"])
+        self.assertIsNone(receipt["transaction_date"])
+        self.assertEqual(receipt["photo_taken_date"], "2026-04-21")
+        self.assertEqual(receipt["merchant_location"], {"city": "Riverton", "venue": "Riverton Airport Terminal 2"})
+
     def test_scans_images_and_pdfs_with_openai_and_cleans_up_upload(self):
         client = Mock()
         client.files.create.return_value.id = "synthetic-pdf-id"
         log = ActivityLog()
+        log.set_active_task("Receipt Analysis")
         progress_at_read = []
+        processing_at_read = []
         messages = []
         receipts = iter((
             {"vendor": "River Cafe", "receipt_date": "2026-03-19", "total_amount": 18.5, "currency": "EUR"},
@@ -25,7 +49,9 @@ class OpenAIReceiptTests(unittest.TestCase):
         ))
 
         def read_receipt(**_):
-            progress_at_read.append(log.get_state()["progress"])
+            state = log.get_state()
+            progress_at_read.append(state["progress"])
+            processing_at_read.append(log.get_receipt_scans())
             return Mock(output_text=json.dumps(next(receipts)))
 
         client.responses.create.side_effect = read_receipt
@@ -43,9 +69,15 @@ class OpenAIReceiptTests(unittest.TestCase):
             (app_dir / "settings.json").write_text('{"receipt_ai_provider": "claude"}')
             service = ExpenseService(app_dir)
             with patch.object(service, "_get_openai_key", return_value="openai-key"):
-                self.assertEqual(service.analyze_receipts(on_status=messages.append), {"analyzed": 2})
+                result = service.analyze_receipts(on_status=messages.append)
 
+            self.assertEqual(result["analyzed"], 2)
+            self.assertEqual(result["unavailable_receipt_count"], 1)
             self.assertEqual(progress_at_read, [0.0, 0.5])
+            self.assertEqual(processing_at_read, [
+                {str(image): "scanning", str(pdf): "queued"}, {str(pdf): "scanning"},
+            ])
+            self.assertEqual(log.get_receipt_scans(), {})
             self.assertEqual(log.get_state()["progress"], 1.0)
             self.assertIn(
                 "Scanned receipt.jpg: Merchant: River Cafe; Purchase date: 2026-03-19; Total: 18.50 EUR",

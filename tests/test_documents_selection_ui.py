@@ -149,6 +149,17 @@ if sys.argv[4] != "select":
     (root / "report-id").write_text(report.id)
 else:
     module._run_background = lambda *args, **kwargs: object()
+if sys.argv[9] == "hold-matching":
+    from matching import pipeline
+    real_match = pipeline.match_transactions_to_receipts
+    module.svc.save_settings(generate_rich_descriptions=False)
+
+    def slow_match(*args, **kwargs):
+        if not steps.acquire(timeout=30):
+            raise TimeoutError("Test did not advance matching")
+        return real_match(*args, **kwargs)
+
+    pipeline.match_transactions_to_receipts = slow_match
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -159,7 +170,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     @contextmanager
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
-        include_linked=False, include_unscanned=False, first_receipt_rotation=0,
+        include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -174,6 +185,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         "linked" if include_linked else "unlinked",
                         "mixed" if include_unscanned else "scanned",
                         str(first_receipt_rotation),
+                        "hold-matching" if hold_matching else "match",
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -560,7 +572,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(table).to_be_focused()
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
 
-    def test_matching_detail_rail_fits_expanded_bulk_and_narrow_views(self):
+    def test_matching_uses_a_header_toolbar_and_keeps_the_rail_for_previews(self):
         with self._documents_page(count=3, include_linked=True) as page:
             page.goto("/matching?line=matched")
             rail = self._assert_full_width_detail_rail(page)
@@ -589,12 +601,19 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             rail.get_by_role("button", name="Close panel").click()
             expect(rail).not_to_be_in_viewport()
-            page.get_by_role("checkbox").first.click()
-            rail = self._assert_full_width_detail_rail(page)
-            expect(rail.get_by_text("2 transactions selected")).to_be_visible()
-            expect(rail.get_by_role("button", name="Undo receipt missing")).to_be_visible()
-            rail.get_by_role("button", name="Clear selection").click()
+            select_all = page.get_by_role("checkbox", name="Select all matches", exact=True)
+            row = page.locator(".match-grid").filter(has_text="Cafe card charge")
+            row.get_by_role("checkbox").click()
+            expect(select_all).to_have_attribute("aria-checked", "mixed")
             expect(rail).not_to_be_in_viewport()
+            select_all.click()
+            toolbar = page.get_by_role("group", name="Matching selection")
+            expect(toolbar).to_contain_text("2 selected")
+            expect(toolbar.get_by_role("button", name="Undo receipt missing")).to_be_visible()
+            self.assertLess(toolbar.bounding_box()["y"], table.bounding_box()["y"])
+            expect(rail).not_to_be_in_viewport()
+            toolbar.get_by_role("button", name="Clear selection").click()
+            expect(toolbar).to_be_hidden()
 
             page.set_viewport_size({"width": 375, "height": 640})
             page.goto("/matching?line=matched")
@@ -604,6 +623,61 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail.get_by_role("button", name="Close panel")).to_be_in_viewport(ratio=1)
             bounds = rail.bounding_box()
             self.assertGreaterEqual(table.bounding_box()["y"], bounds["y"] + bounds["height"])
+
+    def test_matching_notice_opens_unavailable_documents_and_removal_persists(self):
+        with self._documents_page(count=2, scan_mode="local", missing_originals=True, include_linked=True) as page:
+            page.goto("/documents")
+            rows = page.locator(".receipt-card")
+            page.get_by_role("region", name="Receipts table").get_by_text("Status", exact=True).click()
+            expect(rows.first.locator(".receipt-status-badge")).to_have_text("errorUnavailable")
+            expect(rows.nth(1).locator(".receipt-status-badge")).to_have_text("errorUnavailable")
+            expect(rows.nth(2)).to_contain_text("Cafe 001")
+
+            page.goto("/matching?line=matched")
+            expect(page.get_by_text("Previously matched receipt is unavailable")).to_be_visible()
+            expect(page.locator(".match-receipt-preview")).to_have_count(0)
+            page.get_by_role("button", name="Run Auto-Match").click()
+            page.get_by_role("button", name="Continue with Qwen").click()
+            page.get_by_role("link", name="Review and remove unavailable receipts").click()
+
+            expect(page).to_have_url(re.compile(r"/documents\?filter=unavailable$"))
+            expect(rows).to_have_count(2)
+            expect(page.locator(".receipt-unavailable img")).to_have_count(0)
+            expect(rows).to_contain_text(["receipt-000.png", "unreviewed.png"])
+            page.get_by_role("checkbox", name="Select all receipts").click()
+            toolbar = page.get_by_role("group", name="Document selection")
+            expect(toolbar.get_by_role("button", name="Rescan selected")).to_be_disabled()
+            toolbar.get_by_role("button", name="Remove selected").click()
+            page.get_by_role("dialog").get_by_role("button", name="Remove 2", exact=True).click()
+            expect(page.get_by_text("No unavailable receipts", exact=True)).to_be_visible()
+            page.reload()
+            expect(page.get_by_text("No unavailable receipts", exact=True)).to_be_visible()
+            page.get_by_role("link", name="Show all receipts").click()
+            expect(rows).to_have_count(1)
+            expect(rows.first).to_contain_text("receipt-001.pdf")
+
+    def test_scan_and_match_shows_waiting_then_active_transaction_rows(self):
+        with self._documents_page(
+            count=2, scan_mode="local", include_linked=True, include_unscanned=True, hold_matching=True,
+        ) as page:
+            page.goto("/matching")
+            page.get_by_role("button", name="Run Auto-Match").click()
+            page.get_by_role("button", name="Scan first, then match").click()
+            page.get_by_role("button", name="Continue with Qwen").click()
+            table = page.get_by_role("region", name="Matches table")
+            waiting = table.get_by_role("img", name="Waiting for receipt scans")
+            evaluating = table.get_by_role("img", name="Evaluating match")
+            expect(waiting).to_have_count(2)
+            expect(evaluating).to_have_count(0)
+
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(evaluating).to_have_count(2)
+            expect(waiting).to_have_count(0)
+
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(page.get_by_role("region", name="Background activity")).to_be_hidden()
+            expect(evaluating).to_have_count(0)
+            expect(waiting).to_have_count(0)
 
     def test_matching_shows_scan_check_next_to_the_linked_receipt_thumbnail(self):
         with self._documents_page(count=3, include_linked=True) as page:
@@ -968,6 +1042,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             badge = page.locator("#terminal-badge-text")
             terminal = page.locator("#terminal-content")
             at_start = "Receipt Rescan (0%, 0/2 scanned)"
+            scanning = page.get_by_role("region", name="Receipts table").get_by_role("img", name="Scanning", exact=True)
+            expect(scanning).to_have_count(1)
             half_done = "Receipt Rescan (50%, 1/2 scanned)"
             expect(badge).to_have_text(at_start)
             expect(status).to_contain_text("Receipt Rescan")

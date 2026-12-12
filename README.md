@@ -67,7 +67,7 @@ Turn on **Generate rich descriptions** in **Settings > Receipt processing** to
 add a receipt-based phrase under 300 characters to Oracle's Justification,
 such as "Dinner with 3 entrees in Munich". Generated descriptions appear in the
 **Matching** table and the selected transaction's **Match details** panel.
-The model includes a supported city or county when useful. When the setting is
+The model includes a printed city or county and venue (such as an airport or terminal) when useful. When the setting is
 off (the default) or the receipt does not support a richer phrase, the app
 uses the expense type label.
 Both OpenAI and local Qwen support it. If an older OpenAI scan lacks the needed
@@ -265,10 +265,10 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 
 1. **Scrape transactions** — the app pulls your credit-card lines from Oracle.
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
-   If **Documents** lists unavailable originals, use **Add Files** to re-import the missing receipts for your active report. Originals already preserved in **History** do not need to be re-imported.
-3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. **Auto-Match** and **Rescan selected** check locally shortlisted candidates for remaining transactions. Both Qwen and OpenAI score those candidates even when the evidence is not enough to link them. An **XX% Review** score is an estimate, not an attachment; open **Review possible receipts** to see the ranked scores and choose the right receipt manually. Missing or conflicting evidence and unresolved ties still block automatic linking. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
+   Originals no longer at their saved paths are dimmed and marked **Unavailable**. Use the warning's link or **Show unavailable receipts** in **Documents** to filter the list. Click **Status** to sort unavailable entries first, then select and **Remove** the ones you no longer want. This removes their library entries and any stale matches, not files or **History**. Use **Add Files** if you do want to re-import a receipt.
+3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. **Auto-Match** and **Rescan selected** check locally shortlisted candidates for remaining transactions. Verified matches are attached automatically, and high-confidence matches appear in green. Acceptance remains separate. **Possible receipts** means nothing was attached; open **Review possible receipts** to see the ranked candidate scores and choose manually. Even a high candidate score cannot establish a link when the original is unavailable, evidence conflicts, or a tie is unresolved. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
    Matching recognizes Square and Toast card descriptors even when Oracle omits the asterisk. Pixel-identical photos count as one when the matching evidence agrees, even if scans describe the merchant or line items differently or report the amount before versus after an itemized tip. Scan conflicts that cannot be reconciled are not merged, and distinct receipts with tied evidence still need review. No files are removed. **Rescan selected** reports the total checked, rule-based links, transactions scored by the model, and transactions with no qualifying receipt candidates.
-   When on-device matching finds a likely receipt with a missing date, it checks the original searchable PDF or, on macOS, uses built-in text recognition on the photo. It never uses the file creation date to make a match. Use **Possible Receipts** when the evidence is still incomplete or tied.
+   When a photo has no purchase date, **Documents** shows its original camera date as **Photo**, if available. A photo taken on the transaction date or up to three days afterward can help rank candidates for review but can never replace a printed purchase date or authorize an attachment. The app does not use file creation or import dates. On-device matching can still check the original searchable PDF or use macOS text recognition to recover a printed date. Use **Possible Receipts** when the evidence is still incomplete or tied.
    Both providers can score near misses with supporting merchant spelling, purchase date, amount, or store location. A missing field is not itself a conflict; insufficient evidence stays in **Possible Receipts**. Local matching re-checks up to six promising originals per unmatched transaction. On long receipts it looks more closely at the seller header or payment section, without changing saved scans. A link still requires corroborated merchant, date, and charge, with no unresolved competition. The Auto-Match run log distinguishes re-read originals, shortlists sent to Qwen, and links made.
    Both scanners distinguish the final total, pre-tip amount, and clearly labeled card payments. One receipt can link to multiple transactions when it states separate payments with distinct amounts in its currency that reconcile to the total (for example, a ride and separately charged tip). Each payment can be used once; a subtotal or itemized tip alone does not establish a separate charge. Rescan older documents to extract these details. Ambiguous splits stay in review.
    Local matching can also verify a billing descriptor split across the printed seller and outlet lines, including receipts with dates like `19 Nov '26`. It still requires a matching charge and an independently readable purchase date. A run that makes no new links reports how many existing links it kept.
@@ -306,8 +306,10 @@ active scan are marked **Queued** or **Scanning**. Each row shows the new
 details as soon as its result is saved, without rebuilding unrelated rows.
 The **Scanned** column beside each thumbnail shows a green check for receipts
 with saved scan results. Click its header to sort scanned and unscanned receipts.
-**Matching** shows the same check beside linked receipt thumbnails, independently
-of whether the match has been accepted.
+The row spinner marks the receipt being scanned. **Matching** uses the same
+spinner for transactions being evaluated and shows which transactions are
+waiting for receipt scans. Its green scan check beside a linked receipt is
+independent of whether the match has been accepted.
 
 Pinch or use Ctrl/Command + scroll to zoom an image or PDF preview in the
 Documents right rail. Drag or scroll with two fingers to pan the zoomed receipt.
@@ -333,6 +335,8 @@ select the range from the last selected receipt in the current view without
 losing your other selections. The table header checkbox selects all receipts
 in the current view, including when a search or report filter is active. Use
 the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
+**Matching** and **Transactions** put their bulk actions in the same place;
+the side panel is reserved for an individual preview.
 On narrow windows, scroll the receipt list sideways to see more columns; the
 headers and rows scroll together.
 

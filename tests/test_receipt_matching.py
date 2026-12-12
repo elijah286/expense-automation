@@ -37,6 +37,12 @@ RECEIPT = {
 LOCAL_AI = ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local")
 
 
+def _available_receipt(root, filename="river.pdf", **fields):
+    path = root / filename
+    path.touch()
+    return {**RECEIPT, **fields, "source_file": str(path)}
+
+
 class ReceiptMatchingTests(unittest.TestCase):
     def setUp(self):
         self.sdk = MagicMock()
@@ -159,8 +165,8 @@ class ReceiptMatchingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             receipts = [
-                {**RECEIPT, "vendor": "Incorrect Merchant"},
-                {**RECEIPT, "vendor": "Rvier Cafe", "source_file": "/sample/alternate.pdf", "receipt_date": "2026-03-09"},
+                _available_receipt(root, "first.gif", vendor="Incorrect Merchant"),
+                _available_receipt(root, "alternate.gif", vendor="Rvier Cafe", receipt_date="2026-03-09"),
             ]
             save_analyses_snapshot(root, receipts)
             save_expense_lines_cache(root, [LINE])
@@ -187,12 +193,36 @@ class ReceiptMatchingTests(unittest.TestCase):
         self.assertNotIn("review_receipt_scores", result)
         self.build.assert_not_called()
 
+    def test_photo_day_keeps_a_plausible_receipt_in_review_but_cannot_link_it(self):
+        scan = {**RECEIPT, "vendor": "Runway Cafe", "receipt_date": None}
+        earlier = {**scan, "source_file": "/sample/earlier.jpg", "photo_taken_date": "2026-03-14"}
+        later = {**scan, "source_file": "/sample/later.jpg", "photo_taken_date": "2026-03-22"}
+        relevant = {**scan, "photo_taken_date": "2026-03-16"}
+        self._respond("match", "r1")
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), patch("local_qwen.local_reader") as local:
+                self._respond_locally(local)
+                result = match_one_expense_line_to_receipts(
+                    ai=ai, line=LINE, analyses=[earlier, later, relevant], app_dir=Path("/sample"),
+                )
+                self.assertIsNone(result["best_receipt"])
+                self.assertEqual(result["review_receipt_scores"], {scan["source_file"]: 94})
+                request = (
+                    local.call_args.kwargs["prompt"] if ai.mode == "local" else self.responses.create.call_args.kwargs["input"]
+                )
+                details = json.loads(request.split("\n\n", 1)[1])["receipts"]["r1"]
+                self.assertEqual(details["photo_taken_days_after_transaction"], 1)
+                self.assertIsNone(details["date_gap_days"])
+                self.assertTrue(details["review_only"])
+                self.assertNotIn("2026-03-16", request)
+
     def test_openai_does_not_score_a_receipt_linked_to_another_transaction(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             save_expense_lines_cache(root, [LINE, {**LINE, "line_id": "line-2", "amount": "38.50"}])
-            save_analyses_snapshot(root, [RECEIPT])
-            prior = {"best_receipt": RECEIPT["source_file"], "confidence": 0.95}
+            receipt = _available_receipt(root)
+            save_analyses_snapshot(root, [receipt])
+            prior = {"best_receipt": receipt["source_file"], "confidence": 0.95}
             save_receipt_line_matches(root, {"line-2": prior})
 
             ExpenseService(root).run_full_matching_pipeline(ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"))
@@ -262,7 +292,8 @@ class ReceiptMatchingTests(unittest.TestCase):
                 root = Path(temp)
                 service = ExpenseService(root)
                 save_expense_lines_cache(root, [LINE])
-                save_analyses_snapshot(root, [RECEIPT])
+                receipt = _available_receipt(root)
+                save_analyses_snapshot(root, [receipt])
                 with patch("local_qwen.local_reader") as factory:
                     self._respond_locally(factory)
                     summary = (
@@ -271,7 +302,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                     )
                 self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 1))
                 saved = load_receipt_line_matches(root)
-                self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+                self.assertEqual(saved["line-1"]["best_receipt"], receipt["source_file"])
         self.build.assert_not_called()
 
     def test_qwen_rereads_the_original_before_rejecting_a_partial_candidate(self):
@@ -529,6 +560,26 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.responses.create.assert_called_once()
             self.assertNotIn("Riverton", self.responses.create.call_args.kwargs["input"])
 
+    def test_printed_venue_distinguishes_two_same_city_receipts(self):
+        place = {"city": "Riverton", "region": "UT", "venue": "Riverton International Airport"}
+        line = {**LINE, "merchant_location": place}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            right, wrong = root / "airport.pdf", root / "station.pdf"
+            for path in (right, wrong):
+                path.touch()
+            options = [{**RECEIPT, "source_file": str(path), "merchant_location": place} for path in (wrong, right)]
+
+            def read_header(path):
+                venue = place["venue"] if path == right else "Riverton Rail Terminal"
+                return f"River Cafe LLC\n{venue}\nRiverton, UT"
+
+            with patch("local_receipts.read_receipt_text", side_effect=read_header), patch("local_qwen.local_reader") as local:
+                self._respond_locally(local)
+                result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=options, app_dir=root)
+        self.assertEqual(result["best_receipt"], str(right))
+        self.assertIn("Merchant location", result["reason"])
+
     def test_photo_location_requires_same_day_capture_and_corroborating_charge(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -645,8 +696,9 @@ class ReceiptMatchingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             save_expense_lines_cache(root, [LINE, {**LINE, "line_id": "line-2", "amount": "30.00"}])
-            save_analyses_snapshot(root, [RECEIPT])
-            matched = {"best_receipt": RECEIPT["source_file"], "confidence": 0.95}
+            receipt = _available_receipt(root)
+            save_analyses_snapshot(root, [receipt])
+            matched = {"best_receipt": receipt["source_file"], "confidence": 0.95}
             save_receipt_line_matches(root, {"line-1": matched})
             outcome = ExpenseService(root).run_full_matching_pipeline(ai=LOCAL_AI)
             self.assertIn("No new receipts were linked. Kept 1 existing receipt link.", outcome["notice"])
@@ -655,23 +707,42 @@ class ReceiptMatchingTests(unittest.TestCase):
     def test_missing_originals_are_reported_without_blocking_available_matches(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            ready = root / "receipt.pdf"
-            ready.touch()
-            atomic_write_json(root / "state.json", {"receipt_paths": [str(ready), str(root / "missing.pdf")]})
+            ready = _available_receipt(root)
+            stale = str(root / "missing-scanned.pdf")
+            missing = str(root / "missing-unscanned.pdf")
+            atomic_write_json(root / "state.json", {"receipt_paths": [missing]})
             service = ExpenseService(root)
             save_expense_lines_cache(root, [{**LINE, "transaction_date": RECEIPT["receipt_date"]}])
-            save_analyses_snapshot(root, [{**RECEIPT, "source_file": str(ready)}])
+            stale_scan = {**RECEIPT, "source_file": stale}
+            save_analyses_snapshot(root, [stale_scan])
+            save_receipt_line_matches(root, {"line-1": {"best_receipt": stale, "confidence": 1.0}})
+            save_approved_matches(root, {"line-1": {"source_file": stale, "approved": True}})
+            item, = service.get_match_review_queue()
+            self.assertIsNone(item.receipt)
+            self.assertFalse(item.transaction.approved)
+            self.assertTrue(item.transaction.receipt_unavailable)
             with patch("local_receipts.local_reader") as scan:
                 notice = service.analyze_receipts(ai=LOCAL_AI)
                 scan.assert_not_called()
             self.assertEqual(notice["analyzed"], 0)
-            self.assertIn("1 original receipt file is unavailable", notice["message"])
+            self.assertEqual(notice["unavailable_receipt_count"], 2)
 
+            blocked = service.run_full_matching_pipeline(ai=LOCAL_AI)
+            self.assertIn("No available receipts", blocked["error"])
+            self.assertEqual(blocked["unavailable_receipt_count"], 2)
+
+            save_analyses_snapshot(root, [ready, stale_scan])
             outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
 
             self.assertEqual(outcome["deterministic_updated"], 1)
-            self.assertIn("Re-import it from Documents > Add Files", outcome["notice"])
-            self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(ready))
+            self.assertIn("2 original receipt files are unavailable", outcome["notice"])
+            item, = service.get_match_review_queue()
+            self.assertEqual(item.receipt.source_file, ready["source_file"])
+            self.assertEqual(item.transaction.match_status, "high")
+            self.assertFalse(item.transaction.approved)
+            self.assertEqual(service.remove_receipts([stale, missing]), 2)
+            self.assertEqual(ExpenseService(root).get_unavailable_receipt_files(), [])
+            self.assertEqual(load_approved_matches(root), {})
 
     def test_matching_reports_unique_archived_charge_overlap_without_restoring_receipts(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -696,7 +767,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 {**repeated, "line_id": "duplicate-2"},
                 {**LINE, "transaction_date": RECEIPT["receipt_date"]},
             ])
-            save_analyses_snapshot(root, [RECEIPT])
+            save_analyses_snapshot(root, [_available_receipt(root)])
 
             outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
 
@@ -888,7 +959,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 {**line, "line_id": "protected"},
             ])
             save_analyses_snapshot(root, [
-                RECEIPT, {**RECEIPT, "source_file": "/sample/other.pdf", "vendor": "Oak Pharmacy", "total_amount": 25},
+                _available_receipt(root), _available_receipt(root, "other.pdf", vendor="Oak Pharmacy", total_amount=25),
             ])
             service = ExpenseService(root)
             service.mark_receipt_missing("protected")
@@ -943,12 +1014,13 @@ class ReceiptMatchingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = ExpenseService(root)
-            other_receipt = {**RECEIPT, "source_file": "/sample/old.pdf", "vendor": "Oak Cafe", "total_amount": 40.0}
+            receipt = _available_receipt(root)
+            other_receipt = _available_receipt(root, "old.pdf", vendor="Oak Cafe", total_amount=40.0)
             old = {"best_receipt": other_receipt["source_file"], "confidence": 0.75}
             save_expense_lines_cache(root, [
                 LINE, {**LINE, "line_id": "line-2", "merchant_name": "Oak Cafe", "amount": "40.00"},
             ])
-            save_analyses_snapshot(root, [RECEIPT, other_receipt])
+            save_analyses_snapshot(root, [receipt, other_receipt])
             save_receipt_line_matches(root, {"line-2": old})
             finished = {"decision": "match", "candidate_scores": {"r1": 94}, "translated_merchant_name": None}
             replies = iter([finished])
@@ -964,7 +1036,7 @@ class ReceiptMatchingTests(unittest.TestCase):
             with patch("local_qwen.local_reader", return_value=read):
                 self.assertEqual(service.rescan_lines_for_match(["line-1", "line-2"], ai=LOCAL_AI)["llm_updated"], 1)
             saved = load_receipt_line_matches(root)
-            self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+            self.assertEqual(saved["line-1"]["best_receipt"], receipt["source_file"])
             self.assertEqual(saved["line-2"], old)
         self.build.assert_not_called()
 
@@ -974,11 +1046,12 @@ class ReceiptMatchingTests(unittest.TestCase):
             app_dir = Path(temp)
             service = ExpenseService(app_dir)
             other_line = {**LINE, "line_id": "line-2", "merchant_name": "Oak Cafe"}
-            other_receipt = {**RECEIPT, "source_file": "/sample/approved.pdf", "vendor": "Oak Cafe"}
+            receipt = _available_receipt(app_dir)
+            other_receipt = _available_receipt(app_dir, "approved.pdf", vendor="Oak Cafe")
             save_expense_lines_cache(app_dir, [LINE, other_line])
-            save_analyses_snapshot(app_dir, [RECEIPT, other_receipt])
+            save_analyses_snapshot(app_dir, [receipt, other_receipt])
             initial = {
-                "line-1": {"best_receipt": RECEIPT["source_file"], "confidence": 0.9},
+                "line-1": {"best_receipt": receipt["source_file"], "confidence": 0.9},
                 "line-2": {"best_receipt": other_receipt["source_file"], "confidence": 0.9},
             }
             save_receipt_line_matches(app_dir, initial)
@@ -1008,17 +1081,18 @@ class ReceiptMatchingTests(unittest.TestCase):
             })
             new = {**LINE, "merchant_name": "Different Billing Alias", "transaction_date": RECEIPT["receipt_date"]}
             weak = {**new, "line_id": "line-2", "merchant_name": "Unrelated Vendor", "amount": "40.00"}
-            uncertain = {**RECEIPT, "source_file": "/sample/uncertain.pdf", "total_amount": 40.0}
-            reserved = {**uncertain, "source_file": "/sample/reserved.pdf"}
+            receipt = _available_receipt(root)
+            uncertain = _available_receipt(root, "uncertain.gif", total_amount=40.0)
+            reserved = _available_receipt(root, "reserved.pdf", total_amount=40.0)
             save_expense_lines_cache(root, [new, weak])
-            save_analyses_snapshot(root, [RECEIPT, uncertain, reserved])
+            save_analyses_snapshot(root, [receipt, uncertain, reserved])
             save_approved_matches(root, {"protected": {"source_file": reserved["source_file"], "approved": True}})
             with patch("local_qwen.local_reader") as text:
                 self._respond_locally(text, "review", None)
                 summary = service.run_full_matching_pipeline(ai=LOCAL_AI)
             self.assertEqual(summary, {"deterministic_updated": 1, "llm_updated": 0, "total": 2})
             saved = load_receipt_line_matches(root)
-            self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+            self.assertEqual(saved["line-1"]["best_receipt"], receipt["source_file"])
             self.assertIsNone(saved["line-2"]["best_receipt"])
             self.assertEqual(saved["line-2"]["review_receipts"], [uncertain["source_file"]])
             self.build.assert_not_called()
@@ -1037,6 +1111,28 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
         self.addCleanup(factory.stop)
         self.options = ["Corporate lodging", "Employee meals"]
 
+    def test_description_uses_printed_venue_without_camera_metadata(self):
+        receipt = {
+            **RECEIPT,
+            "photo_taken_date": "2026-03-16",
+            "merchant_location": {"city": "Riverton", "venue": "Riverton International Airport", "latitude": "40.1234"},
+        }
+        reply = "Food purchase at Riverton International Airport"
+        self.responses.create.return_value.output_text = json.dumps({
+            "expense_type": None, "description": reply,
+        })
+        result = suggest_receipt_details(
+            LINE, receipt, self.options, ReceiptAIConfig("test-model", "test-key", generate_rich_descriptions=True),
+            self.root, cancel_check=lambda: False, on_warning=self.fail,
+        )
+        sent = self.responses.create.call_args.kwargs["input"]
+        self.assertEqual(json.loads(sent)["printed_merchant_place"], {
+            "city": "Riverton", "venue": "Riverton International Airport",
+        })
+        self.assertNotIn("40.1234", sent)
+        self.assertNotIn("2026-03-16", sent)
+        self.assertEqual(result["rich_description"], reply)
+
     def test_matching_categorizes_two_charges_at_the_same_merchant_from_the_receipt(self):
         atomic_write_json(self.service._settings_path(), {"portal_expense_types": self.options})
         atomic_write_json(self.root / "vendor_expense_types.json", {"marriott": "Corporate lodging"})
@@ -1044,21 +1140,21 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
         dinner = {**room, "line_id": "dinner", "amount": "46.00"}
         save_expense_lines_cache(self.root, [room, dinner])
         save_analyses_snapshot(self.root, [
-            {
-                **RECEIPT, "source_file": "/sample/room.pdf", "vendor": "Marriott", "total_amount": 250,
-                "receipt_date": LINE["transaction_date"], "purchase_facts": ["2 room nights", "Munich"],
-            },
-            {
-                **RECEIPT, "source_file": "/sample/dinner.pdf", "vendor": "Marriott", "total_amount": 46,
-                "receipt_date": LINE["transaction_date"], "notes": "private text",
-                "purchase_facts": ["3 entrees", "19:15 local", "Munich"],
-            },
+            _available_receipt(
+                self.root, "room.pdf", vendor="Marriott", total_amount=250,
+                receipt_date=LINE["transaction_date"], purchase_facts=["2 room nights", "Munich"],
+            ),
+            _available_receipt(
+                self.root, "dinner.pdf", vendor="Marriott", total_amount=46,
+                receipt_date=LINE["transaction_date"], notes="private text",
+                purchase_facts=["3 entrees", "19:15 local", "Munich"],
+            ),
         ])
 
         def model(**request):
             payload = json.loads(request["input"])
             self.assertEqual(payload["transaction"]["merchant_name"], "Marriott")
-            self.assertNotIn("/sample", request["input"])
+            self.assertNotIn(str(self.root), request["input"])
             self.assertNotIn("private text", request["input"])
             self.assertIn("city or county", request["instructions"])
             result = (
@@ -1112,9 +1208,9 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
     def test_receipt_rejected_during_inference_does_not_get_its_suggestion_back(self):
         atomic_write_json(self.service._settings_path(), {"portal_expense_types": self.options})
         save_expense_lines_cache(self.root, [LINE])
-        save_analyses_snapshot(self.root, [{
-            **RECEIPT, "receipt_date": LINE["transaction_date"], "purchase_facts": ["3 entrees"],
-        }])
+        save_analyses_snapshot(self.root, [_available_receipt(
+            self.root, receipt_date=LINE["transaction_date"], purchase_facts=["3 entrees"],
+        )])
 
         def model(**_):
             self.service.reject_match(LINE["line_id"])

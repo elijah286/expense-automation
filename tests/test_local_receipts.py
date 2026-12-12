@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 import pymupdf
-from PIL import Image, ImageDraw, ImageFont
+from PIL import ExifTags, Image, ImageDraw, ImageFont
 
 from expense_lines_cache import (
     load_analyses_snapshot, load_receipt_line_matches, save_analyses_snapshot, save_expense_lines_cache,
@@ -36,6 +36,40 @@ _RECEIPT = {
 
 
 class LocalReceiptTests(unittest.TestCase):
+    def test_scan_keeps_the_original_camera_date_separate_from_printed_date(self):
+        header = "SAMPLE CAFE\nRiverton International Airport\nRiverton, UT\nTotal: USD 18.50"
+        result = {
+            **_RECEIPT, "receipt_date": "2022-01-01",
+            "merchant_city": "Riverton", "merchant_region": "UT", "merchant_venue": "Riverton International Airport",
+        }
+        cases = (
+            (header, "2026:03:20 10:11:12", "", "2026-03-20"),
+            (f"{header}\nPurchase date: March 19, 2025", "2026:03:20 10:11:12", "2025-03-19", None),
+            (header, None, "", None),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "airport.jpg"
+            for text, original_time, day, capture in cases:
+                extracted = {**result, "receipt_date": result["receipt_date"] if original_time else None}
+                with self.subTest(original_time=original_time, day=day), patch(
+                    "local_receipts.local_reader", return_value=lambda *_: extracted,
+                ), patch("local_receipts.supports_purchase_date_recovery", return_value=True), patch(
+                    "local_receipts.read_receipt_text", return_value=text,
+                ):
+                    exif = Image.Exif()
+                    exif[ExifTags.Base.DateTime] = "2026:11:01 11:11:11"
+                    if original_time:
+                        exif[ExifTags.Base.DateTimeOriginal] = original_time
+                    Image.new("RGB", (100, 150), "white").save(path, exif=exif)
+                    receipt, = analyze_receipts_locally(
+                        [str(path)], Path(temp), on_status=lambda _: None, cancel_check=lambda: False,
+                    )
+                    self.assertEqual(receipt["receipt_date"], day)
+                    self.assertEqual(receipt.get("photo_taken_date"), capture)
+                    self.assertEqual(receipt["merchant_location"], {
+                        "city": "Riverton", "region": "UT", "venue": "Riverton International Airport",
+                    })
+
     def test_focused_reread_keeps_small_payment_text_larger_than_full_scan(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "long-receipt.png"

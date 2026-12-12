@@ -275,6 +275,14 @@ def read_printed_date(value: object) -> str:
     return next(iter(dates)).isoformat() if dates and len(dates) == 1 else ""
 
 
+def has_possible_printed_date(text: str) -> bool:
+    """Detect date-shaped text without deciding whether it is the purchase date."""
+    text = _normalized(text)
+    return bool(_NUMERIC.search(text) or _EAST_ASIAN_NUMERIC.search(text)) or any(
+        _date_candidates(row) for row in text.splitlines()
+    )
+
+
 def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
     """None means no printed evidence; an empty date means ambiguous or conflicting evidence."""
     text = _normalized(text)

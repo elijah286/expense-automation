@@ -17,6 +17,7 @@ from matching.payments import payment_is_reserved, separate_card_payments
 
 DEFAULT_AMOUNT_TOLERANCE = 0.50
 DEFAULT_DATE_WINDOW_DAYS = 3
+MAX_PHOTO_DAYS_AFTER = 3
 _EXACT_AMOUNT_TOLERANCE = 0.05
 _MAX_REVIEW_RECEIPTS = 4
 
@@ -233,7 +234,7 @@ def _item_payment(item: object, native_currency: str) -> tuple[float | None, str
 _COPY_EVIDENCE_FIELDS = (
     "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
     "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
-    "card_charge_conflict", "merchant_location",
+    "card_charge_conflict", "merchant_location", "photo_taken_date",
 )
 
 
@@ -356,6 +357,7 @@ class ReceiptMatchEvidence:
     merchant_prefix_matches: bool = False
     separate_payments: bool = False
     receipt_payment: str = ""
+    photo_days_after: int | None = None
 
     @property
     def exact_amount(self) -> bool:
@@ -380,6 +382,15 @@ def receipt_match_evidence(
         variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
     t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
     r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
+    photo_days_after = None
+    if t_date and r_date is None and isinstance(capture_day := receipt.get("photo_taken_date"), str):
+        try:
+            gap = (date.fromisoformat(capture_day) - t_date).days
+        except ValueError:
+            pass
+        else:
+            if 0 <= gap <= MAX_PHOTO_DAYS_AFTER:
+                photo_days_after = gap
     payments = separate_card_payments(receipt)
     payment_key = ""
     if receipt.get("card_charge_conflict") or (receipt.get("card_payments") and not payments):
@@ -404,6 +415,7 @@ def receipt_match_evidence(
         merchant_prefix_matches=_matching_store_prefix(descriptor, vendor_tokens),
         separate_payments=bool(payments),
         receipt_payment=payment_key,
+        photo_days_after=photo_days_after,
     )
 
 
@@ -439,7 +451,7 @@ def match_transactions_to_receipts(
         txn_id = str(txn.get("line_id") or txn.get("transaction_id") or "").strip()
         txn_ids.append(txn_id)
         line_candidates: dict[tuple[str, str], tuple[float, bool]] = {}
-        review_candidates: dict[str, tuple[bool, bool, int]] = {}
+        review_candidates: dict[str, tuple[bool, bool, int, int]] = {}
         amount_only: set[str] = set()
         for receipt in receipts:
             r_key = str(receipt.get("source_file") or receipt.get("receipt_id") or "").strip()
@@ -453,10 +465,14 @@ def match_transactions_to_receipts(
             near = gap is not None and gap <= date_window_days
             exact = evidence.exact_amount
             close = delta is not None and delta <= amount_tolerance
-            if (exact and near) or (
+            if (exact and (near or evidence.photo_days_after is not None)) or (
                 evidence.merchant_matches and ((near and (close or delta is None)) or (exact and gap is None))
             ):
-                rank = (not (evidence.merchant_matches and near), not exact, gap if gap is not None else date_window_days + 1)
+                rank = (
+                    not (evidence.merchant_matches and near), not exact,
+                    gap if gap is not None else date_window_days + 1,
+                    evidence.photo_days_after if evidence.photo_days_after is not None else MAX_PHOTO_DAYS_AFTER + 1,
+                )
                 review_candidates[r_key] = min(rank, review_candidates.get(r_key, rank))
             elif exact and gap is None:
                 amount_only.add(r_key)

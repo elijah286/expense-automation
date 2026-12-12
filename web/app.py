@@ -31,6 +31,7 @@ import keychain_credentials
 from browser.reliability import OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LocalScanCancelled
+from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
@@ -342,7 +343,8 @@ def _run_background(
             )
 
     status_lines: list[str] = []
-    client = ui.context.client if on_done or cancel_event is not None else None
+    receipt_job = _is_llm_task(task_name)
+    client = ui.context.client if on_done or cancel_event is not None or receipt_job else None
     loop = asyncio.get_running_loop() if client is not None else None
     started_at = time.time()
     task = {"running": True, "oracle": oracle, "local_model": cancel_event is not None,
@@ -426,8 +428,11 @@ def _run_background(
                 if cancel_event is not None:
                     _call_on_ui(ui.notify, "Local model stopped.", type="info")
             else:
-                if (cancel_event is not None or _is_llm_task(task_name)) and isinstance(result, dict) and result.get("error"):
-                    raise RuntimeError(result["error"])
+                if isinstance(result, dict):
+                    if receipt_job and result.get("notice"):
+                        _call_on_ui(_notify_receipt_notice, result)
+                    if (cancel_event is not None or receipt_job) and result.get("error"):
+                        raise RuntimeError(result["error"])
                 status_lines.append(f"Done: {result}")
                 activity_log.emit("success", f"{task_name} complete")
                 _write_run_log("complete", result)
@@ -448,11 +453,11 @@ def _run_background(
             activity_log.emit("info", f"Saved run log: {log_path}")
             if cancel_event is not None:
                 _call_on_ui(ui.notify, str(exc), type="negative", timeout=8000)
-            elif _is_llm_task(task_name) and _is_llm_connection_error(exc):
-                try:
-                    ui.timer(0.1, lambda e=exc: _open_llm_connection_dialog(str(e)), once=True)
-                except Exception:
-                    pass
+            elif receipt_job:
+                if _is_llm_connection_error(exc):
+                    _call_on_ui(_open_llm_connection_dialog, str(exc))
+                else:
+                    _call_on_ui(ui.notify, str(exc), type="negative", timeout=8000)
         finally:
             activity_log.clear_active_task()
             with _task_lock:
@@ -473,7 +478,6 @@ def _run_background(
 async def _run_receipt_scan(
     task_name: str, action: str, fn: Callable[[ReceiptAIConfig, _ActivityStatus], dict[str, Any]], *,
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
-    on_done: Callable[[Any], None] | None = None,
 ) -> None:
     ai = await _confirm_receipt_ai(action, details=details)
     if not ai:
@@ -481,17 +485,27 @@ async def _run_receipt_scan(
     if ai.mode == "local":
         await _run_local_model(
             task_name, action, lambda on_status, _: fn(ai, on_status),
-            details=details, target=target, on_started=on_started, on_done=on_done,
+            details=details, target=target, on_started=on_started,
         )
     else:
-        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target, on_done=on_done)
+        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target)
         if worker and on_started:
             on_started()
 
 
-def _notify_matching_notice(result: dict[str, Any]) -> None:
+_UNAVAILABLE_RECEIPTS_URL = "/documents?filter=unavailable"
+
+
+def _notify_receipt_notice(result: dict[str, Any]) -> None:
     if notice := result.get("notice"):
-        ui.notify(notice, type="warning", timeout=12000)
+        if result.get("unavailable_receipt_count"):
+            ui.notify(
+                f'{escape(notice)} <a class="underline font-semibold text-current" '
+                f'href="{_UNAVAILABLE_RECEIPTS_URL}">Review and remove unavailable receipts</a>',
+                html=True, type="warning", timeout=15000, close_button=True,
+            )
+        else:
+            ui.notify(notice, type="warning", timeout=12000)
 
 
 async def _run_matching_job(
@@ -504,12 +518,12 @@ async def _run_matching_job(
     if ai.mode == "local":
         await _run_local_model(
             "Matching", action, lambda on_status, _: fn(ai, on_status),
-            target=target, on_started=on_started, on_done=_notify_matching_notice,
+            target=target, on_started=on_started,
         )
     else:
         worker = _run_background(
             "Matching", lambda on_status: fn(ai, on_status), success_message,
-            target=target, on_done=_notify_matching_notice,
+            target=target,
         )
         if worker and on_started:
             on_started()
@@ -525,7 +539,7 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
             "Matching complete", target=target, on_started=on_started,
         )
 
-    unscanned = [r for r in svc.get_receipts() if not r.analyzed]
+    unscanned = [r for r in svc.get_receipts() if r.available and not r.analyzed]
     if not unscanned:
         await _match()
         return
@@ -571,7 +585,6 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
                     _do_scan,
                     target=target,
                     on_started=on_started,
-                    on_done=_notify_matching_notice,
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -958,22 +971,21 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
                 f"Paused: {pause[1]}" if pause and decision is not None else " · ".join(details),
             )
 
-        processing = list(state.get("processing_items", set()))
-        pjson = json.dumps(processing)
+        processing_items = state["processing_items"]
+        processing_items.update(
+            f"receipt:{_receipt_activity_key(path)}"
+            for path, scan in activity_log.get_receipt_scans().items() if scan == "scanning"
+        )
+        processing = json.dumps(list(processing_items))
+        waiting_for_scans = json.dumps(active == "Scan & Match" and state.get("phase") == "receipt_scan")
         js.append(
-            f'var items={pjson};'
-            'document.querySelectorAll(".match-status-cell").forEach(function(c){'
-            'var lid=c.getAttribute("data-lineid"),'
-            'dot=c.querySelector(".status-dot"),'
-            'sp=c.querySelector(".row-spinner");'
-            'if(items.indexOf(lid)!==-1){'
-            'if(dot)dot.style.display="none";'
-            'if(!sp){var s=document.createElement("span");'
-            's.className="row-spinner";c.appendChild(s);}'
-            '}else{'
-            'if(dot)dot.style.display="";'
-            'if(sp)sp.remove();'
-            '}});'
+            f'{{const items = new Set({processing});'
+            'document.querySelectorAll("[data-processing-item]").forEach(cell => {'
+            'const busy = items.has(cell.dataset.processingItem);'
+            'cell.toggleAttribute("data-processing", busy);'
+            f'cell.toggleAttribute("data-waiting", !busy && {waiting_for_scans} '
+            '&& cell.hasAttribute("data-waits-for-receipts"));'
+            '});}'
         )
 
         if js:
@@ -1451,10 +1463,12 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
-.receipt-selection-toolbar {
+.table-selection-toolbar, .table-selection-slot {
     position: sticky;
     top: var(--detail-header-offset, 0px);
     z-index: 11;
+}
+.table-selection-toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -1465,8 +1479,8 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     background: var(--bg-row-selected);
     color: var(--text-primary);
 }
-.receipt-selection-toolbar .q-btn { min-height: 32px; }
-.receipt-selection-toolbar .receipt-selection-remove { color: var(--badge-low-color); }
+.table-selection-toolbar .q-btn { min-height: 32px; }
+.table-selection-toolbar .selection-destructive { color: var(--badge-low-color); }
 .receipt-list-header,
 .receipt-list-rows { min-width: 801px; }
 .receipt-list-header {
@@ -1499,6 +1513,9 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     box-shadow: 0 8px 24px rgba(0,0,0,0.12);
     transform: translateY(-2px);
 }
+.receipt-card.receipt-unavailable { background: var(--bg-surface); }
+.receipt-unavailable .receipt-cells > div:not(.receipt-status),
+.receipt-unavailable .receipt-thumbnail { filter: grayscale(1); opacity: 0.65; }
 .receipt-card.receipt-checked { background: var(--bg-row-selected); }
 .receipt-card.receipt-selected,
 .receipt-import-highlight > .receipt-card {
@@ -1543,7 +1560,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 }
 .receipt-scan-check { font-size: 1.125rem; color: var(--badge-high-color); }
 .receipt-scan-progress { font-size: 1.125rem; color: var(--text-muted); }
-.receipt-scan-progress.is-scanning { color: var(--text-primary); }
+.receipt-scan-progress.is-scanning { color: var(--text-primary); animation: row-spin 0.8s linear infinite; }
 .receipt-grid .receipt-status { padding-inline: 8px; }
 .receipt-cells > .receipt-vendor { overflow: hidden; }
 .receipt-vendor > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1878,19 +1895,6 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 }
 
 
-.txn-action-bar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 20px;
-    background: #1e293b;
-    border-radius: 12px;
-    color: white;
-    font-size: 0.85rem;
-    font-weight: 500;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.15);
-}
-
 .txn-checkbox { cursor: pointer; width: 18px; height: 18px; accent-color: #3b82f6; }
 
 .data-table .txn-row-selected td { background: var(--bg-row-selected) !important; }
@@ -2085,17 +2089,17 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 .terminal-success .terminal-cat { color: #34d399; }
 .terminal-success .terminal-msg { color: #6ee7b7; }
 
-/* ---- Matching row spinner ---- */
+/* ---- Receipt and matching row activity ---- */
 
-@keyframes match-spin { to { transform: rotate(360deg); } }
-.row-spinner {
-    display: inline-block;
-    width: 12px; height: 12px;
-    border: 2px solid #60a5fa;
-    border-top-color: transparent;
-    border-radius: 50%;
-    animation: match-spin 0.8s linear infinite;
-    vertical-align: middle;
+.row-activity { display: inline-grid; place-items: center; width: 1.125rem; }
+.row-activity-idle { display: inline-flex; align-items: center; }
+.row-activity[data-processing] .row-activity-idle,
+.row-activity[data-waiting] .row-activity-idle,
+.row-activity:not([data-processing]) .row-activity-busy,
+.row-activity:not([data-waiting]) .row-activity-waiting { display: none; }
+@keyframes row-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    .receipt-scan-progress.is-scanning { animation: none; }
 }
 
 /* ---- Shared activity banner ---- */
@@ -2199,11 +2203,44 @@ def _badge_html(status: str, confidence: float = 0.0, *, label: str | None = Non
 
 
 def _matching_badge_html(item: MatchReviewItem) -> str:
-    if item.alternatives and not item.receipt:
-        score = item.review_score
-        return _badge_html("medium", label=f"{score}% Review" if score is not None else "Possible receipts")
+    if item.alternatives:
+        return _badge_html("medium", label="Possible receipts")
     txn = item.transaction
+    if txn.receipt_unavailable:
+        return _badge_html("low", label="Receipt unavailable")
     return _badge_html(txn.match_status, txn.match_confidence)
+
+
+def _receipt_progress_icon(label: str, icon: str, *, active: bool = False, css: str = "") -> str:
+    classes = "material-icons receipt-scan-progress" + (" is-scanning" if active else "") + f" {css}"
+    return f'<span class="{classes}" role="img" aria-label="{escape(label)}" title="{escape(label)}">{icon}</span>'
+
+
+def _row_activity_html(item_id: str, label: str, idle_html: str, *, waits_for_receipts: bool = False) -> str:
+    waiting_html = (
+        _receipt_progress_icon("Waiting for receipt scans", "schedule", css="row-activity-waiting")
+        if waits_for_receipts else ""
+    )
+    waiting_attr = ' data-waits-for-receipts="true"' if waits_for_receipts else ""
+    return (
+        f'<span class="row-activity" data-processing-item="{escape(item_id)}"{waiting_attr}>'
+        f'<span class="row-activity-idle">{idle_html}</span>'
+        f'{_receipt_progress_icon(label, "sync", active=True, css="row-activity-busy")}'
+        f'{waiting_html}</span>'
+    )
+
+
+def _table_selection_toolbar(
+    name: str, clear: Callable[[], None],
+) -> tuple[ui.element, ui.label, ui.row]:
+    with ui.element("div").classes("table-selection-toolbar").props(f'role=group aria-label="{name}"') as bar:
+        with ui.row().classes("items-center gap-1 flex-nowrap"):
+            ui.button(icon="close", color=None, on_click=clear).props(
+                'flat dense round size=sm aria-label="Clear selection"'
+            ).tooltip("Clear selection")
+            count = ui.label().classes("text-sm font-semibold tabular-nums").props("role=status")
+        actions = ui.row().classes("items-center gap-1")
+    return bar, count, actions
 
 
 def _img_url(path: str) -> str:
@@ -3813,6 +3850,7 @@ _RECEIPT_LIST_PREVIEWS_JS = """
 async def page_documents(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
     initial_receipt = request.query_params.get("receipt", "")
+    unavailable_only = request.query_params.get("filter") == "unavailable"
     page_frame("Documents", report_filter_id)
     ui.add_head_html(_CARD_ZOOM_JS)
 
@@ -3840,11 +3878,12 @@ async def page_documents(request: Request):
         report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
         def _read_document_snapshot() -> tuple[
-            dict[str, ReceiptDoc], dict[str, Decimal | None], bool, list[str], dict[str, ReceiptScanState],
+            dict[str, ReceiptDoc], dict[str, Decimal | None], bool, int, dict[str, ReceiptScanState],
         ]:
             scans = activity_log.get_receipt_scans()
             receipts = svc.get_receipts()
             has_scans = any(r.analyzed for r in receipts)
+            unavailable_count = sum(not r.available for r in receipts)
             if report_scope is not None:
                 groups = svc.get_grouped_line_ids()
                 assigned = svc.get_receipt_report_assignments() if report_scope else {}
@@ -3854,49 +3893,50 @@ async def page_documents(request: Request):
                     or any(groups.get(lid, "") == report_scope for lid in r.matched_line_ids)
                 ]
             line_ids = {
-                lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
+                lid for r in receipts if r.available for lid in (*r.matched_line_ids, *r.used_by_line_ids)
             }
             return (
                 {r.source_file: r for r in receipts},
                 svc.get_usd_transaction_amounts(line_ids, report_id=report_scope),
                 has_scans,
-                svc.get_unavailable_receipt_files(),
+                unavailable_count,
                 scans,
             )
 
         initial_snapshot = await run.io_bound(_read_document_snapshot)
         if initial_snapshot is None:
             return
-        receipt_snapshot, usd_amounts, has_scans, missing_receipts, receipt_scans = initial_snapshot
+        receipt_snapshot, usd_amounts, has_scans, unavailable_count, receipt_scans = initial_snapshot
         refresh_lock = asyncio.Lock()
 
         @ui.refreshable
         def _render_unavailable_receipts():
-            if not missing_receipts:
+            if not unavailable_count and not unavailable_only:
                 return
-            count = len(missing_receipts)
-            with ui.element("details").classes("w-full mb-4 px-4 py-3 rounded-lg").style(
+            with ui.row().classes("w-full items-center gap-x-3 gap-y-1 mb-4 px-4 py-3 rounded-lg").style(
                 "background:var(--bg-surface);border:1px solid var(--border-default)"
             ):
-                with ui.element("summary").classes("cursor-pointer font-semibold"):
-                    ui.label(f"{count} receipt original{'s' if count != 1 else ''} unavailable").classes("inline")
-                ui.label(
-                    "These originals are no longer at their import paths. Use Add Files to re-import them."
-                ).classes("text-sm mt-2")
-                with ui.element("ul").classes("list-disc pl-5 mt-2 max-h-48 overflow-auto"):
-                    for path in missing_receipts:
-                        with ui.element("li").classes("text-sm break-all"):
-                            ui.label(Path(path).name)
+                if unavailable_count:
+                    ui.icon("error", color="negative").props("aria-hidden=true")
+                    ui.label(
+                        f"{unavailable_count} receipt original{'s' if unavailable_count != 1 else ''} unavailable"
+                    ).classes("font-semibold")
+                if unavailable_only:
+                    if unavailable_count:
+                        ui.label("Select unavailable entries and choose Remove above the list.").classes("text-sm")
+                    ui.link("Show all receipts", _activity_target("/documents", report_filter_id))
+                else:
+                    ui.link("Show unavailable receipts", _UNAVAILABLE_RECEIPTS_URL)
 
         async def _refresh_documents():
-            nonlocal receipt_snapshot, usd_amounts, has_scans, missing_receipts, receipt_scans
+            nonlocal receipt_snapshot, usd_amounts, has_scans, unavailable_count, receipt_scans
             async with refresh_lock:
                 snapshot = await run.io_bound(_read_document_snapshot)
                 if snapshot is None or results_container.is_deleted:
                     return
                 receipts, amounts, any_scans, unavailable, scans = snapshot
-                if unavailable != missing_receipts:
-                    missing_receipts = unavailable
+                if unavailable != unavailable_count:
+                    unavailable_count = unavailable
                     _render_unavailable_receipts.refresh()
                 if (receipts == receipt_snapshot and amounts == usd_amounts
                         and any_scans == has_scans and scans == receipt_scans):
@@ -3973,6 +4013,7 @@ async def page_documents(request: Request):
             selection_count.set_text(f"{len(selected)} selected")
             selection_toolbar.set_visibility(bool(selected))
             clear_selected_scans.set_enabled(any(receipt_snapshot[path].analyzed for path in selected))
+            rescan_selection_button.set_enabled(any(receipt_snapshot[path].available for path in selected))
             table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
             select_all.set_value(_select_all_value())
             _sync_doc_detail_rail()
@@ -3991,6 +4032,14 @@ async def page_documents(request: Request):
         def _clear_selection():
             state["selected"] = set()
             _sync_doc_selection()
+
+        async def _remove_documents(paths: list[str]) -> int | None:
+            async with _documents_mutation_lock:
+                try:
+                    return await run.io_bound(svc.remove_receipts, paths)
+                except (OSError, ValueError) as exc:
+                    ui.notify(f"Could not remove receipts: {exc}", type="negative")
+                    return None
 
         def _confirm_remove_selected():
             paths = list(state["selected"])
@@ -4011,15 +4060,15 @@ async def page_documents(request: Request):
                     ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
 
                     async def _do_remove():
-                        async with _documents_mutation_lock:
-                            removed = await run.io_bound(svc.remove_receipts, paths)
+                        removed = await _remove_documents(paths)
                         if removed is None:
                             return
                         state["selected"].difference_update(paths)
                         dlg.close()
                         ui.notify(
-                            f"Removed {n} receipt{'s' if n != 1 else ''}",
-                            type="positive",
+                            f"Removed {removed} receipt{'s' if removed != 1 else ''}" if removed else
+                            "The selected receipts were already removed.",
+                            type="positive" if removed else "info",
                         )
                         await _refresh_documents()
 
@@ -4052,16 +4101,16 @@ async def page_documents(request: Request):
             )
 
         async def _offer_rescan_reviewed():
-            reviewed = [path for path in displayed_paths if receipt_snapshot[path].analyzed]
-            paths = await run.io_bound(lambda: [path for path in reviewed if Path(path).is_file()])
-            if paths is None:
-                return
+            paths = [path for path in displayed_paths if receipt_snapshot[path].analyzed and receipt_snapshot[path].available]
             if not paths:
-                ui.notify(
+                message = (
                     "No receipt originals are available to scan in this view. "
-                    "Clear your filters or use Add Files to import receipts.",
-                    type="warning" if missing_receipts else "info",
+                    "Clear your filters or use Add Files to import receipts."
                 )
+                if unavailable_count:
+                    _notify_receipt_notice({"notice": message, "unavailable_receipt_count": unavailable_count})
+                else:
+                    ui.notify(message, type="info")
                 return
 
             count = len(paths)
@@ -4115,7 +4164,7 @@ async def page_documents(request: Request):
             receipts = await run.io_bound(svc.get_receipts)
             if receipts is None:
                 return
-            if all(r.analyzed for r in receipts):
+            if all(r.analyzed or not r.available for r in receipts):
                 await _refresh_documents()
                 if _pending_rescan_paths():
                     ui.notify("An interrupted rescan has unfinished receipts. Choose Resume Rescan to continue.", type="info")
@@ -4136,14 +4185,19 @@ async def page_documents(request: Request):
             )
 
         async def _confirm_rescan_selected():
-            paths = [path for path in displayed_paths if path in state["selected"]]
+            paths = [
+                path for path in displayed_paths if path in state["selected"] and receipt_snapshot[path].available
+            ]
             n = len(paths)
             if not n:
                 return
+            details = "Rescanning replaces any existing analysis for the selected files."
+            if n < len(state["selected"]):
+                details += " Unavailable receipts will be skipped."
             await _start_rescan(
                 paths,
                 f"rescan {n} receipt{'s' if n != 1 else ''}",
-                details="Rescanning replaces any existing analysis for the selected files.",
+                details=details,
                 clear_selection=True,
             )
 
@@ -4153,12 +4207,14 @@ async def page_documents(request: Request):
 
         def _make_remove_single(path):
             async def _do():
-                async with _documents_mutation_lock:
-                    removed = await run.io_bound(svc.remove_receipts, [path])
+                removed = await _remove_documents([path])
                 if removed is None:
                     return
                 state["selected"].discard(path)
-                ui.notify("Removed receipt", type="positive")
+                ui.notify(
+                    "Removed receipt" if removed else "This receipt was already removed.",
+                    type="positive" if removed else "info",
+                )
                 await _refresh_documents()
             return _do
 
@@ -4196,16 +4252,17 @@ async def page_documents(request: Request):
         def _update_summary(receipts: list[ReceiptDoc], total_count: int, searching: bool) -> None:
             nonlocal summary_state
             filtered_count = len(receipts)
+            available = [r for r in receipts if r.available]
             line_ids = {
-                lid for r in receipts for lid in (*r.matched_line_ids, *r.used_by_line_ids)
+                lid for r in available for lid in (*r.matched_line_ids, *r.used_by_line_ids)
             }
             amounts = [usd_amounts[lid] for lid in line_ids if lid in usd_amounts]
             total_amt = sum((amount for amount in amounts if amount is not None), Decimal(0))
             missing_usd = amounts.count(None)
-            filtered_used = sum(1 for r in receipts if r.used)
-            filtered_matched = sum(1 for r in receipts if r.matched and not r.used)
-            filtered_unmatched = sum(1 for r in receipts if r.analyzed and not r.matched and not r.used)
-            filtered_unreviewed = sum(1 for r in receipts if not r.analyzed)
+            filtered_used = sum(1 for r in available if r.used)
+            filtered_matched = sum(1 for r in available if r.matched and not r.used)
+            filtered_unmatched = sum(1 for r in available if r.analyzed and not r.matched and not r.used)
+            filtered_unreviewed = sum(1 for r in available if not r.analyzed)
             summary = (
                 total_count, filtered_count, searching, total_amt, missing_usd,
                 filtered_used, filtered_matched, filtered_unmatched, filtered_unreviewed,
@@ -4253,13 +4310,14 @@ async def page_documents(request: Request):
 
         def _render_documents():
             nonlocal displayed_paths
-            receipts = list(receipt_snapshot.values())
+            receipts = [r for r in receipt_snapshot.values() if not unavailable_only or not r.available]
             total_count = len(receipts)
-            used_count = sum(1 for r in receipts if r.used)
-            unreviewed_count = sum(1 for r in receipts if not r.analyzed)
+            used_count = sum(1 for r in receipt_snapshot.values() if r.used)
+            unreviewed_count = sum(1 for r in receipt_snapshot.values() if r.available and not r.analyzed)
             remove_used_button.set_text(f"Remove Used ({used_count})")
-            remove_used_button.set_visibility(bool(used_count))
-            clear_scans_button.set_visibility(has_scans)
+            remove_used_button.set_visibility(bool(used_count) and not unavailable_only)
+            clear_scans_button.set_visibility(has_scans and not unavailable_only)
+            review_button.set_visibility(not unavailable_only)
             review_button.set_text(
                 f"Scan Unreviewed ({unreviewed_count})" if unreviewed_count else "Scan Unreviewed"
             )
@@ -4273,9 +4331,10 @@ async def page_documents(request: Request):
                 def _matches(r: ReceiptDoc) -> bool:
                     haystack = " ".join([
                         r.vendor, r.filename, f"{r.currency} {r.total}" if r.total else "",
-                        r.date, r.date_added, "not reviewed" if not r.analyzed else "",
-                        "used" if r.used else "",
+                        r.date or r.photo_taken_date, r.date_added, "not reviewed" if not r.analyzed else "",
+                        "unavailable" if not r.available else "used" if r.used else "",
                         receipt_scans.get(r.source_file, ""),
+                        *merchant_place(r.raw_analysis.get("merchant_location")).values(),
                     ]).lower()
                     return query in haystack
 
@@ -4290,11 +4349,11 @@ async def page_documents(request: Request):
             key_funcs = {
                 "vendor": lambda r: (r.vendor or r.filename).lower(),
                 "amount": lambda r: _safe_amount_float(r.total),
-                "date": lambda r: _parse_date_sort_key(r.date),
+                "date": lambda r: _parse_date_sort_key(r.date or r.photo_taken_date),
                 "added": lambda r: r.date_added,
                 "scanned": lambda r: r.analyzed,
                 "parse": lambda r: r.confidence,
-                "status": lambda r: r.used,
+                "status": lambda r: (r.available, r.used),
             }
             sort_key = key_funcs.get(sc)
             if sort_key:
@@ -4315,8 +4374,8 @@ async def page_documents(request: Request):
             for r in receipts:
                 path = r.source_file
                 signature = (
-                    r.filename, r.vendor, r.total, r.currency, r.date, r.date_added,
-                    r.confidence, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
+                    r.filename, r.vendor, r.total, r.currency, r.date, r.photo_taken_date, r.date_added,
+                    r.confidence, r.available, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
                     len(r.used_by_line_ids), len(r.matched_line_ids),
                     r.rescan_pending, receipt_scans.get(path),
                 )
@@ -4344,6 +4403,16 @@ async def page_documents(request: Request):
             _sync_doc_selection()
 
         def _render_doc_detail_content(doc: ReceiptDoc):
+            if not doc.available:
+                with ui.element("div").classes("detail-panel-header"):
+                    ui.label(doc.filename).classes("text-lg font-bold break-all")
+                    with ui.row().classes("gap-2 items-center text-sm font-semibold"):
+                        ui.icon("error", color="negative").props("aria-hidden=true")
+                        ui.label("Original receipt unavailable")
+                with ui.element("div").classes("detail-panel-body"):
+                    ui.label(doc.source_file).classes("text-sm text-slate-500 break-all")
+                    ui.label("Use Remove above the list to remove this entry.").classes("text-sm mt-2")
+                return
             raw = doc.raw_analysis or {}
 
             async def _save_field(field: str, value: str, current: str, label: str):
@@ -4387,7 +4456,7 @@ async def page_documents(request: Request):
                                 "text-xl font-bold text-slate-900"
                             )
                         date_input = ui.input(
-                            label="Date",
+                            label="Purchase date",
                             value=doc.date or "",
                             placeholder="YYYY-MM-DD",
                         ).props("dense outlined").classes("flex-1").style(
@@ -4453,6 +4522,8 @@ async def page_documents(request: Request):
                     fx_note = raw.get("estimated_usd_fx_note", "")
                     card_amt = raw.get("card_charged_amount")
                     card_cur = raw.get("card_charged_currency", "")
+                    place = merchant_place(raw.get("merchant_location"))
+                    city = ", ".join(place[key] for key in ("city", "region", "country") if key in place)
 
                     with ui.element("div").style("margin-top:16px"):
                         ui.label("Receipt Details").classes(
@@ -4460,6 +4531,12 @@ async def page_documents(request: Request):
                         )
                         with ui.element("table").classes("doc-detail-table"):
                             with ui.element("tbody"):
+                                if doc.photo_taken_date and not doc.date:
+                                    _detail_row("Photo taken (not purchase date)", doc.photo_taken_date)
+                                if city:
+                                    _detail_row("Store location", city)
+                                if venue := place.get("venue"):
+                                    _detail_row("Venue", venue)
                                 _detail_row("Currency", currency or "—")
                                 if subtotal is not None and str(subtotal).strip():
                                     _detail_row("Subtotal", f"{currency} {subtotal}")
@@ -4696,28 +4773,26 @@ async def page_documents(request: Request):
 
         with results_container:
             with ui.element("div") as empty_receipts:
-                _empty_state(
-                    "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
-                )
+                if unavailable_only:
+                    _empty_state("check_circle", "No unavailable receipts", "There are no unavailable entries in this view.")
+                else:
+                    _empty_state(
+                        "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
+                    )
             summary_slot = ui.element("div")
-            with ui.element("div").classes("receipt-selection-toolbar").props(
-                'role=group aria-label="Document selection"'
-            ) as selection_toolbar:
-                with ui.row().classes("items-center gap-1 flex-nowrap"):
-                    ui.button(
-                        icon="close", color=None, on_click=_clear_selection,
-                    ).props('flat dense round size=sm aria-label="Clear selection"').tooltip("Clear selection")
-                    selection_count = ui.label().classes("text-sm font-semibold tabular-nums").props("role=status")
-                with ui.row().classes("items-center gap-1"):
-                    ui.button(
-                        "Rescan", icon="refresh", color=None, on_click=_confirm_rescan_selected,
-                    ).props('flat no-caps size=sm aria-label="Rescan selected"')
-                    clear_selected_scans = ui.button(
-                        "Clear Scan Data", icon="restart_alt", color=None, on_click=_confirm_clear_selected_scans,
-                    ).props('flat no-caps size=sm aria-label="Clear selected scan data"')
-                    ui.button(
-                        "Remove", icon="delete_outline", color=None, on_click=_confirm_remove_selected,
-                    ).props('flat no-caps size=sm aria-label="Remove selected"').classes("receipt-selection-remove")
+            selection_toolbar, selection_count, selection_actions = _table_selection_toolbar(
+                "Document selection", _clear_selection,
+            )
+            with selection_actions:
+                rescan_selection_button = ui.button(
+                    "Rescan", icon="refresh", color=None, on_click=_confirm_rescan_selected,
+                ).props('flat no-caps size=sm aria-label="Rescan selected"')
+                clear_selected_scans = ui.button(
+                    "Clear Scan Data", icon="restart_alt", color=None, on_click=_confirm_clear_selected_scans,
+                ).props('flat no-caps size=sm aria-label="Clear selected scan data"')
+                ui.button(
+                    "Remove", icon="delete_outline", color=None, on_click=_confirm_remove_selected,
+                ).props('flat no-caps size=sm aria-label="Remove selected"').classes("selection-destructive")
             with ui.element("div").classes("data-table-scroll").props(
                 'tabindex=0 role=region aria-label="Receipts table"'
             ) as table_container:
@@ -4767,7 +4842,7 @@ async def page_documents(request: Request):
                 if _receipt_activity_key(path) == initial_receipt:
                     row, _ = row_selection_controls[path]
                     _select_doc(path)
-                    if not Path(path).is_file():
+                    if not receipt_snapshot[path].available:
                         ui.notify("The original receipt file is unavailable.", type="warning")
                     ui.run_javascript(
                         f"""requestAnimationFrame(() => {{
@@ -4785,7 +4860,7 @@ async def page_documents(request: Request):
 def _receipt_thumbnail(doc: ReceiptDoc) -> ui.element:
     with ui.element("div").classes("receipt-thumbnail") as thumbnail:
         ui.icon("image" if doc.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
-        if doc.is_image or Path(doc.source_file).suffix.lower() == ".pdf":
+        if doc.available and (doc.is_image or Path(doc.source_file).suffix.lower() == ".pdf"):
             url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
             image = ui.element("img").props(
                 f'data-receipt-preview="{url}&thumbnail=true" decoding=async fetchpriority=low alt=""'
@@ -4795,13 +4870,13 @@ def _receipt_thumbnail(doc: ReceiptDoc) -> ui.element:
     return thumbnail
 
 
-def _receipt_scan_status_html(analyzed: bool) -> str:
-    if analyzed:
-        return (
-            '<span class="material-icons receipt-scan-check" role="img" '
-            'aria-label="Scanned" title="Scanned">check_box</span>'
-        )
-    return '<span class="text-slate-500" role="img" aria-label="Not scanned" title="Not scanned">&mdash;</span>'
+def _receipt_scan_status_html(analyzed: bool, *, path: str = "") -> str:
+    status = (
+        '<span class="material-icons receipt-scan-check" role="img" '
+        'aria-label="Scanned" title="Scanned">check_box</span>' if analyzed else
+        '<span class="text-slate-500" role="img" aria-label="Not scanned" title="Not scanned">&mdash;</span>'
+    )
+    return _row_activity_html(f"receipt:{_receipt_activity_key(path)}", "Scanning", status) if path else status
 
 
 def _receipt_row(
@@ -4817,11 +4892,15 @@ def _receipt_row(
 ) -> tuple[ui.element, ui.checkbox]:
     classes = (
         "receipt-grid receipt-card"
+        + (" receipt-unavailable" if not r.available else "")
         + (" receipt-checked" if selected else "")
         + (" receipt-selected" if focused else "")
     )
-    status_style = ("border-left-color:#16a34a;opacity:0.65;" if r.used else
-                    "border-left-color:#3b82f6;" if r.matched else "")
+    status_style = (
+        "border-left-color:var(--badge-low-color);" if not r.available else
+        "border-left-color:#16a34a;opacity:0.65;" if r.used else
+        "border-left-color:#3b82f6;" if r.matched else ""
+    )
     row_el = ui.element("div").classes(classes).style(status_style)
     with row_el:
         checkbox = ui.checkbox(value=selected).props("dense size=xs")
@@ -4839,7 +4918,8 @@ def _receipt_row(
                 await on_rescan()
 
             ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
-            ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
+            if r.available:
+                ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
         _receipt_thumbnail(r).on("click", on_row_click, ["shiftKey"])
         ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on("click", on_row_click, ["shiftKey"])
@@ -4851,17 +4931,22 @@ def _receipt_row(
 
 
 def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> str:
-    vendor = r.vendor or ("Unknown vendor" if r.analyzed else "Not yet reviewed")
+    vendor = r.vendor or ("Unknown vendor" if r.analyzed or not r.available else "Not yet reviewed")
     vendor_cls = "text-slate-800" if r.analyzed else "text-slate-400 italic"
     amount = (
         f'<span class="font-semibold text-slate-800 tabular-nums">{escape(f"{r.currency} {r.total}")}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
+    date_label = escape(r.date) or "&mdash;"
+    if not r.date and r.photo_taken_date:
+        date_label = f'<span title="Photo taken date; purchase date not available">Photo: {escape(r.photo_taken_date)}</span>'
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:
         level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
         parse = _badge_html(level, r.confidence)
-    if scan_state == "scanning":
+    if not r.available:
+        status, icon, colors = "Unavailable", "error", "background:var(--badge-low-bg);color:var(--badge-low-color)"
+    elif scan_state == "scanning":
         status, icon, colors = "Scanning", "sync", "background:var(--bg-row-selected);color:var(--text-primary)"
     elif scan_state == "queued":
         status, icon, colors = "Queued", "schedule", "background:var(--badge-unmatched-bg);color:var(--text-body)"
@@ -4879,12 +4964,10 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         icon, colors = "link", "background:#dbeafe;color:#1d4ed8"
     else:
         status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
-    scanned = _receipt_scan_status_html(r.analyzed)
-    if scan_state:
-        progress_class = " is-scanning" if scan_state == "scanning" else ""
-        scanned = (scanned if r.analyzed else "") + (
-            f'<span class="material-icons receipt-scan-progress{progress_class}" role="img" '
-            f'aria-label="{status}" title="{status}">{icon}</span>'
+    scanned = _receipt_scan_status_html(r.analyzed) if r.available else "&mdash;"
+    if r.available and scan_state:
+        scanned = (scanned if r.analyzed else "") + _receipt_progress_icon(
+            status, icon, active=scan_state == "scanning",
         )
     return (
         f'<div class="receipt-scanned">{scanned}</div>'
@@ -4892,11 +4975,11 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         f'<div class="font-semibold text-sm {vendor_cls}">{escape(vendor)}</div>'
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
         f'<div class="text-sm">{amount}</div>'
-        f'<div class="text-sm text-slate-600">{escape(r.date) or "&mdash;"}</div>'
+        f'<div class="text-sm text-slate-600">{date_label}</div>'
         f'<div class="text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
         f'<div>{parse}</div>'
         f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
-        f'<span class="material-icons">{icon}</span>{status}</span></div>'
+        f'<span class="material-icons" aria-hidden="true">{icon}</span>{status}</span></div>'
     )
 
 
@@ -5505,7 +5588,6 @@ def page_transactions(request: Request):
 
         search_container = ui.element("div")
         table_container = ui.element("div")
-        action_bar_container = ui.element("div")
 
         def _refresh_all():
             nonlocal all_txns, groups
@@ -5557,7 +5639,6 @@ def page_transactions(request: Request):
                 state["selected"] = set()
             state["selection_anchor"] = None
             _render_table()
-            _render_action_bar()
 
         def _change_report_inline(line_id: str, target_id: str):
             if target_id == "__new__":
@@ -5584,11 +5665,17 @@ def page_transactions(request: Request):
         def _render_table():
             table_container.clear()
             visible = _filtered_txns()
+            selected: set[str] = state["selected"]
+            selected.intersection_update(t.line_id for t in visible)
+            if state["selection_anchor"] not in selected:
+                state["selection_anchor"] = None
             checkboxes: dict[str, ui.checkbox] = {}
+
+            def _select_all_value() -> bool | None:
+                return True if len(selected) == len(visible) else None if selected else False
 
             def _toggle_select(e: events.GenericEventArguments, line_id: str):
                 checked, shift = e.args
-                selected: set[str] = state["selected"]
                 anchor: str | None = state["selection_anchor"]
                 if shift and anchor is not None and anchor in checkboxes:
                     line_ids = list(checkboxes)
@@ -5603,8 +5690,8 @@ def page_transactions(request: Request):
                     selected.discard(line_id)
                     if anchor == line_id:
                         state["selection_anchor"] = None
-                select_all.set_value(all(lid in selected for lid in checkboxes))
-                _render_action_bar()
+                select_all.set_value(_select_all_value())
+                _render_action_bar(action_bar)
 
             with table_container:
                 total_count = len(list(all_txns))
@@ -5690,7 +5777,8 @@ def page_transactions(request: Request):
                     )
                     return
 
-                all_selected = all(t.line_id in state["selected"] for t in visible)
+                action_bar = ui.element("div").classes("w-full table-selection-slot")
+                _render_action_bar(action_bar)
 
                 report_select_options: dict[str, str] = {"__unassigned__": "—"}
                 for g in groups:
@@ -5706,7 +5794,9 @@ def page_transactions(request: Request):
                         "font-size:0.75rem;font-weight:600;text-transform:uppercase;"
                         "letter-spacing:0.05em;color:var(--text-muted);"
                     ):
-                        select_all = ui.checkbox(value=all_selected).props("dense").style("margin:0;padding:0")
+                        select_all = ui.checkbox(value=_select_all_value()).props(
+                            'dense aria-label="Select all transactions"'
+                        ).style("margin:0;padding:0")
                         select_all.on("update:model-value", lambda e: _toggle_select_all(visible, e.args), [None])
                         sc, sa = state["sort_col"], state["sort_asc"]
                         for col_key, col_label in [
@@ -5773,17 +5863,15 @@ def page_transactions(request: Request):
             state["report_filter"] = f
             _clear_selection()
 
-        def _render_action_bar():
-            action_bar_container.clear()
+        def _render_action_bar(container: ui.element):
+            container.clear()
             selected = state["selected"]
             if not selected:
                 return
-            with action_bar_container:
-                with ui.element("div").classes("txn-action-bar").style(
-                    "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:100"
-                ):
-                    ui.label(f"{len(selected)} selected").style("font-weight:600")
-
+            with container:
+                _, count, actions = _table_selection_toolbar("Transaction selection", _clear_selection)
+                count.set_text(f"{len(selected)} selected")
+                with actions:
                     move_options: dict[str, str] = {"__unassigned__": "Unassigned"}
                     for g in groups:
                         move_options[g.id] = g.name
@@ -5793,21 +5881,14 @@ def page_transactions(request: Request):
                         options=move_options,
                         label="Assign to...",
                         on_change=lambda e: _do_move(e.value),
-                    ).props("dense outlined dark").style(
-                        "min-width:180px;color:white"
-                    ).classes("text-white")
+                    ).props("dense outlined").style("min-width:180px")
 
                     ui.button(
                         "Delete",
                         icon="delete_outline",
-                        on_click=lambda: _confirm_delete_selected(),
-                    ).props("flat no-caps size=sm color=red-4")
-
-                    ui.button(
-                        "Deselect",
-                        icon="close",
-                        on_click=lambda: _clear_selection(),
-                    ).props("flat no-caps size=sm color=white")
+                        color=None,
+                        on_click=_confirm_delete_selected,
+                    ).props('flat no-caps size=sm aria-label="Delete selected"').classes("selection-destructive")
 
         def _do_move(target_id: str):
             if not state["selected"]:
@@ -5866,7 +5947,6 @@ def page_transactions(request: Request):
             state["selected"] = set()
             state["selection_anchor"] = None
             _render_table()
-            _render_action_bar()
 
         def _open_create_report_dialog(preselected_line_ids: list[str] | None = None):
             with ui.dialog() as dlg, ui.card().style(
@@ -5979,7 +6059,6 @@ def page_transactions(request: Request):
 
         # ---- Table + action bar ----
         _render_table()
-        _render_action_bar()
 
 
 def _esc(s: str) -> str:
@@ -6048,10 +6127,10 @@ def page_matching(request: Request):
 
     with page:
 
-        all_receipts = svc.get_receipts()
         state: dict[str, Any] = {
             "selected_lid": initial_line_id or None,
             "selected_lids": {initial_line_id} if initial_line_id else set(),
+            "selection_anchor": initial_line_id or None,
             "filter": initial_filter,
             "sort_col": None,
             "sort_asc": True,
@@ -6094,8 +6173,7 @@ def page_matching(request: Request):
             _render_all()
 
         def _match_item_missing_receipt(item: MatchReviewItem) -> bool:
-            reason = item.transaction.match_reason.lower()
-            return item.receipt is None and "receipt missing" not in reason
+            return item.receipt is None and not item.transaction.receipt_missing
 
         # --- Search input ---
         match_search_container = ui.element("div")
@@ -6123,7 +6201,7 @@ def page_matching(request: Request):
         approval_updates: dict[str, list[Callable[[bool], None]]] = {}
 
         def _refresh_queue():
-            nonlocal queue, total, n_review, n_high, n_approved, n_unmatched, n_missing, all_receipts
+            nonlocal queue, total, n_review, n_high, n_approved, n_unmatched, n_missing
             fresh = svc.get_match_review_queue()
             if report_filter_id == "__uncategorized__":
                 queue = [q for q in fresh if not q.transaction.report_id]
@@ -6137,7 +6215,6 @@ def page_matching(request: Request):
             n_approved = sum(1 for q in queue if q.transaction.approved)
             n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
             n_missing = sum(1 for q in queue if _match_item_missing_receipt(q))
-            all_receipts = svc.get_receipts()
 
         def _match_queue_sig() -> tuple:
             return tuple(
@@ -6146,6 +6223,7 @@ def page_matching(request: Request):
                     q.transaction.match_status,
                     round(q.transaction.match_confidence, 4) if q.transaction.match_confidence else 0.0,
                     q.transaction.matched_receipt,
+                    q.transaction.receipt_unavailable,
                     q.transaction.expense_type,
                     q.transaction.rich_description,
                     q.transaction.approved,
@@ -6218,6 +6296,7 @@ def page_matching(request: Request):
         # --- Filter chips ---
         filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
 
+        selection_slot = ui.element("div").classes("w-full table-selection-slot")
         layout_container = ui.element("div").classes("data-table-scroll").props(
             'tabindex=0 role=region aria-label="Matches table"'
         )
@@ -6258,8 +6337,7 @@ def page_matching(request: Request):
                     "merchant": lambda q: q.transaction.merchant.lower(),
                     "date": lambda q: _parse_date_sort_key(q.transaction.date),
                     "amount": lambda q: _safe_amount_float(q.transaction.amount),
-                    "match": lambda q: q.review_score / 100 if q.review_score is not None
-                    else q.transaction.match_confidence,
+                    "match": lambda q: (q.transaction.match_confidence, q.review_score or 0),
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "description": lambda q: q.transaction.rich_description.lower(),
                     "receipt": lambda q: ((q.receipt.vendor or q.receipt.filename) if q.receipt else "").lower(),
@@ -6271,9 +6349,7 @@ def page_matching(request: Request):
 
         def _set_filter(f: str):
             state["filter"] = f
-            state["selected_lid"] = None
-            state["selected_lids"] = set()
-            _render_all()
+            _clear_match_selection()
 
         def _match_toggle_sort(col: str):
             if state["sort_col"] == col:
@@ -6284,16 +6360,29 @@ def page_matching(request: Request):
             _render_all()
 
         def _render_all():
+            items = _filtered_queue()
+            visible = {item.transaction.line_id for item in items}
+            selected = state["selected_lids"]
+            selected.intersection_update(visible)
+            if state["selection_anchor"] not in selected:
+                state["selection_anchor"] = None
+            if len(selected) != 1 or state["selected_lid"] not in selected:
+                state["selected_lid"] = None
             state["_queue_sig"] = _match_queue_sig()
             approval_updates.clear()
             _render_summary.refresh()
             _render_filter_chips()
+            selection_slot.clear()
+            if selected:
+                with selection_slot:
+                    _render_match_actions(len(selected))
             layout_container.clear()
-            _render_table()
+            _render_table(items)
             match_detail_slot.clear()
-            with match_detail_slot:
-                _render_detail()
-            show = bool(state.get("selected_lid")) or len(state.get("selected_lids", set())) > 1
+            show = bool(state["selected_lid"])
+            if show:
+                with match_detail_slot:
+                    _render_detail(state["selected_lid"])
             match_detail_rail.set_visibility(show)
 
         def _refresh_approval_state():
@@ -6322,15 +6411,8 @@ def page_matching(request: Request):
             ui.notify("Match rejected", type="warning")
 
         def _live_match_update():
-            old_sig = state.get("_queue_sig")
             _refresh_queue()
-            valid_lids = {q.transaction.line_id for q in queue}
-            state["selected_lids"] = state.get("selected_lids", set()) & valid_lids
-            if state.get("selected_lid") not in valid_lids:
-                state["selected_lid"] = next(iter(state["selected_lids"]), None)
-            new_sig = _match_queue_sig()
-            if old_sig != new_sig:
-                state["_queue_sig"] = new_sig
+            if state["_queue_sig"] != _match_queue_sig():
                 _render_all()
 
         def _render_filter_chips():
@@ -6358,49 +6440,41 @@ def page_matching(request: Request):
 
         def _select_item(lid: str, shift: bool = False, ctrl: bool = False):
             """Handle row click with optional multi-select modifiers."""
-            if shift and state.get("selected_lid"):
-                items = _filtered_queue()
-                lids = [it.transaction.line_id for it in items]
-                anchor = state["selected_lid"]
+            if shift:
+                lids = [it.transaction.line_id for it in _filtered_queue()]
+                anchor = state["selection_anchor"]
+                state["selected_lid"] = None
                 if anchor in lids and lid in lids:
-                    i_a, i_b = lids.index(anchor), lids.index(lid)
-                    lo, hi = min(i_a, i_b), max(i_a, i_b)
-                    state["selected_lids"] = set(lids[lo : hi + 1])
-                else:
-                    state["selected_lids"] = {lid}
-                    state["selected_lid"] = lid
-            elif ctrl:
-                if lid in state["selected_lids"]:
-                    state["selected_lids"].discard(lid)
-                    if state["selected_lid"] == lid:
-                        state["selected_lid"] = next(iter(state["selected_lids"]), None)
+                    lo, hi = sorted((lids.index(anchor), lids.index(lid)))
+                    state["selected_lids"].update(lids[lo : hi + 1])
                 else:
                     state["selected_lids"].add(lid)
-                    state["selected_lid"] = lid
+                    state["selection_anchor"] = lid
+            elif ctrl:
+                _toggle_item_checkbox(lid, lid not in state["selected_lids"])
+                return
             else:
                 state["selected_lid"] = lid
                 state["selected_lids"] = {lid}
+                state["selection_anchor"] = lid
             _render_all()
 
-        def _toggle_item_checkbox(lid: str, shift: bool = False, ctrl: bool = False):
+        def _toggle_item_checkbox(lid: str, checked: bool, *, shift: bool = False):
             if shift:
                 _select_item(lid, shift=True)
                 return
-            if ctrl:
-                _select_item(lid, ctrl=True)
-                return
-            if lid in state["selected_lids"]:
-                state["selected_lids"].discard(lid)
-                if state["selected_lid"] == lid:
-                    state["selected_lid"] = next(iter(state["selected_lids"]), None)
-            else:
+            state["selected_lid"] = None
+            if checked:
                 state["selected_lids"].add(lid)
-                state["selected_lid"] = lid
+                state["selection_anchor"] = lid
+            else:
+                state["selected_lids"].discard(lid)
             _render_all()
 
         def _clear_match_selection():
             state["selected_lid"] = None
             state["selected_lids"] = set()
+            state["selection_anchor"] = None
             _render_all()
 
         def _toggle_receipt_missing(lid: str, is_currently_missing: bool):
@@ -6414,16 +6488,12 @@ def page_matching(request: Request):
             _render_all()
 
         async def _rescan_matches(line_ids: list[str], action: str):
-            def started():
-                _was_matching[0] = True
-
             await _run_matching_job(
                 action, lambda ai, on_status: svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai),
                 "Rescan complete",
                 target=_activity_target(
                     "/matching", report_filter_id, line=line_ids[0] if len(line_ids) == 1 else "",
                 ),
-                on_started=started,
             )
 
         async def _do_rescan_selected():
@@ -6438,7 +6508,7 @@ def page_matching(request: Request):
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            if not report_filter_id:
+            if report_filter_id in ("", "__uncategorized__"):
                 ui.notify("Select a specific report first", type="warning")
                 return
             svc.assign_transactions_to_report(sel, None)
@@ -6492,52 +6562,44 @@ def page_matching(request: Request):
             _render_all()
 
 
-        def _render_table():
-            items = _filtered_queue()
+        def _render_match_actions(count: int):
+            _, count_label, actions = _table_selection_toolbar("Matching selection", _clear_match_selection)
+            count_label.set_text(f"{count} selected")
+            action_specs = [
+                ("Approve", "Approve selected", "check", _do_bulk_approve_selected, ""),
+                ("Unapprove", "Unapprove selected", "undo", _do_bulk_unapprove_selected, ""),
+                ("Rescan", "Rescan selected", "refresh", _do_rescan_selected, ""),
+                ("Reject", "Reject selected", "close", _do_bulk_reject_selected, "selection-destructive"),
+                ("Mark Missing", "Mark selected as receipt missing", "do_not_disturb", _do_bulk_mark_missing, ""),
+                ("Undo Missing", "Undo receipt missing", "undo", _do_bulk_unmark_missing, ""),
+            ]
+            if report_filter_id not in ("", "__uncategorized__"):
+                action_specs.append((
+                    "Remove from report", "Remove selected from report", "remove_circle_outline",
+                    _do_remove_from_report, "selection-destructive",
+                ))
+            with actions:
+                for text, label, icon, callback, css in action_specs:
+                    ui.button(text, icon=icon, color=None, on_click=callback).props(
+                        f'flat no-caps size=sm aria-label="{label}"'
+                    ).classes(css)
+
+        def _render_table(items: list[MatchReviewItem]):
             if not items:
                 layout_container.classes(remove="match-list")
                 with layout_container:
                     _empty_state("filter_list", "No items match this filter", "Try a different filter.")
                 return
 
-            _q = state.get("search", "").strip()
             filtered_count = len(items)
 
             with layout_container.classes("match-list"):
                 with ui.row().classes("match-list-toolbar items-center gap-x-3 gap-y-2 px-3 py-3"):
                     count_text = (
                         f"{filtered_count} of {total}"
-                        if _q else str(total)
+                        if filtered_count != total else str(total)
                     ) + f" match{'es' if total != 1 else ''}"
                     ui.label(count_text).classes("text-sm font-semibold text-slate-600")
-
-                    # Bulk action bar — visible when items are selected
-                    sel_count = len(state.get("selected_lids", set()))
-                    if sel_count:
-                        ui.element("div").style("flex:1")
-                        ui.label(f"{sel_count} selected").classes("text-xs font-semibold text-blue-600")
-                        ui.button(
-                            "Approve", icon="check", on_click=_do_bulk_approve_selected,
-                        ).props("no-caps outline size=xs dense color=positive").style("font-size:0.7rem")
-                        ui.button(
-                            "Unapprove", icon="undo", on_click=_do_bulk_unapprove_selected,
-                        ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
-                        ui.button(
-                            "Rescan", icon="refresh", on_click=_do_rescan_selected,
-                        ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
-                        ui.button(
-                            "Reject", icon="close", on_click=_do_bulk_reject_selected,
-                        ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
-                        ui.button(
-                            "Mark Missing", icon="do_not_disturb", on_click=_do_bulk_mark_missing,
-                        ).props("no-caps outline size=xs dense color=amber").style("font-size:0.7rem")
-                        ui.button(
-                            "Clear", icon="close",
-                            on_click=lambda: (
-                                state.update({"selected_lids": set(), "selected_lid": None}),
-                                _render_all(),
-                            ),
-                        ).props("no-caps flat size=xs dense").style("font-size:0.7rem;color:#94a3b8")
 
                 sc, sa = state["sort_col"], state["sort_asc"]
                 with ui.element("div").classes("match-grid").style(
@@ -6547,24 +6609,21 @@ def page_matching(request: Request):
                     "position:sticky;top:0;z-index:10;"
                 ):
                     # Select-all checkbox
-                    _all_lids = [it.transaction.line_id for it in items]
-                    _all_selected = bool(_all_lids) and all(lid in state.get("selected_lids", set()) for lid in _all_lids)
-                    _some_selected = bool(state.get("selected_lids", set()) & set(_all_lids)) and not _all_selected
+                    visible_lids = {it.transaction.line_id for it in items}
+                    selected = state["selected_lids"]
+                    all_value = True if visible_lids == selected else None if selected else False
 
-                    def _toggle_select_all(e, all_lids=_all_lids):
-                        if e.value:
-                            state["selected_lids"] = set(all_lids)
-                            state["selected_lid"] = all_lids[0] if all_lids else None
-                        else:
-                            state["selected_lids"] = set()
-                            state["selected_lid"] = None
+                    def _toggle_select_all(e):
+                        if not e.value:
+                            _clear_match_selection()
+                            return
+                        state["selected_lids"] = visible_lids
+                        state["selected_lid"] = state["selection_anchor"] = None
                         _render_all()
 
-                    _sa_cb = ui.checkbox("", value=_all_selected, on_change=_toggle_select_all).props(
-                        "dense size=xs"
+                    ui.checkbox(value=all_value, on_change=_toggle_select_all).props(
+                        'dense size=xs aria-label="Select all matches"'
                     ).style("margin:0;padding:0;min-height:0")
-                    if _some_selected:
-                        _sa_cb.props("indeterminate-value=true model-value=true")
 
                     ui.element("div")  # status dot column
                     for col_key, col_label in [
@@ -6612,21 +6671,20 @@ def page_matching(request: Request):
                         _row_cb = ui.checkbox("", value=is_active).props(
                             "dense size=xs"
                         ).style("margin:0;padding:0;min-height:0")
+                        _row_cb.on("click.stop")
                         _row_cb.on(
-                            "click.stop",
+                            "update:model-value",
                             lambda e, lid=t.line_id: _toggle_item_checkbox(
-                                lid,
-                                shift=e.args.get("shiftKey", False) if isinstance(e.args, dict) else False,
-                                ctrl=e.args.get("ctrlKey", False) or e.args.get("metaKey", False)
-                                if isinstance(e.args, dict) else False,
+                                lid, e.args[0], shift=e.args[1],
                             ),
-                            ["shiftKey", "ctrlKey", "metaKey"],
+                            js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
                         )
                         ui.html(
-                            f'<span class="match-status-cell" data-lineid="{_esc(t.line_id)}" '
-                            f'style="display:inline-flex;align-items:center;justify-content:center">'
-                            f'<span class="status-dot status-dot-{t.match_status}"></span>'
-                            f'</span>'
+                            _row_activity_html(
+                                t.line_id, "Evaluating match",
+                                f'<span class="status-dot status-dot-{t.match_status}"></span>',
+                                waits_for_receipts=not (t.approved or t.receipt_missing),
+                            )
                         )
 
                         with ui.element("div").style(
@@ -6664,7 +6722,7 @@ def page_matching(request: Request):
                         with ui.element("div").classes("match-receipt-cell"):
                             if item.receipt:
                                 _receipt_thumbnail(item.receipt)
-                                ui.html(_receipt_scan_status_html(item.receipt.analyzed))
+                                ui.html(_receipt_scan_status_html(item.receipt.analyzed, path=item.receipt.source_file))
                                 with ui.row().classes("items-center flex-nowrap gap-1 min-w-0 text-xs text-slate-500"):
                                     approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
                                     approved_icon.set_visibility(t.approved)
@@ -6674,8 +6732,7 @@ def page_matching(request: Request):
                                 ui.label("\u2014").classes("text-slate-300")
 
                         with ui.element("div").style("text-align:center"):
-                            is_missing = "receipt missing" in t.match_reason.lower()
-                            if is_missing:
+                            if t.receipt_missing:
                                 ui.icon("do_not_disturb").style(
                                     "font-size:1rem;color:#d97706"
                                 ).tooltip("Receipt marked missing")
@@ -6687,93 +6744,7 @@ def page_matching(request: Request):
             _refresh_queue()
             _render_all()
 
-        def _render_detail():
-            multi_sel = state.get("selected_lids", set())
-            if len(multi_sel) > 1:
-                with ui.element("div").classes("detail-panel"):
-                    with ui.element("div").classes("detail-panel-header"):
-                        ui.label(f"{len(multi_sel)} transactions selected").classes(
-                            "text-lg font-bold text-slate-800"
-                        )
-                        statuses = {}
-                        for q in queue:
-                            if q.transaction.line_id in multi_sel:
-                                s = q.transaction.match_status
-                                statuses[s] = statuses.get(s, 0) + 1
-                        with ui.row().classes("items-center gap-2 mt-2 flex-wrap"):
-                            for s, cnt in statuses.items():
-                                ui.html(_badge_html(s, None, label=f"{cnt} {s}"))
-
-                    with ui.element("div").classes("detail-panel-body"):
-                        ui.label("Bulk Actions").classes(
-                            "text-xs font-semibold text-slate-400 tracking-wider mb-3"
-                        )
-                        with ui.column().classes("gap-2 w-full"):
-                            ui.button(
-                                "Approve selected",
-                                icon="check",
-                                on_click=_do_bulk_approve_selected,
-                            ).props("no-caps outline size=sm color=positive").classes("action-btn w-full")
-
-                            ui.button(
-                                "Unapprove selected",
-                                icon="undo",
-                                on_click=_do_bulk_unapprove_selected,
-                            ).props("no-caps outline size=sm").classes("action-btn w-full")
-
-                            ui.button(
-                                "Rescan selected",
-                                icon="refresh",
-                                on_click=_do_rescan_selected,
-                            ).props("no-caps outline size=sm").classes("action-btn w-full")
-
-                            ui.button(
-                                "Reject selected",
-                                icon="close",
-                                on_click=_do_bulk_reject_selected,
-                            ).props("no-caps outline size=sm color=negative").classes("action-btn w-full")
-
-                            ui.button(
-                                "Mark selected as receipt missing",
-                                icon="do_not_disturb",
-                                on_click=_do_bulk_mark_missing,
-                            ).props("no-caps outline size=sm color=amber").classes("action-btn w-full")
-
-                            ui.button(
-                                "Undo receipt missing",
-                                icon="undo",
-                                on_click=_do_bulk_unmark_missing,
-                            ).props("no-caps outline size=sm").classes("action-btn w-full")
-
-                            if report_filter_id:
-                                ui.button(
-                                    "Remove selected from report",
-                                    icon="remove_circle_outline",
-                                    on_click=_do_remove_from_report,
-                                ).props("no-caps outline size=sm color=negative").classes("action-btn w-full")
-
-                    with ui.element("div").classes("detail-panel-actions"):
-                        ui.button(
-                            "Clear selection",
-                            icon="close",
-                            on_click=lambda: (
-                                state.update({"selected_lids": set(), "selected_lid": None}),
-                                _render_all(),
-                            ),
-                        ).props("no-caps flat size=sm").classes("text-slate-400")
-                return
-
-            selected_lid = state.get("selected_lid")
-            if not selected_lid:
-                with ui.element("div").classes("detail-panel"):
-                    with ui.element("div").style(
-                        "padding:60px 24px;text-align:center;color:#94a3b8;"
-                    ):
-                        ui.icon("touch_app").classes("text-4xl mb-3")
-                        ui.label("Select a transaction").classes("text-sm font-semibold text-slate-500 mb-1")
-                        ui.label("Click any row to see match details").classes("text-xs")
-                return
-
+        def _render_detail(selected_lid: str):
             item = None
             for q in queue:
                 if q.transaction.line_id == selected_lid:
@@ -6826,8 +6797,7 @@ def page_matching(request: Request):
                         with ui.row().classes("items-center gap-2 mb-3"):
                             ui.icon("description").classes("text-sm text-slate-400")
                             ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700")
-                            if r.analyzed:
-                                ui.html(_receipt_scan_status_html(True))
+                            ui.html(_receipt_scan_status_html(r.analyzed, path=r.source_file))
                         if r.total:
                             with ui.row().classes("items-center gap-2 mb-2"):
                                 ui.label(f"Receipt: {r.currency} {r.total}").classes("text-xs text-slate-500")
@@ -6863,8 +6833,7 @@ def page_matching(request: Request):
                                 ui.icon("picture_as_pdf").classes("text-2xl text-slate-400")
                                 ui.label(r.filename).classes("text-sm text-slate-500")
                     else:
-                        detail_is_missing = "receipt missing" in t.match_reason.lower()
-                        if detail_is_missing:
+                        if t.receipt_missing:
                             with ui.element("div").style(
                                 "height:100px;background:#fffbeb;border-radius:8px;"
                                 "border:2px dashed #fde68a;display:flex;flex-direction:column;"
@@ -6872,6 +6841,18 @@ def page_matching(request: Request):
                             ):
                                 ui.icon("do_not_disturb").classes("text-2xl text-amber-400")
                                 ui.label("Receipt Missing").classes("text-xs text-amber-600 font-medium")
+                        elif t.receipt_unavailable:
+                            with ui.column().classes("gap-1 rounded-lg p-3 w-full").style(
+                                "background:var(--bg-surface);border:1px solid var(--border-default)"
+                            ):
+                                with ui.row().classes("items-center gap-2 text-sm font-semibold"):
+                                    ui.icon("error", color="negative").props("aria-hidden=true")
+                                    ui.label("Previously matched receipt is unavailable")
+                                ui.link("Review unavailable receipts", _UNAVAILABLE_RECEIPTS_URL).classes("text-sm")
+                        elif item.alternatives:
+                            ui.label("No receipt assigned yet. Review the possible receipts below.").classes(
+                                "text-sm text-slate-500"
+                            )
                         else:
                             with ui.element("div").style(
                                 "height:100px;background:#fef2f2;border-radius:8px;"
@@ -6899,7 +6880,7 @@ def page_matching(request: Request):
                             _refresh_queue()
                             _render_all()
                         _open_manual_pick_dialog(
-                            lid, all_receipts, _on_picked,
+                            lid, svc.get_receipts(), _on_picked,
                             alternatives=item.alternatives, review_scores=t.review_receipt_scores,
                         )
 
@@ -6907,14 +6888,12 @@ def page_matching(request: Request):
                         await _rescan_matches([lid], "match this transaction")
 
                     def _remove_single_from_report(lid=lid):
-                        if not report_filter_id:
+                        if report_filter_id in ("", "__uncategorized__"):
                             ui.notify("Select a report first to remove items", type="warning")
                             return
                         svc.assign_transactions_to_report([lid], None)
                         ui.notify("Removed from report", type="positive")
                         ui.navigate.to(f"/matching?report={report_filter_id}")
-
-                    is_missing = "receipt missing" in t.match_reason.lower()
 
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         if item.receipt:
@@ -6949,13 +6928,13 @@ def page_matching(request: Request):
                                 'color=negative no-caps unelevated size=sm aria-pressed=true'
                             ).classes("action-btn").disable()
 
-                        if not item.receipt and not is_missing:
+                        if not item.receipt and not t.receipt_missing:
                             ui.button(
                                 "Receipt Missing",
                                 icon="do_not_disturb",
                                 on_click=lambda _, lid=lid: _toggle_receipt_missing(lid, False),
                             ).props("no-caps outline size=sm color=amber").classes("action-btn")
-                        elif is_missing:
+                        elif t.receipt_missing:
                             ui.button(
                                 "Undo Receipt Missing",
                                 icon="undo",
@@ -6972,7 +6951,7 @@ def page_matching(request: Request):
                             "no-caps outline size=sm"
                         ).classes("action-btn")
 
-                        if report_filter_id:
+                        if report_filter_id not in ("", "__uncategorized__"):
                             ui.button("Remove from report", icon="remove_circle_outline", on_click=_remove_single_from_report).props(
                                 "no-caps outline size=sm color=negative"
                             ).classes("action-btn")
@@ -7007,42 +6986,28 @@ def page_matching(request: Request):
                 for i, q in enumerate(items):
                     if q.transaction.line_id == selected_lid and i + 1 < len(items):
                         nid = items[i + 1].transaction.line_id
-                        state["selected_lid"] = nid
-                        state["selected_lids"] = {nid}
-                        _render_all()
+                        _select_item(nid)
                         break
             elif e.key.arrow_up or key == "k":
                 items = _filtered_queue()
                 for i, q in enumerate(items):
                     if q.transaction.line_id == selected_lid and i > 0:
                         nid = items[i - 1].transaction.line_id
-                        state["selected_lid"] = nid
-                        state["selected_lids"] = {nid}
-                        _render_all()
+                        _select_item(nid)
                         break
 
         ui.keyboard(on_key=_on_key)
-
-        _was_matching = [_is_task_running("Matching") or _is_task_running("Scan & Match")]
-
-        def _check_matching_done():
-            is_matching = _is_task_running("Matching") or _is_task_running("Scan & Match")
-            if _was_matching[0] and not is_matching:
-                _was_matching[0] = False
-                _refresh_queue()
-                _render_all()
-            elif is_matching:
-                _was_matching[0] = True
-
-        ui.timer(2.0, _check_matching_done)
 
 
 def _open_manual_pick_dialog(
     line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
     review_scores: dict[str, int] | None = None,
 ):
-    suggested_paths = {receipt.source_file for receipt in alternatives or []}
-    ordered = list(alternatives or []) + [receipt for receipt in receipts if receipt.source_file not in suggested_paths]
+    suggested = [receipt for receipt in alternatives or [] if receipt.available]
+    suggested_paths = {receipt.source_file for receipt in suggested}
+    ordered = suggested + [
+        receipt for receipt in receipts if receipt.available and receipt.source_file not in suggested_paths
+    ]
 
     def _assign_receipt(receipt_path: str) -> None:
         try:
@@ -7060,6 +7025,9 @@ def _open_manual_pick_dialog(
             ui.button(icon="close", on_click=dlg.close).props("flat round")
 
         with ui.scroll_area().classes("w-full flex-grow p-6"):
+            if not ordered:
+                ui.label("No available receipts to assign.").classes("text-sm text-slate-500")
+                ui.link("Open Documents", "/documents").classes("text-sm")
             if suggested_paths:
                 ui.label("Possible receipts are shown first. Nothing is attached until you choose a receipt.").classes(
                     "text-sm text-slate-600 mb-4"
@@ -7074,7 +7042,7 @@ def _open_manual_pick_dialog(
                     ):
                         if r.source_file in suggested_paths:
                             score = (review_scores or {}).get(r.source_file)
-                            ui.label(f"{score}% review score" if score is not None else "Possible match").classes(
+                            ui.label(f"Candidate score: {score}/100" if score is not None else "Possible match").classes(
                                 "text-xs font-semibold text-amber-700"
                             )
                         if r.is_image and Path(r.source_file).is_file():

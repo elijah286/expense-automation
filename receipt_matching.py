@@ -21,6 +21,7 @@ from matching.payments import payment_is_reserved, separate_card_payments
 from matching.pipeline import (
     DEFAULT_AMOUNT_TOLERANCE,
     DEFAULT_DATE_WINDOW_DAYS,
+    MAX_PHOTO_DAYS_AFTER,
     ReceiptMatchEvidence,
     amounts_indistinguishable,
     charge_printed_in_receipt,
@@ -157,6 +158,8 @@ class _Candidate:
         amount_score = max(0.0, 1.0 - charge / DEFAULT_AMOUNT_TOLERANCE) if charge is not None else 0.0
         gap = evidence.date_gap
         date_score = max(0, _AI_DATE_WINDOW_DAYS + 1 - gap) / (_AI_DATE_WINDOW_DAYS + 1) if gap is not None else 0.0
+        if evidence.photo_days_after is not None:
+            date_score = 0.25 * (MAX_PHOTO_DAYS_AFTER + 1 - evidence.photo_days_after) / (MAX_PHOTO_DAYS_AFTER + 1)
         return 0.42 * seller + 0.33 * amount_score + 0.20 * date_score + 0.05 * self.place_agrees
 
     @property
@@ -321,7 +324,9 @@ def _shortlist(
         place_agrees = same_merchant_place(line.get("merchant_location"), analysis.get("merchant_location"))
         # Retain close amounts with either a nearby date or a merchant match for review.
         close_amount = delta is not None and delta <= DEFAULT_AMOUNT_TOLERANCE
-        if (close_amount and (nearby_date or evidence.merchant_matches or (similar and gap is None))) or (
+        if (evidence.exact_amount and evidence.photo_days_after is not None) or (
+            close_amount and (nearby_date or evidence.merchant_matches or (similar and gap is None))
+        ) or (
             delta is None and (evidence.merchant_matches or similar) and (nearby_date or (gap is None and place_agrees))
         ) or (
             _can_reread(evidence, similarity) if include_local_checks else _can_recover_charge(evidence)
@@ -339,7 +344,10 @@ def _shortlist(
 
 def _rank_shortlist(candidates: list[_Candidate], *, local: bool) -> list[_Candidate]:
     if not local:
-        return sorted(candidates, key=lambda candidate: candidate.rank)
+        return sorted(candidates, key=lambda c: (
+            c.rank, c.evidence.photo_days_after if c.evidence.photo_days_after is not None else MAX_PHOTO_DAYS_AFTER + 1,
+            not c.place_agrees,
+        ))
     # Fuzzy evidence only orders candidates that have not already passed the strict gate.
     return sorted(candidates, key=lambda c: (c.rank, c.path) if c.can_link else (
         (True, False, -c.review_score, 0.0), c.path,
@@ -406,7 +414,7 @@ def _reread_candidate(
     key = (candidate.path, region)
     if key not in cache:
         log("Qwen: re-reading a possible receipt on this device.")
-        cache[key] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text, region=region)
+        cache[key] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text, region=region, on_status=log)
     reread = cache[key]
     if candidate.evidence.date_gap is not None and reread.get("receipt_date"):
         saved_date = candidate.analysis.get("receipt_date") or candidate.analysis.get("transaction_date")
@@ -443,6 +451,7 @@ def _reread_candidate(
 
 def _candidate_details(candidate: _Candidate, *, can_attach: bool) -> dict[str, Any]:
     analysis = candidate.analysis
+    photo_days_after = candidate.evidence.photo_days_after
     fields = (
         "vendor", "receipt_date", "currency", "matched_amount", "total_amount",
         "subtotal", "tip_amount", "pre_tip_amount", "card_charged_amount", "card_charged_currency",
@@ -461,6 +470,7 @@ def _candidate_details(candidate: _Candidate, *, can_attach: bool) -> dict[str, 
     return {
         **details,
         "date_gap_days": candidate.evidence.date_gap,
+        **({"photo_taken_days_after_transaction": photo_days_after} if photo_days_after is not None else {}),
         "amount_difference": candidate.evidence.amount_delta,
         "merchant_agrees": candidate.evidence.merchant_matches,
         **({"merchant_spelling_similarity": round(candidate.seller_similarity, 2)} if candidate.seller_similarity else {}),
@@ -492,7 +502,10 @@ def _unverified_reason(candidate: _Candidate, *, check_original: bool) -> str:
         missing.append("a charge without conflicting card amounts")
     elif not evidence.exact_amount:
         missing.append("a matching stated charge in the transaction currency")
-    return f"The strongest candidate still needs {', '.join(missing)}."
+    reason = f"The strongest candidate still needs {', '.join(missing)}."
+    if evidence.photo_days_after is not None:
+        reason += " The photo taken date is a timing clue, not a confirmed purchase date."
+    return reason
 
 
 def _linked_result(
@@ -692,6 +705,7 @@ def match_one_expense_line_to_receipts(
         "Trust these checks: merchant_agrees includes known billing aliases and descriptor prefixes, "
         "and the amount check includes an explicitly charged card amount or split component. "
         "Use merchant spelling and place agreement as supporting evidence. Missing fields are unknown. "
+        "A photo taken date is only a weak timing clue for review. It is not the receipt's purchase date. "
         "A pre-tip amount is not a final charge. "
     )
     if any(candidate.printed_header for candidate in candidates.values()):

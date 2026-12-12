@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from matching.location import merchant_place
 from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
 
 MAX_DESCRIPTION_LENGTH = 299
@@ -33,8 +34,10 @@ _DESCRIPTION_INSTRUCTIONS = (
     "Name the purchase, not the receipt. For lodging, include nights if stated or calculable from "
     "clear stay dates. For meals, use printed quantities, not a guessed number of diners; a meal "
     "at 18:00-21:59 local time can be dinner. Use trip timing and route only when printed. "
-    "When helpful, include the city or county of purchase or service once, not the billing address. "
+    "When helpful, include the printed city or county and named venue or terminal once, not the billing address. "
+    "A venue describes where the purchase happened, not what was bought. "
     "Examples: '2-night stay at Marriott in Munich', 'Dinner with 3 entrees in Munich', "
+    "'Bottled water at Cleveland Hopkins International Airport', "
     "'Evening ride from the airport to the hotel'. Omit dates, prices, totals, personal details "
     "and invented locations or business purposes. If nothing useful can be added, return null."
 )
@@ -87,6 +90,7 @@ def suggest_receipt_details(
     }
     details = receipt or {}
     facts = purchase_facts(details.get("purchase_facts"))
+    place = merchant_place(details.get("merchant_location"))
     items = details.get("line_items")
     components = [
         {key: str(item[key])[:200] for key in ("description", "amount", "currency") if item.get(key) is not None}
@@ -100,7 +104,7 @@ def suggest_receipt_details(
             picture = candidate
         else:
             on_warning("The matched receipt file is unavailable; using the other available details.")
-    has_receipt_evidence = bool(picture or facts or components)
+    has_receipt_evidence = bool(picture or facts or components or place.get("venue") or place.get("city"))
     rich = ai.generate_rich_descriptions and has_receipt_evidence
     if rich:
         properties["description"] = {"type": ["string", "null"]}
@@ -118,6 +122,7 @@ def suggest_receipt_details(
             ) if line.get(key)
         },
         "receipt_merchant": str(details.get("vendor") or "")[:160],
+        **({"printed_merchant_place": place} if place else {}),
         "purchase_facts": facts,
         "payable_components": components,
         "receipt_currency": str(details.get("currency") or ""),
