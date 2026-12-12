@@ -82,9 +82,10 @@ are included; unsubmitted local drafts are not.
   details, and open receipt images (with zoom) or full, multi-page PDFs.
 - History remains unchanged if you edit, restore, or delete active reports or
   original receipts. Restoring and re-submitting a report creates another snapshot.
-- The existing five-day restore window in Settings still applies to **active**
-  data cleanup, not History. **Keep receipt documents** keeps originals available
-  for reuse; History always keeps its own copies.
+- Archived receipts stay out of **Documents**, scans, and matching after cleanup.
+  To reuse one, re-import it with **Documents → Add Files**, or **Restore** the
+  report in Settings within five days. Select **Keep receipt documents** when
+  archiving to leave originals available. History always keeps its own copies.
 - Reports still in the old restore window are recovered automatically before
   cleanup. Previously purged reports cannot be recovered; missing receipts in
   recovered reports are flagged explicitly.
@@ -299,6 +300,11 @@ affected rows without rebuilding the list or resetting its scroll position.
 The **Scanned** column shows a green check for receipts with saved scan results.
 Click its header to sort scanned and unscanned receipts.
 
+Pinch or use Ctrl/Command + scroll to zoom an image or PDF preview in the
+Documents right rail. Drag or scroll with two fingers to pan the zoomed receipt.
+Double-click or choose **Fit receipt** to reset. Use the expand button if you
+want the full-screen viewer instead.
+
 Use **Clear Scan Data** in **Documents** to reset extracted details and edits for
 all receipts, regardless of search or report filters. After you confirm, the
 receipt files, transaction matches, and report assignments stay in place.
@@ -311,10 +317,18 @@ Use **Assign to...** to put the selected transactions into an existing or new
 report. The top **Report** dropdown shows new reports and updated transaction
 counts without leaving the page.
 
-In **Documents**, the table header checkbox selects all receipts in the current
-view, including when a search or report filter is active. Click it again or use
-**Clear selection** to deselect them. On narrow windows, scroll the receipt list
-sideways to see more columns; the headers and rows scroll together.
+In **Documents**, click a receipt to open its preview, or use its checkbox to
+select it without opening the preview. Shift-click a receipt or checkbox to
+select the range from the last selected receipt in the current view without
+losing your other selections. The table header checkbox selects all receipts
+in the current view, including when a search or report filter is active. Use
+the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
+On narrow windows, scroll the receipt list sideways to see more columns; the
+headers and rows scroll together.
+
+The **Documents** and **Matching** side panels keep their title and close button
+visible while you scroll through details and actions. Use **Widen panel** in
+Matching for more room; the panel stays within the window on narrow screens.
 
 In the Matching receipt panel, outlined **Accept** and **Reject** buttons are actions,
 not selected states. Accepting changes the button to **Accepted** and updates approval

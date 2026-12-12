@@ -6,8 +6,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from expense_lines_cache import (
+    load_analyses_snapshot,
     load_expense_lines_cache,
     load_pending_deletions,
+    load_receipt_line_matches,
     save_analyses_snapshot,
     save_approved_matches,
     save_expense_lines_cache,
@@ -17,8 +19,12 @@ from expense_lines_cache import (
 )
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
+from receipt_ai import ReceiptAIConfig
 from web.manual_expenses import ManualExpenseStore
 from web.service import ExpenseService
+
+
+LOCAL_AI = ReceiptAIConfig("", "", mode="local")
 
 
 class ReportHistoryTests(unittest.TestCase):
@@ -44,6 +50,7 @@ class ReportHistoryTests(unittest.TestCase):
             },
         })
         save_approved_matches(self.root, {"one": {"source_file": str(self.receipt)}})
+        atomic_write_json(self.root / "state.json", {"receipt_paths": [str(self.receipt), str(self.pdf)]})
         self.svc.assign_receipts_to_report([str(self.pdf)], self.report.id)
         save_analyses_snapshot(self.root, [{
             "source_file": str(self.receipt), "vendor": "Hotel One", "total_amount": "89.40",
@@ -61,6 +68,7 @@ class ReportHistoryTests(unittest.TestCase):
         save_pending_deletions(self.root, pending)
 
     def test_snapshot_survives_original_edits_purge_and_restart(self):
+        self.assertCountEqual([doc.source_file for doc in self.svc.get_receipts()], [str(self.receipt), str(self.pdf)])
         result = self.svc.mark_report_submitted(self.report.id)
         snapshot = self.svc.history.get(result["history_id"])
         self.assertEqual(snapshot["report_name"], "Conference")
@@ -69,13 +77,15 @@ class ReportHistoryTests(unittest.TestCase):
         self.assertEqual(len(snapshot["receipts"]), 2)
         self.assertEqual(load_expense_lines_cache(self.root)[0], [])
         self.assertEqual(self.svc.get_expense_report_groups(), [])
+        self.assertEqual(self.svc.get_receipts(), [])
         self.receipt.write_bytes(b"replaced image")
         self.expire()
         self.assertEqual(len(self.svc.purge_expired()), 1)
         self.assertFalse(self.receipt.exists())
         self.assertTrue(self.pdf.exists())  # Direct assignments are not deleted by legacy cleanup.
-        self.pdf.unlink()
         restarted = ExpenseService(self.root)
+        self.assertEqual(restarted.get_receipts(), [])
+        self.assertEqual(restarted.get_unavailable_receipt_files(), [])
         self.assertEqual(restarted.history.list(), [snapshot])
         files = {
             r["filename"]: restarted.history.receipt_path(snapshot["id"], r["id"]).read_bytes()
@@ -85,9 +95,11 @@ class ReportHistoryTests(unittest.TestCase):
         self.assertEqual(files["receipt.pdf"], b"original PDF bytes")
 
     def test_restore_and_resubmit_preserve_separate_immutable_snapshots(self):
-        first = self.svc.mark_report_submitted(self.report.id, keep_documents=True)["history_id"]
+        first = self.svc.mark_report_submitted(self.report.id)["history_id"]
         before = self.svc.history.get(first)
+        self.assertEqual(self.svc.get_receipts(), [])
         self.assertEqual(self.svc.restore_report(self.report.id)["restored_lines"], 1)
+        self.assertCountEqual([doc.source_file for doc in self.svc.get_receipts()], [str(self.receipt), str(self.pdf)])
         self.svc.rename_expense_report_group(self.report.id, "Changed name")
         self.receipt.write_bytes(b"updated receipt")
         second = self.svc.mark_report_submitted(self.report.id, keep_documents=True)["history_id"]
@@ -99,7 +111,133 @@ class ReportHistoryTests(unittest.TestCase):
         self.assertEqual(len(self.svc.history.list()), 2)
         self.expire()
         self.svc.purge_expired()
-        self.assertTrue(self.receipt.exists())
+        self.assertCountEqual(
+            [doc.source_file for doc in ExpenseService(self.root).get_receipts()],
+            [str(self.receipt), str(self.pdf)],
+        )
+
+    def test_legacy_keep_choice_survives_purge_without_editing_history(self):
+        history_id = self.svc.history.create({
+            "report_id": self.report.id, "submitted_at": "2000-01-01",
+            "receipts": [{"source_file": str(self.receipt)}, {"source_file": str(self.pdf)}],
+        })
+        before = self.svc.history.get(history_id)
+        soft_delete_report(self.root, self.report.id, keep_documents=True, history_id=history_id)
+        self.expire()
+        self.svc.purge_expired()
+
+        restarted = ExpenseService(self.root)
+        self.assertEqual(restarted.history.get(history_id), before)
+        self.assertCountEqual([doc.source_file for doc in restarted.get_receipts()], [str(self.receipt), str(self.pdf)])
+        group = restarted.create_expense_report_group("Another report")
+        restarted.assign_receipts_to_report([str(self.pdf)], group.id)
+        restarted.mark_report_submitted(group.id)
+        self.assertEqual([doc.source_file for doc in restarted.get_receipts()], [str(self.receipt)])
+
+    def test_old_archive_is_excluded_from_scan_inputs_and_clear_scan_data(self):
+        archived_scan = self.root / "archive-only.png"
+        archived_scan.touch()
+        older_id = self.svc.history.create({
+            "report_id": "older-report", "submitted_at": "2026-01-01",
+            "receipts": [{"source_file": str(self.pdf)}, {"source_file": str(archived_scan)}],
+        })
+        archive_copy = str(self.svc.history.receipt_path(older_id, "0"))
+        active, = load_analyses_snapshot(self.root)
+        save_analyses_snapshot(self.root, [active, {"source_file": str(archived_scan)}, {"source_file": archive_copy}])
+
+        self.assertEqual([doc.source_file for doc in self.svc.get_receipts()], [str(self.receipt)])
+        with patch.object(self.svc, "_scan_receipt_files") as scan:
+            self.assertEqual(self.svc.analyze_receipts(ai=LOCAL_AI)["analyzed"], 0)
+            error = self.svc.rescan_receipts([str(self.pdf), archive_copy], ai=LOCAL_AI)
+            self.assertIn("archived receipt", error["error"])
+            scan.assert_not_called()
+        self.assertTrue(self.svc.clear_receipt_analyses())
+        state = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn(str(archived_scan), state["receipt_paths"])
+        self.assertNotIn(archive_copy, state["receipt_paths"])
+        self.assertEqual([doc.source_file for doc in ExpenseService(self.root).get_receipts()], [str(self.receipt)])
+
+    def test_scan_completed_after_archive_does_not_repopulate_cache(self):
+        def finish_scan(paths, _ai, _log, *, on_each, **_kwargs):
+            self.assertEqual(paths, [str(self.pdf)])
+            self.svc.mark_report_submitted(self.report.id)
+            self.expire()
+            self.svc.purge_expired()
+            result = {"source_file": str(self.pdf)}
+            on_each(result)
+            return [result]
+
+        with patch.object(self.svc, "_scan_receipt_files", side_effect=finish_scan):
+            self.assertEqual(self.svc.analyze_receipts(ai=LOCAL_AI), {"analyzed": 0})
+        self.assertEqual(load_analyses_snapshot(self.root), [])
+        self.assertEqual(self.svc.get_receipts(), [])
+
+    def test_archived_links_are_not_repaired_approved_or_matched_again(self):
+        self.svc.mark_report_submitted(self.report.id)
+        self.expire()
+        self.svc.purge_expired()
+        fresh_dir = self.root / "new"
+        fresh_dir.mkdir()
+        fresh = fresh_dir / self.receipt.name
+        fresh.touch()
+        evidence = {"vendor": "Hotel One", "receipt_date": "2026-10-12", "total_amount": "89.40", "currency": "USD"}
+        save_analyses_snapshot(self.root, [
+            {**evidence, "source_file": str(self.pdf)}, {**evidence, "source_file": str(fresh)},
+        ])
+        save_expense_lines_cache(self.root, [{
+            "line_id": "stale", "merchant_name": "Hotel One", "transaction_date": "2026-10-12",
+            "amount": "89.40", "currency": "USD",
+        }, {"line_id": "review", "merchant_name": "Other merchant", "amount": "42", "currency": "USD"}])
+        group = self.svc.create_expense_report_group("New report")
+        self.svc.assign_transactions_to_report(["stale"], group.id)
+        save_receipt_line_matches(self.root, {
+            "stale": {"best_receipt": self.receipt.as_uri(), "confidence": 0.99, "reason": "exact"},
+            "review": {"review_receipts": [str(self.pdf), str(fresh)],
+                       "review_receipt_scores": {str(self.pdf): 50, str(fresh): 33}},
+        })
+        save_approved_matches(self.root, {"stale": {"source_file": str(self.pdf), "approved": True}})
+
+        self.assertEqual(load_receipt_line_matches(self.root)["stale"]["best_receipt"], self.receipt.as_uri())
+        stale, review = self.svc.get_transactions()
+        self.assertFalse(stale.matched_receipt)
+        self.assertFalse(stale.approved)
+        self.assertEqual(review.review_receipt_scores, {str(fresh): 33})
+        self.assertEqual(self.svc.approve_matches(["stale"]), 0)
+        self.assertEqual(self.svc.approve_all_high_confidence(), 0)
+        self.assertFalse(self.svc.get_report_readiness(group.id).submittable)
+        atomic_write_json(self.svc._settings_path(), {"legacy_url": "https://oracle.example.test", "approver": "Demo"})
+        with patch("browser.submitter.ReportSubmitter") as submitter:
+            with self.assertRaisesRegex(RuntimeError, "no transactions ready"):
+                self.svc.run_submission(group.id)
+            submitter.assert_not_called()
+        self.assertIn("no transactions ready", self.svc.prepare_report_for_submission(group.id)["error"])
+
+        outcome = self.svc.run_full_matching_pipeline(ai=LOCAL_AI)
+        self.assertEqual(outcome["deterministic_updated"], 1)
+        self.assertEqual(load_receipt_line_matches(self.root)["stale"]["best_receipt"], str(fresh))
+
+    def test_explicit_reimport_does_not_reuse_a_purged_archived_path(self):
+        source = self.svc.import_uploaded_content("hotel.png", b"original hotel receipt")
+        self.svc.set_manual_match("one", source)
+        history_id = self.svc.mark_report_submitted(self.report.id)["history_id"]
+        self.expire()
+        self.svc.purge_expired()
+        self.assertFalse(Path(source).exists())
+        self.assertEqual([doc.source_file for doc in self.svc.get_receipts()], [str(self.receipt)])
+
+        readded = self.svc.import_uploaded_content("hotel.png", b"explicit upload")
+        external = self.root / "hotel.png"
+        external.write_bytes(b"explicit file import")
+        self.assertEqual(self.svc.import_receipt_files([str(external)]), 1)
+        paths = {doc.source_file for doc in ExpenseService(self.root).get_receipts()}
+        self.assertNotIn(source, paths)
+        self.assertIn(readded, paths)
+        self.assertEqual(
+            {Path(path).read_bytes() for path in paths - {str(self.receipt)}},
+            {b"explicit upload", b"explicit file import"},
+        )
+        archived = next(r for r in self.svc.history.get(history_id)["receipts"] if r["filename"] == "hotel.png")
+        self.assertEqual(self.svc.history.receipt_path(history_id, archived["id"]).read_bytes(), b"original hotel receipt")
 
     def test_missing_receipt_aborts_before_hiding_report(self):
         self.receipt.unlink()

@@ -108,6 +108,8 @@ for i in range(int(sys.argv[3])):
     vendor = "Cafe" if i < 3 else "Hotel"
     analyses.append({"source_file": str(path), "vendor": f"{vendor} {i:03d}",
                      "total_amount": "12.50", "currency": "USD", "confidence": 0.99})
+if analyses and (rotation := int(sys.argv[8])):
+    analyses[0]["display_rotation_quarter_turns"] = rotation
 save_analyses_snapshot(root, analyses)
 if sys.argv[6] == "linked":
     save_expense_lines_cache(root, [{"line_id": "matched"}, {"line_id": "used"}])
@@ -147,7 +149,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     @contextmanager
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
-        include_linked=False, include_unscanned=False,
+        include_linked=False, include_unscanned=False, first_receipt_rotation=0,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -161,6 +163,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         "missing" if missing_originals else "available",
                         "linked" if include_linked else "unlinked",
                         "mixed" if include_unscanned else "scanned",
+                        str(first_receipt_rotation),
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -286,6 +289,121 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 with Image.open(BytesIO(full_size.body())) as original:
                     self.assertGreater(max(original.size), 256)
 
+    def test_right_rail_image_zooms_and_pans_in_place(self):
+        with self._documents_page(count=2, first_receipt_rotation=1) as page:
+            page.get_by_text("Cafe 000", exact=True).click()
+            drawer = page.locator(".detail-side-drawer")
+            image = drawer.locator("img")
+            expect(image).to_have_js_property("naturalWidth", 2400)
+            viewport = drawer.locator(".receipt-preview-viewport")
+            viewport.hover()
+            frame = viewport.bounding_box()
+            fit = image.bounding_box()
+            self.assertAlmostEqual(fit["width"] / fit["height"], 1.5, delta=0.02)
+            self.assertLessEqual(fit["width"], frame["width"] + 1)
+            self.assertLessEqual(fit["height"], frame["height"] + 1)
+
+            x = frame["x"] + frame["width"] / 2 - 36
+            y = frame["y"] + frame["height"] / 2
+
+            def wheel(dx, dy, zoom=False):
+                    return viewport.evaluate("""(node, [x, y, dx, dy, zoom]) => !node.dispatchEvent(
+                        new WheelEvent("wheel", {clientX: x, clientY: y, deltaX: dx, deltaY: dy,
+                            ctrlKey: zoom, bubbles: true, cancelable: true})
+                    )""", [x, y, dx, dy, zoom])
+
+            self.assertFalse(wheel(0, 40), "At fit, scrolling should reach the rail")
+            self.assertTrue(wheel(0, -120, zoom=True))
+            zoomed = image.bounding_box()
+            self.assertGreater(zoomed["width"], fit["width"] * 1.5)
+            self.assertAlmostEqual(
+                    (x - zoomed["x"]) / zoomed["width"], (x - fit["x"]) / fit["width"], delta=0.01,
+            )
+
+            self.assertTrue(wheel(32, 18))
+            panned = image.bounding_box()
+            self.assertAlmostEqual(panned["x"], zoomed["x"] - 32, delta=1)
+            self.assertAlmostEqual(panned["y"], zoomed["y"] - 18, delta=1)
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 24, y + 16, steps=4)
+            page.mouse.up()
+            dragged = image.bounding_box()
+            self.assertAlmostEqual(dragged["x"], panned["x"] + 24, delta=1)
+            self.assertAlmostEqual(dragged["y"], panned["y"] + 16, delta=1)
+
+            self.assertTrue(wheel(2000, 2000))
+            edge = image.bounding_box()
+            self.assertAlmostEqual(edge["x"] + edge["width"], frame["x"] + frame["width"], delta=1)
+            self.assertAlmostEqual(edge["y"] + edge["height"], frame["y"] + frame["height"], delta=1)
+            self.assertFalse(wheel(0, 40), "The rail should scroll once the image reaches its edge")
+            page.mouse.dblclick(x, y)
+            self.assertAlmostEqual(image.bounding_box()["width"], fit["width"], delta=1)
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 000")
+
+    def test_right_rail_pdf_handles_webkit_pinch_and_keeps_full_viewer_available(self):
+        with self._documents_page(count=2) as page:
+            page.get_by_text("Cafe 001", exact=True).click()
+            drawer = page.locator(".detail-side-drawer")
+            viewport = drawer.locator(".receipt-preview-viewport")
+            image = viewport.locator("img")
+            expect(image).to_have_js_property("naturalWidth", 1200)
+            viewport.hover()
+            fit = image.bounding_box()
+            self.assertTrue(viewport.evaluate("""node => [
+                    ["gesturestart", 1], ["gesturechange", 2.4], ["gestureend", 2.4]
+            ].every(([type, scale]) => !node.dispatchEvent(
+                    Object.assign(new Event(type, {bubbles: true, cancelable: true}), {scale})
+            ))"""))
+            self.assertAlmostEqual(image.bounding_box()["height"] / fit["height"], 2.4, delta=0.02)
+            expect(page.get_by_role("dialog")).to_have_count(0)
+
+            drawer.get_by_role("button", name="Fit receipt", exact=True).press("Enter")
+            self.assertAlmostEqual(image.bounding_box()["height"], fit["height"], delta=1)
+            drawer.get_by_role("button", name="Zoom in", exact=True).press("Enter")
+            self.assertGreater(image.bounding_box()["height"], fit["height"])
+            drawer.get_by_role("button", name="Open full receipt viewer", exact=True).click()
+            expect(page.get_by_role("dialog")).to_be_visible()
+
+    def test_right_rail_touchscreen_pinches_and_pans(self):
+        if self.browser_name != "chromium":
+            self.skipTest("Touch input in this test uses Chromium's input protocol")
+        with self._documents_page(count=1) as page:
+            page.get_by_text("Cafe 000", exact=True).click()
+            viewport = page.locator(".detail-side-drawer .receipt-preview-viewport")
+            image = viewport.locator("img")
+            expect(image).to_have_js_property("naturalWidth", 2400)
+            viewport.hover()
+            frame = viewport.bounding_box()
+            fit = image.bounding_box()
+            x = frame["x"] + frame["width"] / 2
+            y = frame["y"] + frame["height"] / 2
+            device = page.context.new_cdp_session(page)
+            device.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 2})
+
+            def touch(kind, *points):
+                    device.send("Input.dispatchTouchEvent", {
+                        "type": kind,
+                        "touchPoints": [{"x": px, "y": py, "id": i} for i, (px, py) in enumerate(points)],
+                    })
+
+            # The zoomed portrait must overflow the wider rail on both axes.
+            pinch_radius = 120
+            pan_dx, pan_dy = 16, 20
+            touch("touchStart", (x - 24, y), (x + 24, y))
+            touch("touchMove", (x - pinch_radius, y), (x + pinch_radius, y))
+            zoomed = image.bounding_box()
+            self.assertGreater(zoomed["height"], fit["height"] * 2)
+            self.assertLessEqual(zoomed["x"] + pan_dx, frame["x"])
+            self.assertLessEqual(zoomed["y"] + pan_dy, frame["y"])
+            touch("touchMove", (x - pinch_radius + pan_dx, y + pan_dy), (x + pinch_radius + pan_dx, y + pan_dy))
+            touch("touchEnd")
+            panned = image.bounding_box()
+            self.assertAlmostEqual(panned["x"], zoomed["x"] + pan_dx, delta=2)
+            self.assertAlmostEqual(panned["y"], zoomed["y"] + pan_dy, delta=2)
+            expect(page.get_by_role("dialog")).to_have_count(0)
+
     def test_slow_scan_refresh_keeps_scrolling_selection_and_focus_responsive(self):
         with self._documents_page(scan_mode="openai") as page:
             rows = page.locator(".receipt-card")
@@ -322,29 +440,106 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(vendor).to_be_focused()
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
 
+    def _assert_full_width_detail_rail(self, page):
+        rail = page.locator(".detail-side-drawer")
+        expect(rail).to_be_in_viewport(ratio=0.99)
+        rail_bounds = rail.bounding_box()
+        panel_bounds = rail.locator(".detail-panel").bounding_box()
+        scroller = rail.locator(".detail-rail-scroll")
+        self.assertAlmostEqual(scroller.bounding_box()["width"], rail_bounds["width"], delta=1)
+        self.assertAlmostEqual(panel_bounds["x"], rail_bounds["x"], delta=1)
+        self.assertAlmostEqual(panel_bounds["width"], scroller.evaluate("element => element.clientWidth"), delta=1)
+        return rail
+
+    def test_document_detail_rail_aligns_sections_and_keeps_close_in_view(self):
+        with self._documents_page(count=3) as page:
+            page.set_viewport_size({"width": 1440, "height": 480})
+            page.get_by_text("Cafe 000", exact=True).click()
+            rail = self._assert_full_width_detail_rail(page)
+            heading = rail.get_by_role("heading", name="Receipt preview")
+            vendor = rail.locator(".detail-panel-header .q-field").first.bounding_box()
+            body_left, body_width = rail.locator(".detail-panel-body").evaluate("""element => {
+                const bounds = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                const left = parseFloat(style.paddingLeft);
+                return [bounds.left + left, bounds.width - left - parseFloat(style.paddingRight)];
+            }""")
+            self.assertAlmostEqual(vendor["x"], heading.bounding_box()["x"], delta=1)
+            self.assertAlmostEqual(vendor["x"], body_left, delta=1)
+            self.assertAlmostEqual(vendor["width"], body_width, delta=1)
+
+            scroller = rail.locator(".detail-rail-scroll")
+            scroller.evaluate("element => { element.scrollTop = element.scrollHeight; }")
+            self.assertGreater(scroller.evaluate("element => element.scrollTop"), 40)
+            expect(rail.get_by_role("button", name="Open Viewer")).to_be_in_viewport(ratio=1)
+            expect(heading).to_be_in_viewport(ratio=1)
+            rail.get_by_role("button", name="Close panel").click()
+            expect(rail).not_to_be_in_viewport()
+
+    def test_matching_detail_rail_fits_expanded_bulk_and_narrow_views(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            page.goto("/matching?line=matched")
+            rail = self._assert_full_width_detail_rail(page)
+            expect(rail.get_by_role("button", name="Accept", exact=True)).to_be_visible()
+            normal_width = rail.bounding_box()["width"]
+            rail.get_by_role("button", name="Widen panel").click()
+            expect(rail.get_by_role("button", name="Narrow panel")).to_be_visible()
+            self.assertGreater(rail.bounding_box()["width"], normal_width + 300)
+            self._assert_full_width_detail_rail(page)
+
+            rail.get_by_role("button", name="Close panel").click()
+            expect(rail).not_to_be_in_viewport()
+            page.get_by_role("checkbox").first.click()
+            rail = self._assert_full_width_detail_rail(page)
+            expect(rail.get_by_text("2 transactions selected")).to_be_visible()
+            expect(rail.get_by_role("button", name="Undo receipt missing")).to_be_visible()
+            rail.get_by_role("button", name="Clear selection").click()
+            expect(rail).not_to_be_in_viewport()
+
+            page.set_viewport_size({"width": 375, "height": 640})
+            page.goto("/matching?line=matched")
+            rail = self._assert_full_width_detail_rail(page)
+            rail.get_by_role("button", name="Widen panel").click()
+            expect(rail.get_by_role("button", name="Narrow panel")).to_be_in_viewport(ratio=1)
+            self._assert_full_width_detail_rail(page)
+            expect(rail.get_by_role("button", name="Close panel")).to_be_in_viewport(ratio=1)
+
     def test_select_all_and_deselect_keep_receipt_rows_mounted(self):
         with self._documents_page() as page:
             rows = page.locator(".receipt-card")
             checked_rows = rows.locator('[role="checkbox"][aria-checked="true"]')
             select_all = page.get_by_role("checkbox", name="Select all receipts", exact=True)
+            toolbar = page.get_by_role("group", name="Document selection")
             drawer = page.locator(".detail-side-drawer")
             expect(rows).to_have_count(_RECEIPT_COUNT)
             row_ids = rows.evaluate_all("(rows) => rows.map(row => row.id)")
 
             select_all.click()
             expect(checked_rows).to_have_count(_RECEIPT_COUNT)
-            expect(drawer.get_by_text(f"{_RECEIPT_COUNT} documents selected", exact=True)).to_be_visible()
+            expect(toolbar.get_by_role("status")).to_have_text(f"{_RECEIPT_COUNT} selected")
+            expect(drawer).not_to_be_in_viewport()
             self.assertTrue(
                 rows.evaluate_all("(rows) => rows.map(row => row.id)") == row_ids,
                 "Selecting all re-created the receipt rows",
             )
-            page.get_by_role("button", name="Delete", exact=True).click()
+
+            for width in (1440, 640):
+                page.set_viewport_size({"width": width, "height": 1000})
+                page.evaluate("window.scrollTo(0, 3000)")
+                self.assertGreater(page.evaluate("scrollY"), 1000)
+                expect(toolbar).to_be_in_viewport(ratio=1)
+                header = page.locator(".ea-header").bounding_box()
+                self.assertGreaterEqual(toolbar.bounding_box()["y"] + 1, header["y"] + header["height"])
+                for name in ("Rescan selected", "Remove selected", "Clear selection"):
+                    expect(toolbar.get_by_role("button", name=name)).to_be_in_viewport(ratio=1)
+
+            toolbar.get_by_role("button", name="Remove selected").click()
             expect(page.get_by_role("dialog")).to_contain_text(f"Remove {_RECEIPT_COUNT} receipts")
             page.get_by_role("button", name="Cancel", exact=True).click()
 
             select_all.click()
             expect(checked_rows).to_have_count(0)
-            expect(page.get_by_text(f"{_RECEIPT_COUNT} selected", exact=True)).to_be_hidden()
+            expect(toolbar).to_be_hidden()
             self.assertTrue(
                 rows.evaluate_all("(rows) => rows.map(row => row.id)") == row_ids,
                 "Deselecting all re-created the receipt rows",
@@ -357,28 +552,84 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rows.first).to_contain_text(f"Hotel {_RECEIPT_COUNT - 1:03d}")
             self.assertEqual(rows.evaluate_all("(rows) => rows.map(row => row.id)"), row_ids[::-1])
 
+    def test_shift_click_on_receipt_contents_extends_selection_and_closes_preview(self):
+        with self._documents_page(count=6) as page:
+            rows = page.locator(".receipt-card")
+            drawer = page.locator(".detail-side-drawer")
+            page.get_by_text("Cafe 001", exact=True).click()
+            expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 001")
+
+            rows.nth(4).locator(".receipt-thumbnail").click(modifiers=["Shift"])
+            expect(rows.locator('[role="checkbox"][aria-checked="true"]')).to_have_count(4)
+            expect(drawer).not_to_be_in_viewport()
+            for index in range(1, 5):
+                expect(rows.nth(index).get_by_role("checkbox")).to_be_checked()
+
+            page.get_by_text("Cafe 000", exact=True).click(modifiers=["Shift"])
+            expect(rows.first.get_by_role("checkbox")).to_be_checked()
+            expect(rows.last.get_by_role("checkbox")).not_to_be_checked()
+            expect(page.get_by_role("group", name="Document selection")).to_contain_text("5 selected")
+
+    def test_shift_click_checkboxes_follow_sorted_and_filtered_order(self):
+        with self._documents_page(count=7, include_linked=True) as page:
+            rows = page.locator(".receipt-card")
+            toolbar = page.get_by_role("group", name="Document selection")
+
+            def checkbox(vendor):
+                return rows.filter(has=page.get_by_text(vendor, exact=True)).get_by_role("checkbox")
+
+            page.get_by_text("Status", exact=True).click()
+            expect(rows.last).to_contain_text("Cafe 001")  # The used receipt moves to the end.
+            checkbox("Hotel 006").click()
+            checkbox("Hotel 003").click()
+            checkbox("Cafe 000").click(modifiers=["Shift"])
+            expect(toolbar).to_contain_text("4 selected")
+            for vendor in ("Cafe 000", "Cafe 002", "Hotel 003", "Hotel 006"):
+                expect(checkbox(vendor)).to_be_checked()
+            expect(checkbox("Cafe 001")).not_to_be_checked()
+
+            checkbox("Hotel 006").click(modifiers=["Shift"])
+            expect(toolbar).to_contain_text("6 selected")
+            expect(checkbox("Hotel 006")).to_be_checked()
+            expect(checkbox("Hotel 004")).to_be_checked()
+            expect(checkbox("Hotel 005")).to_be_checked()
+
+            toolbar.get_by_role("button", name="Clear selection").click()
+            checkbox("Hotel 003").click()
+            search = page.get_by_placeholder("Search receipts…")
+            search.fill("Cafe")
+            expect(rows).to_have_count(3)
+            expect(toolbar).to_be_hidden()
+            checkbox("Cafe 001").click(modifiers=["Shift"])
+            expect(toolbar).to_contain_text("1 selected")
+            checkbox("Cafe 000").click(modifiers=["Shift"])
+            expect(page.get_by_role("checkbox", name="Select all receipts")).to_be_checked()
+            search.clear()
+            expect(checkbox("Hotel 003")).not_to_be_checked()
+
     def test_filtered_selection_stays_in_sync_with_bulk_actions(self):
         with self._documents_page() as page:
             rows = page.locator(".receipt-card")
             checked_rows = rows.locator('[role="checkbox"][aria-checked="true"]')
             select_all = page.get_by_role("checkbox", name="Select all receipts", exact=True)
+            toolbar = page.get_by_role("group", name="Document selection")
             page.get_by_placeholder("Search receipts…").fill("Cafe")
             expect(rows).to_have_count(3)
 
             rows.first.get_by_role("checkbox").click()
             expect(select_all).to_have_attribute("aria-checked", "mixed")
-            drawer = page.locator(".detail-side-drawer")
-            expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 000")
+            expect(toolbar).to_contain_text("1 selected")
+            expect(page.locator(".detail-side-drawer")).not_to_be_in_viewport()
 
             select_all.click()
             expect(checked_rows).to_have_count(3)
-            expect(page.get_by_text("3 selected", exact=True)).to_be_visible()
-            drawer.get_by_role("button", name="Clear selection", exact=True).click()
+            expect(toolbar).to_contain_text("3 selected")
+            toolbar.get_by_role("button", name="Clear selection").click()
             expect(checked_rows).to_have_count(0)
             expect(select_all).to_have_attribute("aria-checked", "false")
 
             select_all.click()
-            drawer.get_by_role("button", name="Rescan selected", exact=True).click()
+            toolbar.get_by_role("button", name="Rescan selected").click()
             consent = page.get_by_role("dialog", name="Receipt AI data sharing")
             expect(consent).to_contain_text("rescan 3 receipts")
             consent.get_by_role("button", name="Continue with OpenAI", exact=True).click()

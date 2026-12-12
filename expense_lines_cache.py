@@ -6,14 +6,18 @@ Separate from llm_query_pending.json so unknown query kinds never block VPN repl
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
+from persistence.report_history import ReportHistoryStore
 
 SCHEMA_VERSION = 1
 MIN_ACCEPTED_MATCH_CONFIDENCE = 0.40
@@ -27,6 +31,7 @@ APPROVED_MATCH_FILENAME = "receipt_match_approved.json"
 ANALYSES_SNAPSHOT_FILENAME = "receipt_analyses_snapshot.json"
 EXPENSE_REPORT_GROUPS_FILENAME = "expense_report_groups.json"
 SUBMITTED_RECEIPTS_FILENAME = "submitted_receipts.json"
+KEPT_HISTORY_DOCUMENTS = "kept_history_documents"
 
 
 def _iso_now() -> str:
@@ -241,7 +246,9 @@ def save_receipt_line_matches(
     return path
 
 
-def load_receipt_line_matches(app_dir: Path) -> dict[str, dict[str, Any]]:
+def load_receipt_line_matches(
+    app_dir: Path, *, inactive_receipt: Callable[[str], bool] | None = None,
+) -> dict[str, dict[str, Any]]:
     path = receipt_line_match_path(app_dir)
     if not path.exists():
         return {}
@@ -254,11 +261,12 @@ def load_receipt_line_matches(app_dir: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {
         str(k): dict(v) if isinstance(v, dict) else {} for k, v in m.items()
     }
+    if inactive_receipt is None:
+        inactive_receipt = inactive_receipt_filter(app_dir)
     analyses = load_analyses_snapshot(app_dir)
     valid_files = {
-        str(a.get("source_file", "")).strip()
-        for a in analyses
-        if str(a.get("source_file", "") or "").strip()
+        source for a in analyses if (source := str(a.get("source_file") or "").strip())
+        and not inactive_receipt(source)
     }
     if not valid_files:
         return out
@@ -268,12 +276,15 @@ def load_receipt_line_matches(app_dir: Path) -> dict[str, dict[str, Any]]:
     for blk in out.values():
         if not isinstance(blk, dict):
             continue
+        cur_best = str(blk.get("best_receipt") or "").strip()
+        # Don't repair an archived reference to a different file with the same name.
+        if inactive_receipt(cur_best):
+            continue
         conf_raw = blk.get("confidence")
         try:
             conf_f = float(conf_raw) if conf_raw is not None and str(conf_raw).strip() != "" else 0.0
         except (TypeError, ValueError):
             conf_f = 0.0
-        cur_best = str(blk.get("best_receipt") or "").strip()
         # Hard safety: do not keep a linked document when confidence is no-match/low.
         if cur_best and conf_f < MIN_ACCEPTED_MATCH_CONFIDENCE:
             blk["best_receipt"] = None
@@ -721,12 +732,74 @@ def save_pending_deletions(app_dir: Path, data: dict[str, Any]) -> None:
     atomic_write_json(_pending_deletion_path(app_dir), data)
 
 
+def load_receipt_state(app_dir: Path) -> dict[str, Any]:
+    try:
+        state = json.loads((app_dir / "state.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(state, dict):
+        raise ValueError("Invalid saved document state.")
+    return state
+
+
+def inactive_receipt_filter(
+    app_dir: Path, history: list[dict[str, Any]] | None = None,
+) -> Callable[[str], bool]:
+    """Keep archived originals inactive after the restore countdown has ended."""
+    from receipt_matching import decode_receipt_path
+
+    @cache
+    def path_key(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(decode_receipt_path(path))))
+
+    store = ReportHistoryStore(app_dir)
+    reports = store.list() if history is None else history
+    pending = load_pending_deletions(app_dir)
+    active_reports = load_expense_report_groups(app_dir) if reports else {}
+    known_archives = {report["id"] for report in reports}
+    kept = {
+        entry["history_id"] for entry in pending.values()
+        if entry.get("keep_documents") and entry.get("history_id") in known_archives
+    }
+    if any("keep_documents" not in report for report in reports):
+        saved = load_receipt_state(app_dir).get(KEPT_HISTORY_DOCUMENTS, [])
+        if not isinstance(saved, list) or not all(isinstance(item, str) for item in saved):
+            raise ValueError("Invalid saved 'Keep receipt documents' choices.")
+        kept.update(saved)
+
+    hidden = {
+        path_key(path) for entry in pending.values()
+        if not entry.get("keep_documents") and entry.get("history_id") not in known_archives
+        for path in entry.get("receipt_files", []) if isinstance(path, str) and path.strip()
+    }
+    seen: set[str] = set()
+    for report in reports:  # The latest archive determines whether a reused original stays active.
+        sources = {
+            path_key(path) for receipt in report["receipts"]
+            if isinstance(path := receipt.get("source_file"), str) and path.strip()
+        }
+        if report.get("report_id") not in active_reports and report["id"] not in kept and not report.get("keep_documents"):
+            hidden.update(sources - seen)
+        seen.update(sources)
+    history_root = Path(path_key(str(store.root)))
+
+    def inactive(path: str) -> bool:
+        if not path.strip():
+            return False
+        key = path_key(path)
+        return key in hidden or Path(key).is_relative_to(history_root)
+
+    return inactive
+
+
 def soft_delete_report(
     app_dir: Path,
     report_id: str,
     countdown_days: int = 5,
     *,
     keep_documents: bool = False,
+    inactive_receipt: Callable[[str], bool] | None = None,
+    history_id: str | None = None,
 ) -> dict[str, Any]:
     """Mark a report and its data for deferred deletion.
 
@@ -750,7 +823,7 @@ def soft_delete_report(
     receipt_files: list[str] = []
     if line_id_set:
         approved = load_approved_matches(app_dir)
-        matches = load_receipt_line_matches(app_dir)
+        matches = load_receipt_line_matches(app_dir, inactive_receipt=inactive_receipt)
         seen: set[str] = set()
         for lid in line_id_set:
             sf = str((approved.get(lid) or {}).get("source_file", "") or "").strip()
@@ -761,6 +834,8 @@ def soft_delete_report(
             if sf2 and sf2 not in seen:
                 receipt_files.append(sf2)
                 seen.add(sf2)
+        if inactive_receipt is not None:
+            receipt_files = [source for source in receipt_files if not inactive_receipt(source)]
 
     now = _iso_now()
     delete_after = (
@@ -778,6 +853,8 @@ def soft_delete_report(
         "delete_after": delete_after,
         "countdown_days": countdown_days,
     }
+    if history_id is not None:
+        pending[report_id]["history_id"] = history_id
     save_pending_deletions(app_dir, pending)
 
     reports.pop(report_id, None)
@@ -892,7 +969,9 @@ def restore_pending_deletion(app_dir: Path, report_id: str) -> dict[str, Any]:
     }
 
 
-def purge_expired_deletions(app_dir: Path) -> list[dict[str, Any]]:
+def purge_expired_deletions(
+    app_dir: Path, *, can_purge_receipt: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
     """Permanently delete reports whose countdown has expired."""
     pending = load_pending_deletions(app_dir)
     if not pending:
@@ -915,6 +994,8 @@ def purge_expired_deletions(app_dir: Path) -> list[dict[str, Any]]:
             receipt_files = entry.get("receipt_files", [])
             deleted_files = 0
             if not keep_documents:
+                if can_purge_receipt is not None:
+                    receipt_files = [source for source in receipt_files if can_purge_receipt(source)]
                 for sf in receipt_files:
                     p = Path(sf).expanduser()
                     if p.is_file():

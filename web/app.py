@@ -1190,29 +1190,57 @@ body {
     color: var(--text-primary);
 }
 
-.q-drawer { background: #ffffff !important; border-right: 1px solid #e2e8f0; }
-html.ea-dark .q-drawer { background: #0f172a !important; border-right: 1px solid rgba(255,255,255,0.07); }
+.q-drawer--left { background: #ffffff !important; border-right: 1px solid #e2e8f0; }
+html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px solid rgba(255,255,255,0.07); }
 /* Left nav drawer: never reserve space for a horizontal scrollbar. Windows shows one
    even when not needed; macOS overlay scrollbars hide it. */
-.q-drawer__content { overflow-x: hidden !important; }
+.q-drawer--left .q-drawer__content { overflow-x: hidden !important; }
 /* Make the nav content a full-height flex column so the flex:1 spacer can push the
    SETTINGS section to the bottom of the sidebar. */
-.q-drawer__content > .nicegui-content {
+.q-drawer--left .q-drawer__content > .nicegui-content {
     height: 100%;
     display: flex;
     flex-direction: column;
 }
-.q-drawer.detail-side-drawer {
-    background: var(--bg-card) !important;
-    border-left: 1px solid var(--border-default);
+.q-drawer--right {
+    max-width: 100%;
+    background: var(--bg-card);
 }
-.q-drawer.detail-side-drawer .detail-panel {
-    position: static;
-    max-height: none;
+.q-drawer--right.q-drawer--bordered { border-left-color: var(--border-default); }
+/* NiceGUI applies drawer classes to the content element, not the Quasar aside. */
+.q-drawer__content.detail-side-drawer {
+    --detail-rail-gutter: clamp(14px, 4vw, 20px);
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    overflow: hidden !important;
+    color: var(--text-primary);
+}
+.detail-rail-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+    padding: 8px var(--detail-rail-gutter);
+    border-bottom: 1px solid var(--border-default);
+    background: var(--bg-surface);
+}
+.detail-rail-toolbar .q-btn { min-width: 32px; min-height: 32px; }
+.detail-rail-title {
+    margin: 0;
+    font-size: 0.95rem;
+    font-weight: 650;
+    line-height: 1.4;
+}
+.detail-rail-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-x: hidden;
-    overflow-y: visible;
-    box-shadow: none;
-    border-radius: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
 }
 
 .nicegui-content {
@@ -1363,6 +1391,22 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
+.receipt-selection-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 11;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    padding: 4px 10px;
+    border: 1px solid var(--border-default);
+    border-radius: 8px 8px 0 0;
+    background: var(--bg-row-selected);
+    color: var(--text-primary);
+}
+.receipt-selection-toolbar .q-btn { min-height: 32px; }
+.receipt-selection-toolbar .receipt-selection-remove { color: var(--badge-low-color); }
 .receipt-list-header,
 .receipt-list-rows { min-width: 820px; }
 .receipt-list-header {
@@ -1539,27 +1583,61 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .match-table .cell-receipt { max-width: 140px; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); font-size: 0.78rem; }
 
 .detail-panel {
-    background: var(--bg-card);
-    border-radius: 16px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.08);
-    overflow-x: hidden;
-    overflow-y: auto;
-    max-height: calc(100vh - 120px);
-    position: sticky;
-    top: 100px;
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 .detail-panel-header {
-    padding: 20px 24px 16px;
+    padding: 16px var(--detail-rail-gutter);
     border-bottom: 1px solid var(--border-subtle);
 }
 .detail-panel-body {
-    padding: 20px 24px;
+    padding: 16px var(--detail-rail-gutter);
+}
+.receipt-preview-frame {
+    width: 100%;
+    position: relative;
+    overflow: hidden;
+    border-radius: 8px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+}
+.receipt-preview-viewport {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    touch-action: none;
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.receipt-preview-viewport[data-panning] { cursor: grabbing; }
+.receipt-preview-viewport > img {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    object-fit: contain;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+}
+.receipt-preview-tools {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    gap: 0;
+    border-radius: 6px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-card);
 }
 .detail-panel-actions {
-    padding: 16px 24px;
+    padding: 12px var(--detail-rail-gutter);
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface);
 }
+.detail-panel .action-btn { padding: 8px 14px !important; }
 
 .status-dot {
     width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0;
@@ -2783,6 +2861,31 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     return report_select
 
 
+_DETAIL_RAIL_WIDTH = 440
+
+
+def _detail_rail(
+    title: str, *, on_close: Callable[[], None], on_toggle_width: Callable[[], None] | None = None,
+) -> tuple[ui.right_drawer, ui.element, ui.button | None]:
+    drawer = ui.right_drawer(value=False, fixed=True, bordered=True, elevated=True).classes(
+        "detail-side-drawer"
+    ).props(f"overlay width={_DETAIL_RAIL_WIDTH}")
+    width_button = None
+    with drawer:
+        with ui.element("header").classes("detail-rail-toolbar"):
+            ui.html(escape(title), tag="h2").classes("detail-rail-title")
+            with ui.row().classes("items-center gap-1 flex-nowrap"):
+                if on_toggle_width is not None:
+                    width_button = ui.button(
+                        icon="open_in_full", color=None, on_click=on_toggle_width,
+                    ).props('flat dense round aria-label="Widen panel" title="Widen panel"')
+                ui.button(icon="close", color=None, on_click=on_close).props(
+                    'flat dense round aria-label="Close panel" title="Close panel"'
+                )
+        content = ui.element("div").classes("detail-rail-scroll").props("tabindex=0")
+    return drawer, content, width_button
+
+
 def _open_update_check_dialog():
     """Opens a dialog that checks for updates and offers upgrade option."""
     global _update_info, _update_checked
@@ -3522,31 +3625,17 @@ async def page_documents(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
     initial_receipt = request.query_params.get("receipt", "")
     page_frame("Documents", report_filter_id)
+    ui.add_head_html(_CARD_ZOOM_JS)
 
-    _doc_actions: dict[str, Callable[[], None]] = {"close": lambda: None}
-
-    doc_detail_drawer = ui.right_drawer(value=False, fixed=True, bordered=True).classes(
-        "detail-side-drawer"
-    ).props("overlay elevated width=440")
-    with doc_detail_drawer:
-        with ui.column().classes("w-full").style(
-            "height:100%;max-height:100vh;display:flex;flex-direction:column"
-        ):
-            with ui.row().classes("items-center justify-end w-full").style(
-                "flex-shrink:0;padding:6px 8px;border-bottom:1px solid var(--border-subtle)"
-            ):
-                ui.button(icon="close", on_click=lambda: _doc_actions["close"]()).props(
-                    "flat dense round"
-                )
-            doc_detail_slot = ui.column().classes("w-full").style(
-                "flex:1;min-height:0;overflow-y:auto;padding:0 10px 24px"
-            )
+    doc_detail_drawer, doc_detail_slot, _ = _detail_rail(
+        "Receipt preview", on_close=lambda: _clear_selection(),
+    )
 
     with ui.element("div").classes("page-container"):
 
         state: dict[str, Any] = {
             "selected": set(), "sort_col": None, "sort_asc": True, "search": "",
-            "selected_doc": None,
+            "selected_doc": None, "selection_anchor": None,
         }
         imported_paths: set[str] = set()
 
@@ -3557,7 +3646,7 @@ async def page_documents(request: Request):
         row_signatures: dict[str, tuple] = {}
         row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
         displayed_paths: list[str] = []
-        shown_detail: ReceiptDoc | int | None = None
+        shown_detail: ReceiptDoc | None = None
         summary_state = None
         report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
@@ -3653,27 +3742,20 @@ async def page_documents(request: Request):
                 state["sort_asc"] = True
             _render_documents()
 
-        def _select_doc(source_file: str, shift: bool = False, ctrl: bool = False):
-            if shift and state.get("selected_doc"):
+        def _select_doc(source_file: str, *, shift: bool = False):
+            if shift:
+                state["selected_doc"] = None
                 paths = displayed_paths
-                anchor = state["selected_doc"]
+                anchor = state["selection_anchor"]
                 if anchor in paths and source_file in paths:
-                    i_a, i_b = paths.index(anchor), paths.index(source_file)
-                    lo, hi = min(i_a, i_b), max(i_a, i_b)
-                    state["selected"] = set(paths[lo : hi + 1])
-                else:
-                    state["selected"] = {source_file}
-                    state["selected_doc"] = source_file
-            elif ctrl:
-                if source_file in state["selected"]:
-                    state["selected"].discard(source_file)
-                    if state["selected_doc"] == source_file:
-                        state["selected_doc"] = next(iter(state["selected"]), None)
+                    lo, hi = sorted((paths.index(anchor), paths.index(source_file)))
+                    state["selected"].update(paths[lo : hi + 1])
                 else:
                     state["selected"].add(source_file)
-                    state["selected_doc"] = source_file
+                    state["selection_anchor"] = source_file
             else:
                 state["selected_doc"] = source_file
+                state["selection_anchor"] = source_file
                 state["selected"] = {source_file}
             _sync_doc_selection()
 
@@ -3684,6 +3766,10 @@ async def page_documents(request: Request):
 
         def _sync_doc_selection():
             selected = state["selected"]
+            if state["selection_anchor"] not in selected:
+                state["selection_anchor"] = None
+            if state["selected_doc"] not in selected:
+                state["selected_doc"] = None
             focused_path = state["selected_doc"]
             for path, (row, checkbox) in row_selection_controls.items():
                 checked = path in selected
@@ -3694,7 +3780,7 @@ async def page_documents(request: Request):
                 checkbox.set_value(checked)
 
             selection_count.set_text(f"{len(selected)} selected")
-            bulk_bar.set_visibility(bool(selected))
+            selection_toolbar.set_visibility(bool(selected))
             table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
             select_all.set_value(_select_all_value())
             _sync_doc_detail_drawer()
@@ -3704,17 +3790,15 @@ async def page_documents(request: Request):
                 return
             if e.value:
                 state["selected"] = set(displayed_paths)
-                state["selected_doc"] = next(iter(displayed_paths), None)
+                state["selected_doc"] = None
+                state["selection_anchor"] = None
                 _sync_doc_selection()
             else:
                 _clear_selection()
 
         def _clear_selection():
             state["selected"] = set()
-            state["selected_doc"] = None
             _sync_doc_selection()
-
-        _doc_actions["close"] = _clear_selection
 
         def _confirm_remove_selected():
             paths = list(state["selected"])
@@ -3881,8 +3965,6 @@ async def page_documents(request: Request):
                 if removed is None:
                     return
                 state["selected"].discard(path)
-                if state["selected_doc"] == path:
-                    state["selected_doc"] = None
                 ui.notify("Removed receipt", type="positive")
                 await _refresh_documents()
             return _do
@@ -3892,30 +3974,29 @@ async def page_documents(request: Request):
                 await _start_rescan([path], "rescan this receipt")
             return _do
 
-        def _make_toggle_cb(path):
-            def _toggle(e):
-                # Programmatic checkbox updates already reflect the selection.
-                if e.value == (path in state["selected"]):
-                    return
-                if e.value:
-                    state["selected"].add(path)
-                    state["selected_doc"] = path
-                else:
-                    state["selected"].discard(path)
-                    if state["selected_doc"] == path:
-                        state["selected_doc"] = next(iter(state["selected"]), None)
-                _sync_doc_selection()
-            return _toggle
+        def _toggle_doc_checkbox(e: events.GenericEventArguments, path: str) -> None:
+            checked, shift = e.args
+            if shift:
+                _select_doc(path, shift=True)
+                return
+            state["selected_doc"] = None
+            if checked:
+                state["selected"].add(path)
+                state["selection_anchor"] = path
+            else:
+                state["selected"].discard(path)
+            _sync_doc_selection()
 
-        def _render_one_row(r):
-            row_selection_controls[r.source_file] = _receipt_row(
+        def _render_one_row(r: ReceiptDoc):
+            path = r.source_file
+            row_selection_controls[path] = _receipt_row(
                 r,
-                selected=r.source_file in state["selected"],
-                focused=state["selected_doc"] == r.source_file,
-                on_row_click=lambda path=r.source_file: _select_doc(path),
-                on_remove=_make_remove_single(r.source_file),
-                on_rescan=_make_rescan_single(r.source_file),
-                on_checkbox=_make_toggle_cb(r.source_file),
+                selected=path in state["selected"],
+                focused=state["selected_doc"] == path,
+                on_row_click=lambda e: _select_doc(path, shift=e.args["shiftKey"]),
+                on_remove=_make_remove_single(path),
+                on_rescan=_make_rescan_single(path),
+                on_checkbox=lambda e: _toggle_doc_checkbox(e, path),
             )
 
         def _update_summary(receipts: list[ReceiptDoc], total_count: int, searching: bool) -> None:
@@ -4031,8 +4112,6 @@ async def page_documents(request: Request):
             order = [r.source_file for r in receipts]
             visible_paths = set(order)
             state["selected"].intersection_update(visible_paths)
-            if state["selected_doc"] not in visible_paths:
-                state["selected_doc"] = next((p for p in order if p in state["selected"]), None)
 
             for path in row_slots.keys() - visible_paths:
                 row_slots.pop(path).delete()
@@ -4068,40 +4147,7 @@ async def page_documents(request: Request):
             no_matches.set_visibility(not receipts and bool(total_count))
             _sync_doc_selection()
 
-        def _render_doc_detail_content(detail: ReceiptDoc | int):
-            if isinstance(detail, int):
-                with ui.element("div").classes("detail-panel"):
-                    with ui.element("div").classes("detail-panel-header"):
-                        ui.label(f"{detail} documents selected").classes(
-                            "text-lg font-bold text-slate-800"
-                        )
-
-                    with ui.element("div").classes("detail-panel-body"):
-                        ui.label("Bulk Actions").classes(
-                            "text-xs font-semibold text-slate-400 tracking-wider mb-3"
-                        )
-                        with ui.column().classes("gap-2 w-full"):
-                            ui.button(
-                                "Rescan selected",
-                                icon="refresh",
-                                on_click=lambda: _confirm_rescan_selected(),
-                            ).props("no-caps outline size=sm").classes("action-btn w-full")
-
-                            ui.button(
-                                "Remove selected",
-                                icon="delete_outline",
-                                on_click=lambda: _confirm_remove_selected(),
-                            ).props("no-caps outline size=sm color=negative").classes("action-btn w-full")
-
-                    with ui.element("div").classes("detail-panel-actions"):
-                        ui.button(
-                            "Clear selection",
-                            icon="close",
-                            on_click=_clear_selection,
-                        ).props("no-caps flat size=sm").classes("text-slate-400")
-                return
-
-            doc = detail
+        def _render_doc_detail_content(doc: ReceiptDoc):
             raw = doc.raw_analysis or {}
 
             async def _save_field(field: str, value: str, current: str, label: str):
@@ -4178,33 +4224,18 @@ async def page_documents(request: Request):
                             )
 
                 with ui.element("div").classes("detail-panel-body"):
-                    # Thumbnail
-                    if doc.is_image and Path(doc.source_file).is_file():
-                        rotation = doc.rotation * 90
-                        with ui.element("div").style(
-                            "width:100%;max-height:260px;overflow:hidden;"
-                            "border-radius:8px;border:1px solid var(--border-default);cursor:pointer;"
-                        ).on("click", lambda _, d=doc: _open_receipt_viewer(d)):
-                            img_style = "width:100%;height:100%;object-fit:contain;"
-                            if rotation:
-                                img_style += f"transform:rotate({rotation}deg);"
-                            ui.image(_img_url(doc.source_file)).style(img_style)
-                    elif Path(doc.source_file).is_file() and Path(doc.source_file).suffix.lower() == ".pdf":
-                        with ui.element("div").style(
-                            "width:100%;max-height:260px;overflow:hidden;"
-                            "border-radius:8px;border:1px solid var(--border-default);cursor:pointer;"
-                        ).on("click", lambda _, d=doc: _open_receipt_viewer(d)):
-                            ui.image(_pdf_thumb_url(doc.source_file)).style(
-                                "width:100%;height:100%;object-fit:contain;"
-                            )
-                    elif Path(doc.source_file).is_file():
-                        with ui.element("div").style(
-                            "height:100px;background:var(--bg-surface);border-radius:8px;"
-                            "border:1px solid var(--border-default);display:flex;align-items:center;"
-                            "justify-content:center;gap:8px;cursor:pointer;"
-                        ).on("click", lambda _, d=doc: _open_receipt_viewer(d)):
-                            ui.icon("picture_as_pdf").classes("text-2xl text-slate-400")
-                            ui.label(doc.filename).classes("text-sm text-slate-500")
+                    source = Path(doc.source_file)
+                    if source.is_file():
+                        if doc.is_image or source.suffix.lower() == ".pdf":
+                            _render_document_preview(doc)
+                        else:
+                            with ui.element("div").style(
+                                "height:100px;background:var(--bg-surface);border-radius:8px;"
+                                "border:1px solid var(--border-default);display:flex;align-items:center;"
+                                "justify-content:center;gap:8px;cursor:pointer;"
+                            ).on("click", lambda _, d=doc: _open_receipt_viewer(d)):
+                                ui.icon("picture_as_pdf").classes("text-2xl text-slate-400")
+                                ui.label(doc.filename).classes("text-sm text-slate-500")
 
                     if not doc.analyzed:
                         with ui.element("div").style(
@@ -4317,8 +4348,7 @@ async def page_documents(request: Request):
 
         def _sync_doc_detail_drawer():
             nonlocal shown_detail
-            selected_count = len(state["selected"])
-            detail = selected_count if selected_count > 1 else receipt_snapshot.get(state["selected_doc"])
+            detail = receipt_snapshot.get(state["selected_doc"])
             if detail == shown_detail:
                 return
             shown_detail = detail
@@ -4329,9 +4359,7 @@ async def page_documents(request: Request):
             doc_detail_drawer.set_value(detail is not None)
 
         def _on_doc_drawer_value(e):
-            if e.value:
-                return
-            if state.get("selected_doc") or len(state.get("selected", set())) > 0:
+            if not e.value and shown_detail is not None:
                 _clear_selection()
 
         doc_detail_drawer.on_value_change(_on_doc_drawer_value)
@@ -4461,22 +4489,22 @@ async def page_documents(request: Request):
                     "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
                 )
             summary_slot = ui.element("div")
+            with ui.element("div").classes("receipt-selection-toolbar").props(
+                'role=group aria-label="Document selection"'
+            ) as selection_toolbar:
+                with ui.row().classes("items-center gap-1 flex-nowrap"):
+                    ui.button(
+                        icon="close", color=None, on_click=_clear_selection,
+                    ).props('flat dense round size=sm aria-label="Clear selection"').tooltip("Clear selection")
+                    selection_count = ui.label().classes("text-sm font-semibold tabular-nums").props("role=status")
+                with ui.row().classes("items-center gap-1"):
+                    ui.button(
+                        "Rescan", icon="refresh", color=None, on_click=_confirm_rescan_selected,
+                    ).props('flat no-caps size=sm aria-label="Rescan selected"')
+                    ui.button(
+                        "Remove", icon="delete_outline", color=None, on_click=_confirm_remove_selected,
+                    ).props('flat no-caps size=sm aria-label="Remove selected"').classes("receipt-selection-remove")
             with ui.element("div").style("width:100%;min-width:0;overflow-x:auto") as table_container:
-                with ui.row().classes("items-center gap-3 px-5 py-2").style(
-                    "background:#eff6ff;border-radius:8px 8px 0 0;border-bottom:1px solid #bfdbfe;"
-                ) as bulk_bar:
-                    selection_count = ui.label().classes("text-xs font-semibold text-blue-600")
-                    ui.button(
-                        "Delete", icon="delete_outline", on_click=_confirm_remove_selected,
-                    ).props("no-caps outline size=xs dense color=negative").style("font-size:0.7rem")
-                    ui.button(
-                        "Rescan", icon="refresh", on_click=_confirm_rescan_selected,
-                    ).props("no-caps outline size=xs dense").style("font-size:0.7rem")
-                    ui.element("div").style("flex:1")
-                    ui.button("Clear", icon="close", on_click=_clear_selection).props(
-                        "no-caps flat size=xs dense"
-                    ).style("font-size:0.7rem;color:#94a3b8")
-
                 sort_labels: dict[str, tuple[str, ui.label]] = {}
                 with ui.element("div").classes("receipt-grid receipt-list-header") as table_header:
                     select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
@@ -4517,6 +4545,14 @@ async def page_documents(request: Request):
 
         ui.on("receipt_imported", _reveal_imports)
         _render_documents()
+        # The activity banner can change the height of the fixed header.
+        ui.run_javascript(f"""
+            const header = document.querySelector('.ea-header');
+            const toolbar = getHtmlElement({selection_toolbar.id});
+            const updateTop = () => toolbar.style.top = `${{header.getBoundingClientRect().bottom}}px`;
+            new ResizeObserver(updateTop).observe(header);
+            updateTop();
+        """)
         ui.run_javascript(_DOCUMENT_PREVIEWS_JS.replace("__LIST_ID__", str(rows_container.id)))
         if initial_receipt:
             for path in displayed_paths:
@@ -4540,10 +4576,10 @@ def _receipt_row(
     *,
     selected: bool,
     focused: bool,
-    on_row_click: Callable[[], None],
+    on_row_click: Callable[[events.GenericEventArguments], None],
     on_remove: Callable[[], Awaitable[None]],
     on_rescan: Callable[[], Awaitable[None]],
-    on_checkbox: Callable[[events.ValueChangeEventArguments], None],
+    on_checkbox: Callable[[events.GenericEventArguments], None],
 ) -> tuple[ui.element, ui.checkbox]:
     classes = (
         "receipt-grid receipt-card"
@@ -4554,8 +4590,10 @@ def _receipt_row(
                     "border-left-color:#3b82f6;" if r.matched else "")
     row_el = ui.element("div").classes(classes).style(status_style)
     with row_el:
-        checkbox = ui.checkbox("", value=selected, on_change=on_checkbox).props(
-            "dense size=xs"
+        checkbox = ui.checkbox(value=selected).props("dense size=xs")
+        checkbox.on(
+            "update:model-value", on_checkbox,
+            js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
         )
         with ui.menu().props("context-menu") as menu:
             async def _remove_from_menu():
@@ -4569,7 +4607,7 @@ def _receipt_row(
             ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
             ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
-        with ui.element("div").classes("receipt-thumbnail").on("click", lambda _: on_row_click()):
+        with ui.element("div").classes("receipt-thumbnail").on("click", on_row_click, ["shiftKey"]):
             ui.icon("image" if r.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
             if r.is_image or Path(r.source_file).suffix.lower() == ".pdf":
                 url = _img_url(r.source_file) if r.is_image else _pdf_thumb_url(r.source_file)
@@ -4579,7 +4617,7 @@ def _receipt_row(
                 if r.is_image and r.rotation:
                     thumbnail.style(f"transform:rotate({r.rotation * 90}deg)")
 
-        ui.html(_receipt_cells_html(r)).classes("receipt-cells").on("click", lambda _: on_row_click())
+        ui.html(_receipt_cells_html(r)).classes("receipt-cells").on("click", on_row_click, ["shiftKey"])
         ui.button(icon="close", on_click=on_remove).props(
             "flat dense round size=sm"
         ).classes("remove-doc").style("min-width:0;padding:2px")
@@ -4718,86 +4756,166 @@ _VIEWER_JS = """
 })();
 """
 
-# Card-preview pan/zoom JS.  Crucially this never reads container dimensions
-# or strips CSS — the image is already correctly displayed by object-fit:contain.
-# We just bolt event handlers on top and apply translate+scale transforms.
-# (Replacing the container-measuring _CARD_PREVIEW_JS, which locked in a tiny
-#  scale when it measured the drawer mid-animation — the recurring "tiny
-#  thumbnail" regression.)
 _CARD_ZOOM_JS = """
-(function() {
-    const ctr = document.getElementById("__CID__");
-    if (!ctr) return;
-    const img = ctr.querySelector("img.pz-img");
-    if (!img) return;
+<script>
+window.eaInstallReceiptPreview = function({currentTarget: ctr, target: img}, rotation) {
+    if (img.tagName !== "IMG" || !img.naturalWidth || ctr.receiptPreview) return;
 
-    const rot = __ROT__;
-    let tx = 0, ty = 0, scale = 1;
-    let dragging = false, wasDrag = false, sx = 0, sy = 0, stx = 0, sty = 0;
-
+    let tx = 0, ty = 0, scale = 1, fitWidth = 0, fitHeight = 0;
+    const center = {x: 0, y: 0};
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
     function apply() {
-        img.style.transform =
-            "translate("+tx+"px,"+ty+"px) scale("+scale+")"
-            + (rot ? " rotate("+rot+"deg)" : "");
+        const maxX = Math.max(0, (fitWidth * scale - ctr.clientWidth) / 2);
+        const maxY = Math.max(0, (fitHeight * scale - ctr.clientHeight) / 2);
+        tx = clamp(tx, -maxX, maxX);
+        ty = clamp(ty, -maxY, maxY);
+        img.style.transform = `translate(-50%, -50%) translate(${tx}px, ${ty}px)
+            scale(${scale}) rotate(${rotation}deg)`;
     }
 
-    function reset() { tx = 0; ty = 0; scale = 1; apply(); }
-
-    /* Take over rotation from static CSS (same visual result, now composable) */
-    img.style.transformOrigin = "center center";
-    if (rot) apply();
-
-    /* Wheel: pinch (ctrlKey on macOS trackpad) = zoom; scroll = pan */
-    ctr.addEventListener("wheel", function(e) {
-        e.preventDefault();
-        const r = ctr.getBoundingClientRect();
-        const mx = e.clientX - r.left - r.width / 2;
-        const my = e.clientY - r.top  - r.height / 2;
-        if (e.ctrlKey) {
-            const f = Math.exp(-e.deltaY * 0.01);
-            const ns = Math.max(0.25, Math.min(20, scale * f));
-            const sf = ns / scale;
-            tx = mx - sf * (mx - tx);
-            ty = my - sf * (my - ty);
-            scale = ns;
-        } else {
-            tx -= e.deltaX * 0.8;
-            ty -= e.deltaY * 0.8;
-        }
+    function fitImage() {
+        const w = ctr.clientWidth, h = ctr.clientHeight;
+        if (!w || !h) return;
+        const {naturalWidth: nw, naturalHeight: nh} = img;
+        const [rw, rh] = rotation % 180 === 0 ? [nw, nh] : [nh, nw];
+        const fit = Math.min(w / rw, h / rh);
+        fitWidth = rw * fit;
+        fitHeight = rh * fit;
+        img.style.width = `${nw * fit}px`;
+        img.style.height = `${nh * fit}px`;
         apply();
+    }
+    // Refit after the drawer lays out instead of measuring it at a fixed delay.
+    const resize = new ResizeObserver(() => {
+        if (ctr.isConnected) fitImage();
+        else resize.disconnect();
+    });
+    resize.observe(ctr);
+    fitImage();
+
+    function position(e, fallback = center) {
+        if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return fallback;
+        const r = ctr.getBoundingClientRect();
+        return {x: e.clientX - r.left - r.width / 2, y: e.clientY - r.top - r.height / 2};
+    }
+    function zoomAt(factor, from = center, to = from) {
+        const next = clamp(scale * factor, 1, 20);
+        tx = to.x - (from.x - tx) * next / scale;
+        ty = to.y - (from.y - ty) * next / scale;
+        scale = next;
+        apply();
+    }
+    function panBy(dx, dy) {
+        const oldX = tx, oldY = ty;
+        tx += dx;
+        ty += dy;
+        apply();
+        return tx !== oldX || ty !== oldY;
+    }
+    function reset() {
+        tx = ty = 0;
+        scale = 1;
+        apply();
+    }
+    ctr.receiptPreview = {zoom: zoomAt, reset};
+
+    const pointers = new Map();
+    let wasDrag = false, mousePoint = center, gesture = null;
+    ctr.addEventListener("wheel", e => {
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? ctr.clientHeight : 1;
+        if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            if (!gesture) zoomAt(Math.exp(-e.deltaY * unit * 0.006), position(e));
+        } else if (panBy(-e.deltaX * unit, -e.deltaY * unit)) {
+            e.preventDefault();
+        }
     }, {passive: false});
 
-    /* Mouse drag pan */
-    ctr.addEventListener("mousedown", function(e) {
-        if (e.button !== 0) return;
-        dragging = true; wasDrag = false;
-        sx = e.clientX; sy = e.clientY; stx = tx; sty = ty;
-        ctr.style.cursor = "grabbing";
+    // WKWebView exposes trackpad pinch as GestureEvent rather than Ctrl+wheel.
+    ctr.addEventListener("gesturestart", e => {
         e.preventDefault();
+        if (pointers.size) return;
+        const p = position(e, mousePoint);
+        const inside = Math.abs(p.x) <= ctr.clientWidth / 2 && Math.abs(p.y) <= ctr.clientHeight / 2;
+        gesture = {scale: 1, anchor: inside ? p : mousePoint};
     });
-    window.addEventListener("mousemove", function(e) {
-        if (!dragging) return;
-        const dx = e.clientX - sx, dy = e.clientY - sy;
-        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) wasDrag = true;
-        tx = stx + dx; ty = sty + dy; apply();
+    ctr.addEventListener("gesturechange", e => {
+        e.preventDefault();
+        if (!gesture || pointers.size || !Number.isFinite(e.scale) || e.scale <= 0) return;
+        zoomAt(e.scale / gesture.scale, gesture.anchor);
+        gesture.scale = e.scale;
     });
-    window.addEventListener("mouseup", function() {
-        if (!dragging) return;
-        dragging = false; ctr.style.cursor = "grab";
+    ctr.addEventListener("gestureend", e => {
+        e.preventDefault();
+        gesture = null;
     });
 
-    /* Suppress click-to-open-viewer when the user just panned */
-    ctr.addEventListener("click", function(e) {
-        if (wasDrag) { e.stopPropagation(); wasDrag = false; }
+    const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const midpoint = (a, b) => ({x: (a.x + b.x) / 2, y: (a.y + b.y) / 2});
+    ctr.addEventListener("pointerdown", e => {
+        if (e.button !== 0 || pointers.size === 2) return;
+        wasDrag = pointers.size > 0;
+        pointers.set(e.pointerId, position(e));
+        ctr.setPointerCapture(e.pointerId);
+    });
+    ctr.addEventListener("pointermove", e => {
+        const from = pointers.get(e.pointerId);
+        const to = position(e);
+        if (e.pointerType === "mouse") mousePoint = to;
+        if (!from || (!wasDrag && distance(from, to) < 4)) return;
+        wasDrag = true;
+        ctr.dataset.panning = "";
+        if (pointers.size === 1) {
+            panBy(to.x - from.x, to.y - from.y);
+        } else {
+            const [, other] = [...pointers].find(([id]) => id !== e.pointerId);
+            const previous = distance(from, other);
+            if (previous > 0) zoomAt(distance(to, other) / previous, midpoint(from, other), midpoint(to, other));
+        }
+        pointers.set(e.pointerId, to);
+    });
+    for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
+        ctr.addEventListener(event, e => {
+            pointers.delete(e.pointerId);
+            if (!pointers.size) delete ctr.dataset.panning;
+        });
+    }
+    ctr.addEventListener("click", e => {
+        if (wasDrag) e.stopPropagation();
+        wasDrag = false;
     }, true);
-
-    /* Double-click resets to fit */
-    ctr.addEventListener("dblclick", function(e) { e.stopPropagation(); reset(); });
-
-    ctr.style.cursor = "grab";
-    ctr._zreset = reset;
-})();
+    ctr.addEventListener("dblclick", reset);
+};
+</script>
 """
+
+
+def _render_card_preview(url: str, rotation: int) -> ui.html:
+    return ui.html(
+        f'<img class="pz-img" src="{escape(url)}" alt="Receipt preview" draggable="false">'
+    ).classes("receipt-preview-viewport").on(
+        "load.capture", js_handler=f"(event) => window.eaInstallReceiptPreview(event, {rotation})",
+    )
+
+
+def _render_document_preview(doc: ReceiptDoc) -> None:
+    url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
+    rotation = doc.rotation * 90 if doc.is_image else 0
+    with ui.element("div").classes("receipt-preview-frame").style("height:200px"):
+        preview = _render_card_preview(url, rotation)
+        with ui.row().classes("receipt-preview-tools"):
+            for icon, label, action in (
+                ("remove", "Zoom out", "zoom(1 / 1.2)"),
+                ("add", "Zoom in", "zoom(1.2)"),
+                ("fit_screen", "Fit receipt", "reset()"),
+            ):
+                ui.button(icon=icon).props(f'flat dense size=sm aria-label="{label}" title="{label}"').on(
+                    "click",
+                    js_handler=f"() => getHtmlElement({preview.id})?.receiptPreview?.{action}",
+                )
+            ui.button(icon="open_in_full", on_click=lambda: _open_receipt_viewer(doc)).props(
+                'flat dense size=sm aria-label="Open full receipt viewer" title="Open full receipt viewer"'
+            )
 
 
 def _open_receipt_viewer(doc: ReceiptDoc):
@@ -5653,6 +5771,7 @@ def page_matching(request: Request):
     if initial_filter not in {"all", "review", "possible", "missing", "unmatched", "high", "approved"}:
         initial_filter = "all"
     page_frame("Matching", report_filter_id)
+    ui.add_head_html(_CARD_ZOOM_JS)
 
     report_filter_name: str = ""
     if report_filter_id == "__uncategorized__":
@@ -5690,28 +5809,12 @@ def page_matching(request: Request):
                 _empty_state("compare_arrows", "No transactions to match", "Load transactions and receipts first.")
         return
 
-    _match_actions: dict[str, Callable[[], None]] = {"close": lambda: None}
-
-    match_detail_drawer = ui.right_drawer(value=False, fixed=True, bordered=True).classes(
-        "detail-side-drawer"
-    ).props("overlay elevated width=440")
-    with match_detail_drawer:
-        with ui.column().classes("w-full").style(
-            "height:100%;max-height:100vh;display:flex;flex-direction:column"
-        ):
-            with ui.row().classes("items-center justify-between w-full").style(
-                "flex-shrink:0;padding:6px 8px;border-bottom:1px solid var(--border-subtle)"
-            ):
-                _drawer_expand_btn = ui.button(
-                    icon="open_in_full",
-                    on_click=lambda: _match_actions["toggle_width"](),
-                ).props("flat dense round").tooltip("Widen panel")
-                ui.button(icon="close", on_click=lambda: _match_actions["close"]()).props(
-                    "flat dense round"
-                )
-            match_detail_slot = ui.column().classes("w-full").style(
-                "flex:1;min-height:0;overflow-y:auto;padding:0 10px 24px"
-            )
+    match_detail_drawer, match_detail_slot, _drawer_expand_btn = _detail_rail(
+        "Match details",
+        on_close=lambda: _clear_match_selection(),
+        on_toggle_width=lambda: _toggle_drawer_width(),
+    )
+    assert _drawer_expand_btn is not None
 
     with ui.element("div").classes("page-container"):
 
@@ -6069,18 +6172,15 @@ def page_matching(request: Request):
             state["selected_lids"] = set()
             _render_all()
 
-        _match_actions["close"] = _clear_match_selection
-
         def _toggle_drawer_width():
             wide = not state.get("drawer_wide", False)
             state["drawer_wide"] = wide
-            match_detail_drawer.props(f'width={820 if wide else 440}')
+            match_detail_drawer.props(f"width={820 if wide else _DETAIL_RAIL_WIDTH}")
+            label = "Narrow panel" if wide else "Widen panel"
             _drawer_expand_btn.props(
-                f'icon={"close_fullscreen" if wide else "open_in_full"}'
-            ).tooltip("Narrow panel" if wide else "Widen panel")
+                f'icon={"close_fullscreen" if wide else "open_in_full"} aria-label="{label}" title="{label}"'
+            )
             _render_all()
-
-        _match_actions["toggle_width"] = _toggle_drawer_width
 
         def _toggle_receipt_missing(lid: str, is_currently_missing: bool):
             if is_currently_missing:
@@ -6514,25 +6614,12 @@ def page_matching(request: Request):
                                     ui.label(f"· {r.date}").classes("text-xs text-slate-400")
 
                         if r.is_image and Path(r.source_file).is_file():
-                            rotation = r.rotation * 90
-                            preview_cid = f"pv{id(r)}"
-                            _ph = "620px" if state.get("drawer_wide") else "380px"
-                            rot_css = (
-                                f"transform:rotate({rotation}deg);transform-origin:center;"
-                                if rotation else ""
-                            )
-                            with ui.element("div").style(
-                                f"width:100%;height:{_ph};position:relative;"
-                                "border-radius:8px;border:1px solid var(--border-default);overflow:hidden;"
-                                "background:var(--bg-surface);"
-                                "display:flex;align-items:center;justify-content:center;"
+                            height = "620px" if state.get("drawer_wide") else "380px"
+                            with ui.element("div").classes("receipt-preview-frame").style(
+                                f"height:{height}"
                             ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
+                                _render_card_preview(_img_url(r.source_file), r.rotation * 90)
                                 ui.html(
-                                    f'<div id="{preview_cid}" style="position:absolute;top:0;left:0;right:0;bottom:0;'
-                                    f'overflow:hidden;">'
-                                    f'<img class="pz-img" src="{_img_url(r.source_file)}" '
-                                    f'style="width:100%;height:100%;object-fit:contain;display:block;{rot_css}" />'
-                                    f'</div>'
                                     f'<div style="position:absolute;bottom:8px;right:8px;z-index:10;'
                                     f'background:rgba(255,255,255,0.9);border-radius:50%;width:28px;height:28px;'
                                     f'display:flex;align-items:center;justify-content:center;'
@@ -6540,8 +6627,6 @@ def page_matching(request: Request):
                                     f'<span class="material-icons" style="font-size:16px;color:#475569;">open_in_full</span>'
                                     f'</div>'
                                 )
-                            _pjs = _CARD_ZOOM_JS.replace("__CID__", preview_cid).replace("__ROT__", str(rotation))
-                            ui.timer(0.15, lambda _js=_pjs: ui.run_javascript(_js), once=True)
                         elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
                             with ui.element("div").style(
                                 f"width:100%;height:{'620px' if state.get('drawer_wide') else '380px'};position:relative;"
@@ -6749,6 +6834,17 @@ def _open_manual_pick_dialog(
 ):
     suggested_paths = {receipt.source_file for receipt in alternatives or []}
     ordered = list(alternatives or []) + [receipt for receipt in receipts if receipt.source_file not in suggested_paths]
+
+    def _assign_receipt(receipt_path: str) -> None:
+        try:
+            svc.set_manual_match(line_id, receipt_path)
+        except ValueError as exc:
+            ui.notify(str(exc), type="negative")
+            return
+        ui.notify("Receipt assigned", type="positive")
+        dlg.close()
+        on_done()
+
     with ui.dialog().props("maximized") as dlg, ui.card().classes("w-full h-full"):
         with ui.row().classes("items-center justify-between w-full px-6 py-4 bg-slate-50 border-b"):
             ui.label("Select a Receipt").classes("text-lg font-semibold text-slate-800")
@@ -6765,12 +6861,7 @@ def _open_manual_pick_dialog(
                 for r in ordered:
                     with ui.card().classes("cursor-pointer hover:shadow-lg transition-shadow").on(
                         "click",
-                        lambda _, rid=r.source_file: (
-                            svc.set_manual_match(line_id, rid),
-                            ui.notify("Receipt assigned", type="positive"),
-                            dlg.close(),
-                            on_done(),
-                        ),
+                        lambda _, path=r.source_file: _assign_receipt(path),
                     ):
                         if r.source_file in suggested_paths:
                             score = (review_scores or {}).get(r.source_file)
@@ -7270,9 +7361,9 @@ def page_submit(request: Request):
                                     "History and receipt documents are preserved"
                                 ).classes("text-xs text-amber-700")
                             else:
-                                ui.label("• Attached receipt images / documents will be hidden").classes(
-                                    "text-xs text-amber-700"
-                                )
+                                ui.label(
+                                    "• Archived receipts will be removed from Documents and future scans and matches"
+                                ).classes("text-xs text-amber-700")
                                 ui.label(
                                     "• Active data is cleaned up after 5 days; "
                                     "the History copy is preserved"

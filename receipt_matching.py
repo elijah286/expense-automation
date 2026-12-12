@@ -35,15 +35,20 @@ _PHOTOS_EXPORT_UUID_RE = re.compile(
 )
 
 
+def decode_receipt_path(raw: str) -> str:
+    path = raw.strip().strip('"').strip("'")
+    if path.lower().startswith("file:"):
+        path = unquote(urlparse(path).path or "").strip()
+        if os.name == "nt" and path.startswith("/") and len(path) >= 3 and path[2] == ":":
+            path = path[1:]
+    return path
+
+
 def normalize_best_receipt_path(raw: str | None, valid_files: set[str]) -> str:
     """Resolve paths in old match caches; new model decisions never contain a path."""
     if not valid_files or not raw:
         return ""
-    br = str(raw).strip().strip('"').strip("'")
-    if br.lower().startswith("file:"):
-        br = unquote(urlparse(br).path or "").strip()
-        if os.name == "nt" and br.startswith("/") and len(br) >= 3 and br[2] == ":":
-            br = br[1:]
+    br = decode_receipt_path(str(raw))
     if not br:
         return ""
     if br in valid_files:
