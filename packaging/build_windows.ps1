@@ -19,6 +19,13 @@ python -m pip install -q -U pip
 python -m pip install -q -r requirements.txt -r requirements-build.txt
 
 python (Join-Path $Root "packaging\generate_icons.py")
+python (Join-Path $Root "packaging\prepare_receipt_ocr.py")
+if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the offline receipt OCR data" }
+
+python -m unittest discover -s tests -p "test_receipt_reliability.py"
+if ($LASTEXITCODE -ne 0) { throw "Receipt verification failed on Windows" }
+python -m unittest discover -s tests -p "test_receipt_audit.py"
+if ($LASTEXITCODE -ne 0) { throw "Receipt matching failed on Windows" }
 
 # Chromium is downloaded on first launch (not bundled — saves ~500 MB).
 
@@ -31,6 +38,9 @@ $Out = Join-Path $Root "dist\ExpenseAutomator\ExpenseAutomator.exe"
 if (-not (Test-Path $Out)) {
     Write-Error "Expected $Out"
 }
+
+$Check = Start-Process -FilePath $Out -ArgumentList "--check-receipt-ocr" -PassThru -Wait
+if ($Check.ExitCode -ne 0) { throw "Packaged receipt OCR check failed ($($Check.ExitCode))" }
 
 Write-Host "Built: $Out"
 Write-Host "Optional: install Inno Setup and run: iscc packaging\ExpenseAutomator.iss"

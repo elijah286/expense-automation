@@ -25,6 +25,8 @@ datas: list[tuple[str, str]] = [
     (str(ICON_DIR / "ExpenseAutomator.ico"), "icons"),
     (str(bundle_runtime(Path(workpath) / "qwen")), BUNDLE_FOLDER),
 ]
+if sys.platform == "win32":
+    datas.append((str(_SPEC_DIR / "build" / "tessdata"), "tessdata"))
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = []
 
@@ -39,6 +41,7 @@ for pkg in (
     "watchfiles",
     "keyring",
     "PIL",
+    "pillow_heif",
     "openai",
     "dotenv",
     "dns",

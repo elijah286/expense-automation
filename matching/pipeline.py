@@ -6,19 +6,21 @@ from dataclasses import dataclass
 from datetime import date
 from difflib import SequenceMatcher
 from functools import lru_cache
-import math
 import re
 from typing import Any
 import unicodedata
 
+from babel.numbers import get_currency_precision
+
 from expense_match_normalize import parse_to_iso_date
+from matching.assignment import Scores, assign_payments
+from matching.money import parse_amount as _to_amount
 from matching.payments import payment_is_reserved, separate_card_payments
 
 
 DEFAULT_AMOUNT_TOLERANCE = 0.50
 DEFAULT_DATE_WINDOW_DAYS = 3
 MAX_PHOTO_DAYS_AFTER = 3
-_EXACT_AMOUNT_TOLERANCE = 0.05
 _MAX_REVIEW_RECEIPTS = 4
 
 
@@ -31,22 +33,6 @@ def _to_date(value: object) -> date | None:
     except ValueError:
         iso = parse_to_iso_date(s)
         return date.fromisoformat(iso) if iso else None
-
-
-def _to_amount(value: object) -> float | None:
-    s = str(value or "").strip().replace(",", "")
-    if not s:
-        return None
-    m = re.search(r"-?\d+(?:\.\d+)?", s)
-    if not m:
-        return None
-    try:
-        amount = float(m.group(0))
-        if s[:m.start()].rstrip().endswith("(") and s[m.end():].lstrip().startswith(")"):
-            amount = -abs(amount)
-        return amount if math.isfinite(amount) else None
-    except ValueError:
-        return None
 
 
 _BILLING_PREFIX = re.compile(r"^(?:(?:sq|tst|sp|card|paypal|pos)\s*\*+\s*|payment\s+)")
@@ -158,6 +144,29 @@ def merchant_in_receipt_header(
     return False
 
 
+def shared_brand(descriptor: object, vendor: object, proposed: object) -> bool:
+    """A model cannot invent its supporting name or cite a generic terminal or store."""
+    if not isinstance(proposed, str) or len(proposed) > 80:
+        return False
+    words = _merchant_tokens(proposed)
+    return bool(words and _has_distinctive_word(words)
+                and set(words) <= set(_merchant_tokens(descriptor)) & set(_merchant_tokens(vendor)))
+
+
+def _alias_key(descriptor: object, location: object) -> str:
+    key = _merchant_key(_merchant_tokens(descriptor))
+    if not key:
+        return ""
+    # Keep concessions and store numbers local to the observed branch.
+    from matching.location import merchant_place
+    place = merchant_place(location)
+    scope = [place.get(field, "").casefold() for field in ("country", "region", "city", "venue")]
+    branch = re.search(r"(?:#|\s)(\d{2,})\s*$", str(descriptor))
+    if branch or any(scope):
+        return "|".join([key, branch[1] if branch else "", *scope])
+    return key
+
+
 def approved_merchant_aliases(
     transactions: list[dict[str, Any]],
     receipts: list[dict[str, Any]],
@@ -166,7 +175,7 @@ def approved_merchant_aliases(
     history: Iterable[dict[str, Any]] = (),
 ) -> dict[str, str]:
     merchants = {
-        str(txn.get("line_id") or "").strip(): _merchant_key(_merchant_tokens(txn.get("merchant_name") or txn.get("merchant")))
+        str(txn.get("line_id") or "").strip(): _alias_key(txn.get("merchant_name") or txn.get("merchant"), txn.get("merchant_location"))
         for txn in transactions
     }
     vendors = {
@@ -194,7 +203,7 @@ def approved_merchant_aliases(
             if not isinstance(approval, dict) or approval.get("approved") is not True:
                 continue
             path = approval.get("source_file")
-            merchant = _merchant_key(_merchant_tokens(expense.get("merchant")))
+            merchant = _alias_key(expense.get("merchant"), expense.get("merchant_location"))
             vendor = archived_vendors.get(path) if isinstance(path, str) else None
             if merchant and vendor:
                 seen.setdefault(merchant, set()).add(vendor)
@@ -272,24 +281,56 @@ def _receipt_copy_evidence(receipt: dict[str, Any]) -> tuple[dict[str, Any], boo
 
 
 def representative_receipt_copy(scans: list[dict[str, Any]]) -> int | None:
-    """Choose one scan of the same pixels only if the matching evidence agrees."""
-    evidence = [_receipt_copy_evidence(scan) for scan in scans]
-    if not evidence or any(fields != evidence[0][0] for fields, _ in evidence[1:]):
+    """Compare scans only after establishing that the rendered pixels are identical."""
+    if not scans or any(
+        r.get("card_charge_conflict") or r.get("currency_conflict") or r.get("total_amount_conflict")
+        or (r.get("card_payments") and not separate_card_payments(r))
+        for r in scans
+    ):
         return None
-    return next((i for i, (_, pre_tip) in enumerate(evidence) if not pre_tip), 0)
+    evidence = [_receipt_copy_evidence(scan) for scan in scans]
+    if all(fields == evidence[0][0] for fields, _ in evidence[1:]):
+        return next((i for i, (_, pre_tip) in enumerate(evidence) if not pre_tip), 0)
+
+    # The same photo can be scanned with different item descriptions, tax,
+    # tip breakdown or venue spelling. Compare the actual settlement instead.
+    # Never combine a date from one scan with an amount from another.
+    currencies = {_currency(r.get("currency")) for r in scans} - {""}
+    if len(currencies) != 1:
+        return None
+    identity = None
+    eligible = []
+    for i, (r, (fields, pre_tip)) in enumerate(zip(scans, evidence)):
+        day = r.get("receipt_date") or r.get("transaction_date")
+        total = _to_amount(r.get("total_amount"))
+        if not fields["vendor"] or not day or total is None or fields["card_payments"]:
+            return None
+        if r.get("transaction_date") and r["transaction_date"] != day:
+            return None
+        if r.get("matched_amount") is not None and _to_amount(r["matched_amount"]) != total:
+            return None
+        key = (fields["vendor"], day, total, _to_amount(fields["card_charged_amount"]),
+               _currency(fields["card_charged_currency"]), bool(fields["explicit_card_charge"]))
+        if identity is not None and identity != key:
+            return None
+        identity = key
+        if _currency(r.get("currency")):
+            eligible.append((pre_tip, "card_payments" not in r, i))
+    return min(eligible)[-1] if eligible else None
 
 
 def _txn_currency(txn: dict[str, Any]) -> str:
-    t_cur = _currency(txn.get("currency"))
-    if not t_cur:
-        m = re.search(r"[A-Z]{3}", str(txn.get("amount") or ""))
-        t_cur = _currency(m.group(0)) if m else ""
-    return t_cur
+    explicit = _currency(txn.get("currency"))
+    amount = str(txn.get("amount") or "")
+    tokens = {_currency(code) for code in re.findall(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])", amount)}
+    if explicit:
+        tokens.add(explicit)
+    return next(iter(tokens)) if len(tokens) == 1 else ""
 
 
 def charge_printed_in_receipt(txn: dict[str, Any], text: str) -> bool:
-    amount = _to_amount(txn.get("amount"))
-    if amount is None:
+    amount = _to_amount(txn.get("amount"), _txn_currency(txn))
+    if amount is None or get_currency_precision(_txn_currency(txn)) != 2:
         return False
     whole, cents = f"{amount:.2f}".split(".")
     return bool(re.search(rf"(?<![\d.,(-]){re.escape(whole)}[.,]{cents}(?![\d.,])", text))
@@ -297,50 +338,32 @@ def charge_printed_in_receipt(txn: dict[str, Any], text: str) -> bool:
 
 def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | None:
     """Compare only stated amounts in the transaction's currency, not FX estimates."""
-    t_amt = _to_amount(txn.get("amount"))
     t_cur = _txn_currency(txn)
+    t_amt = _to_amount(txn.get("amount"), t_cur)
     if t_amt is None or not t_cur or receipt.get("card_charge_conflict") is True:
         return None
     deltas: list[float] = []
 
     nat_cur = _currency(receipt.get("currency"))
-    cc_amt = _to_amount(receipt.get("card_charged_amount"))
     cc_cur = _currency(receipt.get("card_charged_currency"))
-    total = _to_amount(receipt.get("total_amount"))
-    before_tip = _to_amount(receipt.get("pre_tip_amount"))
-    current_scan = "card_payments" in receipt or (receipt.get("printed_total_verified") is True and before_tip is not None)
-    if current_scan and nat_cur == t_cur and before_tip == t_amt and before_tip != total:
+    cc_amt = _to_amount(receipt.get("card_charged_amount"), cc_cur)
+    total = _to_amount(receipt.get("total_amount"), nat_cur)
+    before_tip = _to_amount(receipt.get("pre_tip_amount"), nat_cur)
+    if nat_cur == t_cur and before_tip == t_amt and before_tip != total:
         return None
-    if current_scan and cc_cur == nat_cur and cc_amt is not None and cc_amt != total:
+    if cc_cur == nat_cur and cc_amt is not None and cc_amt != total:
         if receipt.get("explicit_card_charge") is not True or cc_amt == before_tip:
             cc_amt = None
-    if receipt.get("explicit_card_charge") is True and cc_amt is not None and cc_cur == nat_cur == t_cur:
-        # A split tender's overall total is not the amount charged to this card.
-        return round(abs(t_amt - cc_amt), 6)
+    if receipt.get("explicit_card_charge") is True and cc_amt is not None and cc_cur:
+        # A split tender or converted card settlement supersedes the native purchase total.
+        return round(abs(t_amt - cc_amt), 6) if t_cur == cc_cur else None
 
+    # Legacy scans can contain merchandise, tax or a tip. Only validated
+    # separate_card_payments() can make a component a standalone charge.
     if nat_cur == t_cur:
-        for key in ("matched_amount", "total_amount") if current_scan else ("matched_amount", "total_amount", "subtotal"):
-            a = _to_amount(receipt.get(key))
-            if a is not None:
-                deltas.append(abs(t_amt - a))
-
-    items = receipt.get("line_items")
-    if not current_scan and isinstance(items, list):
-        all_amts: list[float] = []
-        non_tip_amts: list[float] = []
-        for item in items:
-            amt, currency, is_tip = _item_payment(item, nat_cur)
-            if currency != t_cur or amt is None:
-                continue
-            all_amts.append(amt)
-            deltas.append(abs(t_amt - amt))
-            if not is_tip:
-                non_tip_amts.append(amt)
-        # A subtotal can be the sum of the fare and fees, excluding a separate tip.
-        if all_amts and len(all_amts) == len(items):
-            deltas.append(abs(t_amt - sum(all_amts)))
-            if non_tip_amts and len(non_tip_amts) != len(all_amts):
-                deltas.append(abs(t_amt - sum(non_tip_amts)))
+        native = total if total is not None else _to_amount(receipt.get("matched_amount"), nat_cur)
+        if native is not None:
+            deltas.append(abs(t_amt - native))
 
     if cc_amt is not None and cc_cur == t_cur:
         deltas.append(abs(t_amt - cc_amt))
@@ -363,7 +386,7 @@ class ReceiptMatchEvidence:
     def exact_amount(self) -> bool:
         if self.separate_payments:
             return bool(self.receipt_payment)
-        return self.amount_delta is not None and self.amount_delta <= _EXACT_AMOUNT_TOLERANCE
+        return self.amount_delta == 0
 
 
 def receipt_match_evidence(
@@ -374,7 +397,9 @@ def receipt_match_evidence(
     merchant = _merchant_key(merchant_tokens)
     vendor = _merchant_key(vendor_tokens)
     descriptor = _descriptor_words(merchant_tokens)
-    known_vendor = (merchant_aliases or {}).get(merchant)
+    known_vendor = merchant_aliases.get(_alias_key(
+        txn.get("merchant_name") or txn.get("merchant"), txn.get("merchant_location")
+    )) if merchant_aliases else None
     same = bool(vendor and (vendor == merchant or vendor == known_vendor))
     variant = bool(merchant and vendor and not same and _merchant_variant(merchant_tokens, vendor_tokens))
     if merchant and vendor and not same and descriptor != merchant_tokens:
@@ -394,19 +419,21 @@ def receipt_match_evidence(
     payments = separate_card_payments(receipt)
     payment_key = ""
     if (
-        receipt.get("card_charge_conflict") or receipt.get("total_amount_conflict") or receipt.get("currency_conflict")
+        receipt.get("incomplete_pages") or receipt.get("card_charge_conflict")
+        or receipt.get("total_amount_conflict") or receipt.get("currency_conflict")
         or (receipt.get("card_payments") and not payments)
     ):
         delta = None
     elif payments:
-        amount = _to_amount(txn.get("amount"))
         currency = _txn_currency(txn)
+        amount = _to_amount(txn.get("amount"), currency)
         options = [
             (round(abs(float(p.amount) - amount), 6), p.key)
             for p in payments if amount is not None and p.currency == currency
         ]
         delta, closest = min(options, default=(None, ""))
-        if delta == 0:
+        # Two equal settlements have separate identities, but price cannot tell them apart.
+        if delta == 0 and sum(diff == 0 for diff, _ in options) == 1:
             payment_key = closest
     else:
         delta = _best_amount_delta(txn, receipt)
@@ -414,7 +441,7 @@ def receipt_match_evidence(
         amount_delta=delta,
         date_gap=abs((t_date - r_date).days) if t_date and r_date else None,
         merchant_matches=same or variant,
-        merchant_variant=variant,
+        merchant_variant=variant or bool(receipt.get("vendor_from_header")),
         merchant_prefix_matches=_matching_store_prefix(descriptor, vendor_tokens),
         separate_payments=bool(payments),
         receipt_payment=payment_key,
@@ -422,12 +449,57 @@ def receipt_match_evidence(
     )
 
 
+def available_equal_payment(
+    txn: dict, receipt: dict, reservations: Mapping[str, Set[str]], path: str,
+) -> str:
+    """Only an explicit manual match may reserve one of several equal settlements."""
+    code = _txn_currency(txn)
+    amount = _to_amount(txn.get("amount"), code)
+    return next((p.key for p in separate_card_payments(receipt)
+                 if p.repeated_amount and p.currency == code and float(p.amount) == amount
+                 and not payment_is_reserved(reservations, path, p.key)), "")
+
+
 def amounts_indistinguishable(first: dict[str, Any], second: dict[str, Any]) -> bool:
     currency = _txn_currency(first)
     if not currency or currency != _txn_currency(second):
         return False
-    amount, other = _to_amount(first.get("amount")), _to_amount(second.get("amount"))
+    amount, other = _to_amount(first.get("amount"), currency), _to_amount(second.get("amount"), currency)
     return amount is not None and other is not None and round(abs(amount - other), 6) <= 0.05
+
+
+def _possible_tip_groups(
+    transactions: list[dict], receipts: list[dict], aliases: Mapping[str, str] | None,
+    reservations: Mapping[str, Set[str]] | None, window: int,
+) -> dict[int, list[str]]:
+    """A reconciled base and tip justify review only, never two inferred settlements."""
+    groups: dict[int, list[str]] = {}
+    for scan in receipts:
+        path = str(scan.get("source_file") or scan.get("receipt_id") or "").strip()
+        if not path or (reservations and path in reservations) or any(scan.get(k) for k in (
+            "card_payments", "explicit_card_charge", "card_charge_conflict", "total_amount_conflict", "currency_conflict",
+        )):
+            continue
+        code = _currency(scan.get("currency"))
+        tip = _to_amount(scan.get("tip_amount"), code)
+        base = _to_amount(scan.get("pre_tip_amount"), code)
+        total = _to_amount(scan.get("total_amount"), code)
+        if not code or not tip or not base or tip <= 0 or base <= tip or round(base + tip, 6) != total:
+            continue
+        members = {tip: [], base: [], total: []}
+        for i, txn in enumerate(transactions):
+            if txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != code:
+                continue
+            amount = _to_amount(txn.get("amount"), code)
+            if amount not in members:
+                continue
+            evidence = receipt_match_evidence(txn, scan, aliases)
+            if evidence.merchant_matches and evidence.date_gap is not None and evidence.date_gap <= window:
+                members[amount].append(i)
+        if not members[total] and len(members[tip]) == len(members[base]) == 1:
+            for idx in (members[base][0], members[tip][0]):
+                groups.setdefault(idx, []).append(path)
+    return groups
 
 
 def match_transactions_to_receipts(
@@ -445,8 +517,7 @@ def match_transactions_to_receipts(
     Leave competing candidates unlinked rather than breaking ties by input order.
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
-    candidates: dict[tuple[str, str], list[tuple[float, int, bool]]] = {}
-    ambiguous: set[int] = set()
+    candidates: Scores = {}
     txn_ids: list[str] = []
     review_paths: dict[int, list[str]] = {}
 
@@ -458,7 +529,7 @@ def match_transactions_to_receipts(
         amount_only: set[str] = set()
         for receipt in receipts:
             r_key = str(receipt.get("source_file") or receipt.get("receipt_id") or "").strip()
-            if not r_key:
+            if not r_key or txn_id in receipt.get("_rejected_lines", ()):
                 continue
             evidence = receipt_match_evidence(txn, receipt, merchant_aliases)
             payment = evidence.receipt_payment
@@ -480,14 +551,11 @@ def match_transactions_to_receipts(
             elif exact and gap is None:
                 amount_only.add(r_key)
 
-            if not evidence.merchant_matches or delta is None or gap is None or not (near and close):
+            # Near misses are review evidence only, even with the same merchant and date.
+            if not evidence.merchant_matches or gap is None or not (near and exact):
                 continue
-            # A billing-name variant is weaker than an exact name or an approved alias.
-            if (evidence.merchant_variant or evidence.separate_payments) and not exact:
-                continue
-            amount_score = 1.0 - delta / max(amount_tolerance, 0.01)
             date_score = 1.0 - gap / max(date_window_days, 1)
-            score = 0.55 * amount_score + 0.30 * date_score + 0.15
+            score = 0.70 + 0.30 * date_score
             if evidence.merchant_variant:
                 score = min(score, 0.79)
             entry = (score, not evidence.merchant_variant)
@@ -496,34 +564,29 @@ def match_transactions_to_receipts(
         review_paths[ti] = sorted(review_candidates, key=review_candidates.__getitem__)[:_MAX_REVIEW_RECEIPTS]
         if not review_paths[ti] and len(amount_only) == 1:
             review_paths[ti] = list(amount_only)
-        ranked = sorted(line_candidates.items(), key=lambda item: item[1], reverse=True)
-        if len(ranked) > 1 and ranked[0][1][0] - ranked[1][1][0] < 0.05:
-            ambiguous.add(ti)
-        elif ranked and ranked[0][1][0] >= 0.60:
-            key, (score, exact_merchant) = ranked[0]
-            candidates.setdefault(key, []).append((score, ti, exact_merchant))
+        if line_candidates:
+            candidates[ti] = line_candidates
 
-    txn_result: dict[int, tuple[float, str, str, bool]] = {}
-    for (r_key, payment), contenders in candidates.items():
-        contenders.sort(reverse=True)
-        score, ti, exact_merchant = contenders[0]
-        if len(contenders) > 1 and score - contenders[1][0] < 0.05:
-            ambiguous.update(index for _, index, _ in contenders)
-            continue
-        txn_result[ti] = (score, r_key, payment, exact_merchant)
+    groups = _possible_tip_groups(transactions, receipts, merchant_aliases, reservations, date_window_days)
+    assigned = assign_payments(candidates)
+    ambiguous = candidates.keys() - assigned.keys()
 
     # Phase 3: build output for every transaction.
     output: list[dict[str, Any]] = []
     for ti in range(len(transactions)):
         txn_id = txn_ids[ti]
-        if ti not in txn_result:
+        if ti not in assigned:
+            if ti in groups:
+                review_paths[ti] = list(dict.fromkeys(groups[ti] + review_paths[ti]))[:_MAX_REVIEW_RECEIPTS]
             output.append(
                 {
                     "transaction_id": txn_id,
                     "receipt_id": None,
                     "confidence": 0.15,
                     "confidence_level": "low",
+                    **({"possible_split": True} if ti in groups else {}),
                     "reasoning": (
+                        "Two card lines add up to this receipt’s base and tip. Verify separate payments." if ti in groups else
                         "Competing receipts or transactions have comparable evidence; choose a receipt manually."
                         if ti in ambiguous else
                         "The available evidence did not support a unique match."
@@ -535,8 +598,15 @@ def match_transactions_to_receipts(
             )
             continue
 
-        score, r_key, payment, exact_merchant = txn_result[ti]
-        conf = round(score, 4)
+        r_key, payment = assigned[ti]
+        score, exact_merchant = candidates[ti][assigned[ti]]
+        joint = any(
+            other != assigned[ti] and value[0] >= score - 0.05 for other, value in candidates[ti].items()
+        ) or any(
+            other != ti and options.get(assigned[ti], (0, False))[0] >= score - 0.05
+            for other, options in candidates.items()
+        )
+        conf = round(min(score, 0.79) if joint else score, 4)
         output.append(
             {
                 "transaction_id": txn_id,
@@ -545,6 +615,7 @@ def match_transactions_to_receipts(
                 "confidence_level": _confidence_level(conf),
                 **({"receipt_payment": payment} if payment else {}),
                 "reasoning": (
+                    "Other card lines helped resolve competing receipts. Check the assignment before accepting." if joint else
                     "Matched a separately stated card payment by amount, date proximity, and merchant." if payment else
                     "Matched by amount, currency, date proximity, and merchant." if exact_merchant else
                     "Amount, currency, and date agree. Review the merchant's billing-name variant before accepting."

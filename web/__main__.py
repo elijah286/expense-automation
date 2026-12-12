@@ -14,6 +14,18 @@ from pathlib import Path
 if __name__ == "__main__":
     multiprocessing.freeze_support()
 
+    if "--check-receipt-ocr" in sys.argv:
+        # Fail the build before producing an installer with missing native libraries or data.
+        try:
+            from receipt_ocr_check import check_ocr
+            check_ocr()
+        except Exception:
+            if sys.stderr:
+                import traceback
+                traceback.print_exc()
+            sys.exit(1)
+        sys.exit(0)
+
     # --- Bulletproof crash logging (stdlib only, no project imports) ---
     import traceback as _tb
     _CRASH_LOG = None

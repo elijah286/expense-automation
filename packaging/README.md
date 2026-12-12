@@ -84,3 +84,20 @@ Build the Windows artifacts **on a Windows machine** (PyInstaller targets the ho
 ## Signing & notarization (optional)
 
 For wide distribution on macOS, sign and notarize the `.app` with your Apple Developer ID. The scripts here do not automate that.
+
+## Windows receipt verification
+
+The Windows build script prepares the Latin-script weights from [Tesseract tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd) and checks the model and license against pinned SHA-256 digests. The model adds about 85 MiB before compression. PyInstaller includes the model, its Apache 2.0 license and source attribution. No separate OCR installation or runtime download is needed. The bundled HEIC decoder supports phone photos on both platforms.
+
+For a Windows source checkout, run these commands from the project root after installing the requirements.
+
+```powershell
+python packaging/prepare_receipt_ocr.py
+python -m unittest discover -s tests -p "test_receipt_reliability.py"
+python -m unittest discover -s tests -p "test_receipt_audit.py"
+python -m web --check-receipt-ocr
+```
+
+The Windows build runs the two regression suites and launches the packaged executable with `--check-receipt-ocr` before creating an installer. The executable must recover a date, amount and currency from a generated photo and a mixed PDF, plus the merchant from the PDF text layer. It exits before loading user settings or starting the web server. A missing dependency, missing language pack or incorrect reading fails the build. Source tests exercise both scan modes with stubbed providers. The release workflow also tests the installed local Qwen runtime.
+
+The synthetic comparison in `tests/receipt_parity_benchmark.py` reports field accuracy, expected links in the first three candidates, wrong high-confidence links, duplicate payments and elapsed time. The four fixtures are smoke tests. For release decisions, validate a held-out set of trips with confirmed payment identities, known missing receipts, and different merchants from any receipts used to learn aliases. Compare a candidate local model with the current model on the same machine, including peak memory and manual corrections. Keep genuine receipts, generated reports and credentials out of the repository.

@@ -74,11 +74,24 @@ def _fixtures(folder: Path) -> tuple[list[dict], list[dict]]:
 
 def _summarize(matches: dict[str, dict], seconds: float) -> dict:
     correct, incorrect, unlinked, missed = [], [], [], []
+    high_errors, top_three = [], []
+    used = {}
+    duplicates = []
     for name, _, _, _, expected, review in _CASES:
         row = matches.get(name, {})
         linked = Path(str(row.get("best_receipt") or "")).stem
         candidates = {Path(path).stem for path in row.get("review_receipts", [])}
+        choices = ([linked] if linked else []) + [Path(p).stem for p in row.get("review_receipts", [])]
+        if expected and expected in choices[:3]:
+            top_three.append(name)
         if linked:
+            if linked != expected and row.get("confidence", 0) >= 0.85:
+                high_errors.append(name)
+            payment = row.get("receipt_payment", "")
+            booked = used.setdefault(linked, set())
+            if booked and (not payment or "" in booked or payment in booked):
+                duplicates.append(name)
+            booked.add(payment)
             (correct if linked == expected else incorrect).append(name)
         elif expected:
             missed.append(name)
@@ -87,7 +100,9 @@ def _summarize(matches: dict[str, dict], seconds: float) -> dict:
         else:
             missed.append(name)
     return {"correct_links": correct, "wrong_links": incorrect, "correctly_unlinked": unlinked,
-            "missed": missed, "seconds": round(seconds, 2)}
+            "missed": missed, "wrong_high_confidence": high_errors, "duplicate_payments": duplicates,
+            "expected_receipt_in_top_three": len(top_three), "expected_links": sum(bool(case[4]) for case in _CASES),
+            "seconds": round(seconds, 2)}
 
 
 def _benchmark(ai: ReceiptAIConfig, folder: Path, model_dir: Path) -> dict:
@@ -121,7 +136,13 @@ def _benchmark(ai: ReceiptAIConfig, folder: Path, model_dir: Path) -> dict:
     if outcome.get("error"):
         raise RuntimeError(outcome["error"])
     workflow = _summarize(load_receipt_line_matches(data), time.perf_counter() - started)
-    return {"same_extracted_evidence": ranking, "image_to_match": workflow, "scan_seconds": round(scan_seconds, 2)}
+    by_name = {Path(r["source_file"]).name: r for r in scans}
+    exact = {
+        field: sum(by_name.get(Path(r["source_file"]).name, {}).get(field) == r[field] for r in reference)
+        for field in ("vendor", "receipt_date", "currency", "total_amount")
+    }
+    return {"same_extracted_evidence": ranking, "image_to_match": workflow, "scan_seconds": round(scan_seconds, 2),
+            "documents": len(reference), "completed_scans": len(scans), "fields_exact": exact}
 
 
 def main() -> None:

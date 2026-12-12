@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from matching.location import merchant_place
-from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
+from receipt_ai import ReceiptAIConfig, json_object_schema, purchased_items, structured_json_format
 
 MAX_DESCRIPTION_LENGTH = 299
 
@@ -91,6 +91,7 @@ def suggest_receipt_details(
     details = receipt or {}
     facts = purchase_facts(details.get("purchase_facts"))
     place = merchant_place(details.get("merchant_location"))
+    goods = purchased_items(details.get("purchased_items"))[:20]
     items = details.get("line_items")
     components = [
         {key: str(item[key])[:200] for key in ("description", "amount", "currency") if item.get(key) is not None}
@@ -104,7 +105,7 @@ def suggest_receipt_details(
             picture = candidate
         else:
             on_warning("The matched receipt file is unavailable; using the other available details.")
-    has_receipt_evidence = bool(picture or facts or components or place.get("venue") or place.get("city"))
+    has_receipt_evidence = bool(picture or facts or goods or components or place.get("venue") or place.get("city"))
     rich = ai.generate_rich_descriptions and has_receipt_evidence
     if rich:
         properties["description"] = {"type": ["string", "null"]}
@@ -125,6 +126,7 @@ def suggest_receipt_details(
         **({"printed_merchant_place": place} if place else {}),
         "purchase_facts": facts,
         "payable_components": components,
+        "purchased_items": goods,
         "receipt_currency": str(details.get("currency") or ""),
     }
 

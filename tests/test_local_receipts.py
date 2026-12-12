@@ -333,7 +333,7 @@ class LocalReceiptTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(printed_purchase_date(text, allow_timestamp=True), expected)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Uses macOS text recognition")
+    @unittest.skipUnless(sys.platform in {"darwin", "win32"}, "Uses on-device text recognition")
     def test_recovers_printed_timestamp_from_a_photo_without_qwen(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "receipt.png"
@@ -419,7 +419,7 @@ class LocalReceiptTests(unittest.TestCase):
             )
             self.assertFalse(receipt["receipt_date"])
 
-    @unittest.skipUnless(sys.platform == "darwin", "Uses macOS text recognition for PDF image pages")
+    @unittest.skipUnless(sys.platform in {"darwin", "win32"}, "Uses on-device text recognition for PDF image pages")
     def test_mixed_pdf_uses_ocr_for_an_image_page_and_keeps_the_text_page(self):
         with tempfile.TemporaryDirectory() as temp, patch("local_receipts.local_reader") as factory:
             root = Path(temp)

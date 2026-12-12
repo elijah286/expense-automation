@@ -34,7 +34,7 @@ from local_qwen import LocalScanCancelled
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation, receipt_scan_conflicts
-from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
+from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_photo, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
 from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
@@ -1069,8 +1069,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 @app.get("/api/image")
 async def serve_image(path: str, thumbnail: bool = False) -> Response:
     p = Path(path).expanduser()
-    if not thumbnail or p.suffix.lower() == ".heic":
-        # WebKit can decode HEIC natively, even without a Pillow HEIC decoder.
+    if not thumbnail and p.suffix.lower() in {".heic", ".heif", ".tiff", ".tif"}:
+        try:
+            data = await asyncio.wrap_future(IMAGE_THUMBNAIL_RENDERER.submit(converted_photo, p))
+            return Response(content=data, media_type="image/jpeg")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return Response(status_code=422, content="Could not render receipt")
+    if not thumbnail:
         if await run.io_bound(p.is_file):
             return FileResponse(p)
         return Response(status_code=404, content="Not found")
@@ -1098,24 +1103,28 @@ async def serve_pdf_thumb(path: str, thumbnail: bool = False) -> Response:
         return Response(status_code=500, content="Could not render PDF thumbnail")
 
 
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tiff", ".pdf"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".pdf", ".eml"}
 
 
 @app.post("/api/upload")
 async def api_upload(request: Request, files: list[UploadFile]) -> JSONResponse:
     report_id = (request.query_params.get("report") or "").strip()
     imported: list[str] = []
+    accepted = 0
     for f in files:
         ext = Path(f.filename or "").suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             continue
-        content = await f.read()
-        dest = svc.import_uploaded_content(f.filename or "upload", content)
-        if dest:
+        if ext == ".eml":
+            if paths := await asyncio.to_thread(svc.import_email_content, await f.read(32 * 1024 * 1024 + 1)):
+                imported.extend(paths)
+                accepted += 1
+        elif dest := svc.import_uploaded_content(f.filename or "upload", await f.read()):
             imported.append(dest)
+            accepted += 1
     if report_id and imported:
         svc.assign_receipts_to_report(imported, report_id)
-    return JSONResponse({"imported": imported, "count": len(imported)})
+    return JSONResponse({"imported": imported, "count": len(imported), "accepted": accepted})
 
 
 def _request_task_cancel() -> None:
@@ -3518,7 +3527,7 @@ def _dashboard_next_step(
         detail = "Add the receipts you have, or review the remaining items in Matching."
         matching_link = True
     elif stats.not_assessed and not stats.total_receipts:
-        title, detail = "Add your receipts", "Drop photos or PDFs to start pairing them with your card charges."
+        title, detail = "Add your receipts", "Drop photos, PDFs or .eml files to pair them with your card charges."
     elif stats.not_assessed:
         title = "Find matches first"
         detail = "Run Auto-Match to check your receipts. Unmatched transactions are not necessarily missing a receipt."
@@ -3553,7 +3562,7 @@ def _dashboard_next_step(
             ui.icon("file_upload", size="sm").props('aria-hidden="true"')
             with ui.column().classes("gap-0"):
                 ui.label("Drop receipts here").classes("font-semibold")
-                ui.label("Photos or PDFs").classes("dashboard-muted text-xs")
+                ui.label("Photos, PDFs or .eml files").classes("dashboard-muted text-xs")
             pick = ui.button("Choose files", color=None).props("no-caps").on(
                 "click", js_handler="() => window.eaReceiptImport.pickFiles()",
             )
@@ -3732,7 +3741,7 @@ def _receipt_import_html(report_id: str) -> str:
         card.innerHTML =
             '<span class="material-icons" style="font-size:46px;color:#3b82f6">cloud_upload</span>'
             + '<div style="font-size:1.2rem;font-weight:700;color:#1e293b">Drop to add files</div>'
-            + '<div style="font-size:0.85rem;color:#64748b">Photos or PDFs &mdash; JPG, PNG, HEIC, PDF&hellip;</div>';
+            + '<div style="font-size:0.85rem;color:#64748b">Photos, PDFs or exported email &mdash; JPG, PNG, HEIC, PDF, EML&hellip;</div>';
         el.appendChild(card);
         document.body.appendChild(el);
         return el;
@@ -3763,7 +3772,7 @@ def _receipt_import_html(report_id: str) -> str:
             return dot > 0 && extensions.includes(file.name.slice(dot).toLowerCase());
         });
         if (!files.length) {
-            notify("Only images or PDFs can be added.", "warning");
+            notify("Choose images, PDFs or exported email (.eml).", "warning");
             return;
         }
         const form = new FormData();
@@ -3776,7 +3785,7 @@ def _receipt_import_html(report_id: str) -> str:
         try {
             const response = await fetch("/api/upload" + reportQuery, {method: "POST", body: form});
             if (!response.ok) throw new Error(`Upload returned HTTP ${response.status}`);
-            const {imported} = await response.json();
+            const {imported, accepted} = await response.json();
             if (!Array.isArray(imported) || !imported.every(path => typeof path === "string")) {
                 throw new Error("Missing imported receipt paths");
             }
@@ -3785,7 +3794,7 @@ def _receipt_import_html(report_id: str) -> str:
                 return;
             }
             sessionStorage.setItem(storageKey, JSON.stringify({
-                imported, skipped: dropped.length - imported.length,
+                imported, skipped: dropped.length - (accepted ?? imported.length),
             }));
             location.assign("/documents" + reportQuery);
         } catch (error) {
@@ -4493,6 +4502,9 @@ async def page_documents(request: Request):
                 async with _documents_mutation_lock:
                     updated = await run.io_bound(svc.update_receipt_fields, doc.source_file, {field: value})
                 if not updated:
+                    if field == "receipt_date" and value:
+                        ui.notify("Could not save the date. Use a valid YYYY-MM-DD date.", type="warning")
+                        return
                     ui.notify(f"Could not update {label.lower()} for this receipt.", type="warning")
                     return
                 ui.notify(f"{label} updated", type="positive")
@@ -4556,6 +4568,10 @@ async def page_documents(request: Request):
                         date_input.on("blur", _save_date)
                         date_input.on("keydown.enter", _save_date)
 
+                    if isinstance(literal := raw.get("printed_date"), str) and literal.strip() and literal != doc.date:
+                        ui.label(f"Transcribed date: {literal[:160]}").classes("text-xs text-slate-500")
+                    if raw.get("date_source") == "seller_locale":
+                        ui.label("Date order from the printed seller location or format").classes("text-xs text-slate-500")
                     if doc.photo_taken_date:
                         ui.label(f"Photo taken: {doc.photo_taken_date}").classes("text-xs text-slate-500")
 
@@ -4710,6 +4726,21 @@ async def page_documents(request: Request):
                                                     else:
                                                         ui.label("—").classes("text-xs text-slate-300")
 
+                    from receipt_ai import purchased_items
+                    goods = purchased_items(raw.get("purchased_items"))
+                    if goods:
+                        with ui.element("div").classes("mt-4"):
+                            ui.label("Items purchased").classes("text-xs font-semibold text-slate-400 mb-2")
+                            for item in goods:
+                                unit = item.get("currency") or doc.currency
+                                parts = []
+                                if "quantity" in item:
+                                    parts.append(f'Qty {item["quantity"]}')
+                                if "unit_price" in item:
+                                    parts.append(f'{unit} {item["unit_price"]} each'.strip())
+                                if "line_total" in item:
+                                    parts.append(f'{unit} {item["line_total"]}'.strip())
+                                ui.label(" · ".join([item["description"], *parts])).classes("text-xs")
                     facts = raw.get("purchase_facts")
                     if isinstance(facts, list) and facts:
                         translations = raw.get("purchase_fact_translations")
@@ -6609,6 +6640,12 @@ def page_matching(request: Request):
             _render_all()
             ui.notify("Match rejected", type="warning")
 
+        def _reconsider(lid: str):
+            svc.reconsider_receipts(lid)
+            _refresh_queue()
+            _render_all()
+            ui.notify("Previous receipts can be suggested on the next match run.")
+
         def _live_match_update():
             _refresh_queue()
             if state["_queue_sig"] != _match_queue_sig():
@@ -7115,6 +7152,11 @@ def page_matching(request: Request):
                             ui.button("Rejected", icon="close").props(
                                 'color=negative no-caps unelevated size=sm aria-pressed=true'
                             ).classes("action-btn").disable()
+
+                        if t.has_rejections:
+                            ui.button(
+                                "Undo rejections", icon="undo", on_click=lambda _, lid=lid: _reconsider(lid),
+                            ).props("no-caps outline size=sm").classes("action-btn")
 
                         if not item.receipt and not t.receipt_missing:
                             ui.button(

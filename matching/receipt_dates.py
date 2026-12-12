@@ -10,7 +10,7 @@ from functools import lru_cache
 
 from babel import Locale, UnknownLocaleError, localedata
 from babel.core import get_global
-from babel.dates import get_date_format, get_month_names
+from babel.dates import get_date_format, get_day_names, get_month_names
 
 
 _FORMAT_PART = r"(?:d{1,2}|m{1,2}|t{1,2}|y{1,2}|y{4}|j{1,2}|j{4}|a{2}|a{4})"
@@ -53,10 +53,10 @@ _PURCHASE_LABEL = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _CLOCK = (
-    r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:[ \t]*[AP]M)?"
-    r"(?:[ \t]*(?:Z|[+-]\d{2}:?\d{2}|\([A-Z]{2,5}\))|[ \t]+(?-i:[A-Z]{2,5}))?"
+    r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d{1,6})?)?(?:[ \t]*[AP]\.?[ \t]*M\.?)?"
+    r"(?:[ \t]*(?:Z|(?:(?:UTC|GMT)[ \t]*)?[+-](?:[01]?\d|2[0-3])(?::?[0-5]\d)?|\([A-Z]{2,5}\))|[ \t]+(?-i:[A-Z]{2,5}))?"
 )
-_TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:\s+|T){_CLOCK}", re.IGNORECASE)
+_TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:[ \t]*(?:,|T)[ \t]*|[ \t]+(?:(?:-|at)[ \t]+)?){_CLOCK}", re.IGNORECASE)
 _SALE_TIME_LABEL = re.compile(r"^(?:trans(?:action)?|sale)[ \t]+time[ \t]*:[ \t]*", re.IGNORECASE)
 _OPEN_TIME_LABEL = re.compile(r"^open(?:ed)?[ \t]*:[ \t]*", re.IGNORECASE)
 _CHECK_NUMBER = re.compile(r"\b(?:chk|check)[ \t:#]+\d+\b", re.IGNORECASE)
@@ -274,10 +274,34 @@ def _named_date(value: str, locale: Locale | None) -> set[date] | None:
     return {result for month in months for result in _calendar_date(year, month, int(day))}
 
 
+_WEEKDAY = re.compile(r"^([^\W\d_]{2,20}(?:-[^\W\d_]+)?)\.?[,]?\s+(.+)$")
+
+
+@lru_cache(maxsize=1)
+def _weekdays() -> dict[str, set[int]]:
+    names = defaultdict(set)
+    for language in localedata.locale_identifiers():
+        if "_" not in language:
+            for width in ("wide", "abbreviated"):
+                for index, name in get_day_names(width, locale=language).items():
+                    names[_month_key(name)].add(index)
+    return names
+
+
 def _date_candidates(value: str, *, declared: str = "", region: str = "", locale: Locale | None = None) -> set[date] | None:
     value = value.strip()
     if match := _TIMESTAMP.fullmatch(value):
         value = match["day"]
+    # Try the entire date first. Some month abbreviations are weekdays in other languages.
+    days = _dates_without_weekday(value, declared, region, locale)
+    if days is None and (prefix := _WEEKDAY.fullmatch(value)):
+        if weekdays := _weekdays().get(prefix[1].casefold()):
+            days = _dates_without_weekday(prefix[2], declared, region, locale)
+            return {day for day in days or () if day.weekday() in weekdays}
+    return days
+
+
+def _dates_without_weekday(value: str, declared: str, region: str, locale: Locale | None) -> set[date] | None:
     if match := _EAST_ASIAN_NUMERIC.fullmatch(value):
         return _calendar_date(match[1], int(match[2]), int(match[3]))
     if match := _NUMERIC.fullmatch(value):
@@ -314,6 +338,21 @@ def _plausible_purchase_day(dates: set[date]) -> str:
 def read_printed_date(value: object) -> str:
     """Normalize a date when its printed text yields one plausible purchase day."""
     dates = _date_candidates(_normalized(value.strip()[:160])) if isinstance(value, str) else None
+    return _plausible_purchase_day(dates) if dates else ""
+
+
+def date_from_literal(value: object, text: str) -> str:
+    """Revisit an ambiguous transcription only if the original contains it and supplies the locale."""
+    if not isinstance(value, str) or not value.strip() or not text:
+        return ""
+    literal = _normalized(value.strip()[:160])
+    text = _normalized(text)
+    if literal.casefold() not in text.casefold() or _NON_PURCHASE_DATE.search(text):
+        return ""
+    declared, region, locale, _ = _header_hints(text)
+    if len(declared) > 1 or not (declared or region or locale):
+        return ""
+    dates = _date_candidates(literal, declared=next(iter(declared), ""), region=region, locale=locale)
     return _plausible_purchase_day(dates) if dates else ""
 
 

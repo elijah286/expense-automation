@@ -33,7 +33,7 @@ def english_translation(original: object, english: object) -> str:
 def receipt_scan_conflicts(receipt: Mapping[str, object]) -> list[str]:
     return [label for key, label in (
         ("total_amount_conflict", "total"), ("currency_conflict", "currency"),
-        ("card_charge_conflict", "card payments"),
+        ("card_charge_conflict", "card payments"), ("incomplete_pages", "page verification"),
     ) if receipt.get(key) is True]
 
 
@@ -69,7 +69,7 @@ CARD_PAYMENTS_SCHEMA = {
 CARD_PAYMENTS_PROMPT = (
     "Set card_payments to [] unless the receipt explicitly documents two to four separate, completed card "
     "payments in the same currency. For each, copy the amount, ISO currency, and short printed payment label "
-    "(such as Fare charged or Tip charged). Omit card numbers and references. A tip shown in the total, "
+    "(such as Fare charged or Tip charged). If both labels are present, copy both rows into card_payments. Omit card numbers and references. A tip shown in the total, "
     "item prices, split tender estimates, pre-tip authorizations, and currency conversions are not separate payments. "
 )
 
@@ -83,3 +83,42 @@ def structured_json_format(name: str, properties: dict[str, Any]) -> ResponseTex
             "schema": json_object_schema(properties),
         },
     }
+
+
+PURCHASE_ITEMS_SCHEMA = {
+    "type": "array", "items": json_object_schema({
+        "description": {"type": "string"},
+        "quantity": {"type": ["number", "null"]},
+        "unit_price": {"type": ["number", "null"]},
+        "line_total": {"type": ["number", "null"]},
+        "currency": {"type": ["string", "null"]},
+    }),
+}
+PURCHASE_ITEMS_PROMPT = (
+    "In purchased_items transcribe actual goods or services in order, one row per printed item. "
+    "Preserve original descriptions and repeated items. Copy quantity, unit_price and line_total only "
+    "where shown. Use null for missing values or currency inherited from the receipt. Never calculate prices. "
+    "Exclude subtotals, tax, tips, payments, personal identifiers and account details. Use [] if none. "
+)
+
+
+def purchased_items(rows: object) -> list[dict]:
+    """Keep original merchandise separate from the settlement evidence."""
+    if not isinstance(rows, list):
+        return []
+    items = []
+    for row in rows[:100]:
+        if not isinstance(row, dict) or not isinstance(row.get("description"), str):
+            continue
+        if not (description := " ".join(row["description"].split())[:200]):
+            continue
+        item = {"description": description}
+        for field in ("quantity", "unit_price", "line_total"):
+            value = row.get(field)
+            if type(value) in (int, float) and -1e12 < value < 1e12:
+                item[field] = value
+        code = row.get("currency")
+        if isinstance(code, str) and len(code.strip()) == 3 and code.strip().isascii() and code.strip().isalpha():
+            item["currency"] = code.strip().upper()
+        items.append(item)
+    return items

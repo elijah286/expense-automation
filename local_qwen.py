@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 import httpx
 
 from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT
-from receipt_ai import CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, SCAN_TRANSLATION_INSTRUCTIONS
+from receipt_ai import CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, PURCHASE_ITEMS_PROMPT, PURCHASE_ITEMS_SCHEMA, SCAN_TRANSLATION_INSTRUCTIONS
 
 
 LOCAL_MODEL_NAME = "Qwen3-VL-2B-Instruct"
@@ -77,9 +77,10 @@ RECEIPT_SCAN_SCHEMA = {
             for key in _FIELDS
         },
         "card_payments": CARD_PAYMENTS_SCHEMA,
+        "purchased_items": PURCHASE_ITEMS_SCHEMA,
         "purchase_facts": {"type": "array", "items": {"type": "string"}},
     },
-    "required": [*_FIELDS, "card_payments", "purchase_facts"],
+    "required": [*_FIELDS, "card_payments", "purchased_items", "purchase_facts"],
     "additionalProperties": False,
 }
 RECEIPT_SCAN_PROMPT = (
@@ -98,7 +99,7 @@ RECEIPT_SCAN_PROMPT = (
     "Never report a quote, exchange rate, authorization hold, or estimated conversion as a charge. "
     "Copy the printed subtotal, tax, tip_amount, and pre_tip_amount only when shown. Keep a pre-tip amount "
     "separate from the final total, including when a tip or final total is handwritten. Do not calculate missing amounts. "
-    f"{CARD_PAYMENTS_PROMPT}"
+    f"{CARD_PAYMENTS_PROMPT}{PURCHASE_ITEMS_PROMPT}Copy at most 16 purchased_items per page. "
     "Use purchase_facts for up to four short, printed details about what was bought: item names, quantities, service "
     "time, lodging nights, or trip endpoints. Leave out personal names, addresses, card or account information, "
     "and document or transaction IDs. Do not infer a business purpose. Use [] if none, and null for unverified scalar fields."
@@ -313,7 +314,7 @@ def _read_image(
         "--json-schema", json.dumps(schema),
         "-ngl", "99" if accelerated else "0",
         "-t", str(min(4, os.cpu_count() or 1)), "-c", "4096",
-        "-n", "450" if "card_payments" in schema["properties"] else "200", "--temp", "0", "--seed", "42",
+        "-n", "1400" if "card_payments" in schema["properties"] else "200", "--temp", "0", "--seed", "42",
     ]
     chat_input = None
     if picture is None:

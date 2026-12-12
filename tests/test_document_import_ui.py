@@ -165,7 +165,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.addCleanup(self.setup_marker.touch)
         self.page.goto(self.base + "/history")
         self._drop_files("not-a-receipt.txt")
-        expect(self.page.get_by_text("Only images or PDFs can be added.", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("Choose images, PDFs or exported email (.eml).", exact=True)).to_be_visible()
         expect(self.page).to_have_url(self.base + "/history")
 
         self._drop_files("without-setup.png")

@@ -30,10 +30,12 @@ class CardPayment:
     amount: Decimal
     currency: str
     label: str
+    repeated_amount: bool = False
 
     @property
     def key(self) -> str:
-        return f"{self.currency}:{self.amount.normalize():f}"
+        suffix = ":" + _label_key(self.label) if self.repeated_amount else ""
+        return f"{self.currency}:{self.amount.normalize():f}{suffix}"
 
 
 def _number(value: object) -> Decimal | None:
@@ -86,9 +88,12 @@ def separate_card_payments(receipt: dict[str, Any]) -> tuple[CardPayment, ...]:
             return ()
         labels.add(key)
         payments.append(CardPayment(amount, currency, label))
-    if len({p.amount for p in payments}) != len(payments) or sum(p.amount for p in payments) != total:
+    if sum(p.amount for p in payments) != total:
         return ()
-    return tuple(sorted(payments, key=lambda p: p.amount))
+    return tuple(
+        CardPayment(p.amount, p.currency, p.label, sum(other.amount == p.amount for other in payments) > 1)
+        for p in sorted(payments, key=lambda p: (p.amount, _label_key(p.label)))
+    )
 
 
 def normalize_card_payments(receipt: dict[str, Any]) -> None:
