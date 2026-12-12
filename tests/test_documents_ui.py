@@ -11,6 +11,7 @@ from starlette.requests import Request
 from expense_lines_cache import (
     save_analyses_snapshot,
     save_expense_lines_cache,
+    save_pending_deletions,
     save_receipt_line_matches,
     save_submitted_receipts,
 )
@@ -118,6 +119,30 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         save_expense_lines_cache(self.data_dir, self.lines)
         await self.render()
         self.assertIn("· USD transaction total: $1,000.30 (3 without USD amounts)", self.labels())
+
+    async def test_documents_identifies_missing_originals_without_counting_archives_or_deletions(self):
+        missing = self.data_dir / "reimport-me.png"
+        archived = self.data_dir / "archived.png"
+        pending = self.data_dir / "pending.png"
+        available = self.data_dir / "available.png"
+        archived.write_bytes(b"synthetic archive receipt")
+        available.touch()
+        self.service.history.create({
+            "submitted_at": "2026-03-19",
+            "receipts": [{"source_file": str(archived)}],
+        })
+        archived.unlink()
+        save_pending_deletions(self.data_dir, {"old-report": {"receipt_files": [str(pending)]}})
+        atomic_write_json(self.data_dir / "state.json", {
+            "receipt_paths": [str(path) for path in (missing, archived, pending, available)],
+        })
+
+        await self.render()
+
+        self.assertIn("1 receipt original unavailable", self.labels())
+        self.assertIn(missing.name, self.labels())
+        self.assertNotIn(archived.name, self.labels())
+        self.assertNotIn(pending.name, self.labels())
 
     def test_clearing_scans_preserves_files_and_links_after_reopening(self):
         names = ("hotel.png", "cafe.png", "duplicate.png", "used.png", "unmatched.png", "unscanned.png")

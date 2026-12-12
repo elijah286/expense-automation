@@ -3492,7 +3492,7 @@ async def page_documents(request: Request):
         summary_state = None
         report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
-        def _read_document_snapshot() -> tuple[dict[str, ReceiptDoc], dict[str, Decimal | None], bool]:
+        def _read_document_snapshot() -> tuple[dict[str, ReceiptDoc], dict[str, Decimal | None], bool, list[str]]:
             receipts = svc.get_receipts()
             has_scans = any(r.analyzed for r in receipts)
             if report_scope is not None:
@@ -3510,21 +3510,43 @@ async def page_documents(request: Request):
                 {r.source_file: r for r in receipts},
                 svc.get_usd_transaction_amounts(line_ids, report_id=report_scope),
                 has_scans,
+                svc.get_unavailable_receipt_files(),
             )
 
         initial_snapshot = await run.io_bound(_read_document_snapshot)
         if initial_snapshot is None:
             return
-        receipt_snapshot, usd_amounts, has_scans = initial_snapshot
+        receipt_snapshot, usd_amounts, has_scans, missing_receipts = initial_snapshot
         refresh_lock = asyncio.Lock()
 
+        @ui.refreshable
+        def _render_unavailable_receipts():
+            if not missing_receipts:
+                return
+            count = len(missing_receipts)
+            with ui.element("details").classes("w-full mb-4 px-4 py-3 rounded-lg").style(
+                "background:var(--bg-surface);border:1px solid var(--border-default)"
+            ):
+                with ui.element("summary").classes("cursor-pointer font-semibold"):
+                    ui.label(f"{count} receipt original{'s' if count != 1 else ''} unavailable").classes("inline")
+                ui.label(
+                    "These originals are no longer at their import paths. Use Add Files to re-import them."
+                ).classes("text-sm mt-2")
+                with ui.element("ul").classes("list-disc pl-5 mt-2 max-h-48 overflow-auto"):
+                    for path in missing_receipts:
+                        with ui.element("li").classes("text-sm break-all"):
+                            ui.label(Path(path).name)
+
         async def _refresh_documents():
-            nonlocal receipt_snapshot, usd_amounts, has_scans
+            nonlocal receipt_snapshot, usd_amounts, has_scans, missing_receipts
             async with refresh_lock:
                 snapshot = await run.io_bound(_read_document_snapshot)
                 if snapshot is None or results_container.is_deleted:
                     return
-                receipts, amounts, any_scans = snapshot
+                receipts, amounts, any_scans, unavailable = snapshot
+                if unavailable != missing_receipts:
+                    missing_receipts = unavailable
+                    _render_unavailable_receipts.refresh()
                 if receipts == receipt_snapshot and amounts == usd_amounts and any_scans == has_scans:
                     return
                 usd_amounts = amounts
@@ -3688,7 +3710,11 @@ async def page_documents(request: Request):
                 return
             cnt = sum(1 for r in receipts if not r.analyzed)
             if not cnt:
-                ui.notify("All receipts already reviewed", type="info")
+                await _refresh_documents()
+                if missing_receipts:
+                    ui.notify("Re-import the unavailable receipt originals before scanning them.", type="warning")
+                else:
+                    ui.notify("All receipts already reviewed", type="info")
                 return
 
             def on_started():
@@ -4274,6 +4300,9 @@ async def page_documents(request: Request):
                 ui.button("Add Files", icon="upload_file").props(
                     "color=primary no-caps unelevated"
                 ).classes("action-btn").on("click", js_handler="() => window.eaReceiptImport.pickFiles()")
+
+        with header_container:
+            _render_unavailable_receipts()
 
         with search_container:
             with ui.element("div").style(

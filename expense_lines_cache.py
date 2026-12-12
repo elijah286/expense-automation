@@ -116,7 +116,8 @@ def load_expense_lines_cache(app_dir: Path) -> tuple[list[dict[str, Any]], dict[
     return [x for x in lines if isinstance(x, dict)], raw
 
 
-def _credit_transaction_key(row: dict[str, Any]) -> tuple[str, ...]:
+def credit_transaction_key(row: dict[str, Any]) -> tuple[str, ...]:
+    """Use Oracle's receipt fields without relying on row position or a local ID."""
     return tuple(str(row.get(field) or "").strip() for field in (
         "merchant_name", "transaction_date", "currency", "amount",
     ))
@@ -140,14 +141,14 @@ def reconcile_scraped_transactions(
 
     old_rows: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in before:
-        old_rows[_credit_transaction_key(row)].append(row)
+        old_rows[credit_transaction_key(row)].append(row)
     old_counts = Counter({key: len(group) for key, group in old_rows.items()})
-    new_counts = Counter(map(_credit_transaction_key, rows))
+    new_counts = Counter(map(credit_transaction_key, rows))
     overlap = old_counts & new_counts
 
     active = []
     for row in rows:
-        key = _credit_transaction_key(row)
+        key = credit_transaction_key(row)
         # A row position cannot distinguish two otherwise identical charges.
         old = old_rows[key][0] if old_counts[key] == new_counts[key] == 1 else {}
         active.append({**old, **row, "line_id": old.get("line_id") or uuid4().hex})

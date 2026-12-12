@@ -329,6 +329,59 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.assertIn("No new receipts were linked. Kept 1 existing receipt link.", outcome["notice"])
             self.assertEqual(load_receipt_line_matches(root)["line-1"], matched)
 
+    def test_missing_originals_are_reported_without_blocking_available_matches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ready = root / "receipt.pdf"
+            ready.touch()
+            atomic_write_json(root / "state.json", {"receipt_paths": [str(ready), str(root / "missing.pdf")]})
+            service = ExpenseService(root)
+            save_expense_lines_cache(root, [{**LINE, "transaction_date": RECEIPT["receipt_date"]}])
+            save_analyses_snapshot(root, [{**RECEIPT, "source_file": str(ready)}])
+            with patch("local_receipts.local_reader") as scan:
+                notice = service.analyze_receipts(ai=LOCAL_AI)
+                scan.assert_not_called()
+            self.assertEqual(notice["analyzed"], 0)
+            self.assertIn("1 original receipt file is unavailable", notice["message"])
+
+            outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
+
+            self.assertEqual(outcome["deterministic_updated"], 1)
+            self.assertIn("Re-import it from Documents > Add Files", outcome["notice"])
+            self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(ready))
+
+    def test_matching_reports_unique_archived_charge_overlap_without_restoring_receipts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archived = root / "history-source.png"
+            archived.write_bytes(b"synthetic archived receipt")
+            original = {**LINE, "line_id": "old-id", "amount": "65.00"}
+            repeated = {**LINE, "line_id": "old-duplicate", "amount": "44.25"}
+            service = ExpenseService(root)
+            service.history.create({
+                "submitted_at": "2026-03-19",
+                "receipts": [{"source_file": str(archived)}],
+                "expenses": [
+                    {"kind": "credit_card", "raw_line": line, "receipt_sources": [str(archived)]}
+                    for line in (original, repeated)
+                ],
+            })
+            archived.unlink()
+            save_expense_lines_cache(root, [
+                {**original, "line_id": "new-id"},
+                {**repeated, "line_id": "duplicate-1"},
+                {**repeated, "line_id": "duplicate-2"},
+                {**LINE, "transaction_date": RECEIPT["receipt_date"]},
+            ])
+            save_analyses_snapshot(root, [RECEIPT])
+
+            outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
+
+            self.assertIn("History lists receipt copies for 1 matching imported charge.", outcome["notice"])
+            self.assertIn("Check their Oracle status", outcome["notice"])
+            self.assertFalse(archived.exists())
+            self.assertFalse(load_receipt_line_matches(root)["new-id"]["best_receipt"])
+
     def test_matching_counts_only_pixel_identical_copies_once(self):
         for identical, reserved in ((True, False), (True, True), (False, False)):
             with self.subTest(identical=identical, reserved=reserved), tempfile.TemporaryDirectory() as temp:
