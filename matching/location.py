@@ -41,6 +41,17 @@ def _words(value: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", "".join(c for c in folded if not unicodedata.combining(c))))
 
 
+def same_merchant_place(first: object, second: object) -> bool:
+    """Compare stated places as a ranking hint, without reading photo metadata."""
+    a, b = merchant_location(first), merchant_location(second)
+    city = _words(a.get("city", ""))
+    qualifiers = [
+        _words(a[field]) == _words(b[field])
+        for field in ("region", "country") if a.get(field) and b.get(field)
+    ]
+    return bool(city and city == _words(b.get("city", "")) and qualifiers and all(qualifiers))
+
+
 def printed_place_matches(location: dict[str, str], vendor: object, text: str) -> bool:
     """Use city plus region/country in the seller's header, not a customer address."""
     city = _words(location.get("city", ""))

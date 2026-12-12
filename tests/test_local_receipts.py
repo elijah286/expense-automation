@@ -20,8 +20,9 @@ from expense_lines_cache import (
 from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
-from local_receipts import _merge_pages, _purchase_date_from_text, analyze_receipts_locally, recover_purchase_date
+from local_receipts import _merge_pages, analyze_receipts_locally, recover_purchase_date
 from matching.pipeline import receipt_match_evidence
+from matching.receipt_dates import printed_purchase_date
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
@@ -46,9 +47,16 @@ class LocalReceiptTests(unittest.TestCase):
         for raw, expected in (
             ("19.03.26 14:20", "2026-03-19"),
             ("9 Nov '26 4:32 PM", "2026-11-09"),
-            ("19 MAR\u201926 8:42AM", "2026-03-19"),
+            ("19 MARCH\u201926 8:42AM", "2026-03-19"),
             ("29 Feb '26 4:32 PM", ""),
+            ("12 de novembro de 2026", "2026-11-12"),
+            ("12. März 2026", "2026-03-12"),
+            ("12 марта 2026", "2026-03-12"),
+            ("١٢ نوفمبر ٢٠٢٦", "2026-11-12"),
+            ("２０２６年１１月１２日", "2026-11-12"),
+            ("2026년 11월 12일", "2026-11-12"),
             ("03/04/26", ""),
+            ("03.04.2026", ""),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(_merge_pages([{**_RECEIPT, "receipt_date": raw}])["receipt_date"], expected)
@@ -58,12 +66,65 @@ class LocalReceiptTests(unittest.TestCase):
             "Print date\n03/19/2026 08:42AM",
             "03/04/2026 08:42AM",
             "03/19/2026 08:42AM\n03/20/2026 09:42AM",
+            "REPRINT: 1\n19 MARCH '26 8:42AM",
+            "19 MARCH '26 8:42AM\n**** REPRINT: 1 ****\n20 MARCH '26 9:42AM",
         ):
             with self.subTest(text=text):
-                self.assertEqual(_purchase_date_from_text(text, allow_timestamp=True), "")
+                self.assertFalse(printed_purchase_date(text, allow_timestamp=True))
         self.assertEqual(
-            _purchase_date_from_text("03/19/2026 08:42AM", allow_timestamp=True), "2026-03-19",
+            printed_purchase_date("03/19/2026 08:42AM", allow_timestamp=True), "2026-03-19",
         )
+        self.assertEqual(
+            printed_purchase_date(
+                "19 MARCH '26 8:42AM\n**** REPRINT: 1 ****\n19 MARCH '26 8:42AM", allow_timestamp=True,
+            ),
+            "2026-03-19",
+        )
+
+    def test_numeric_receipt_date_uses_printed_format_or_seller_locale_not_currency(self):
+        seller = "Example restaurant\nRFC: ZZZ010101XX0\nC.P. 12345"
+        stamp = "12/11/2026 08:10:26 AM"
+        examples = (
+            (f"{seller}\nFOLIO: 100\n{stamp}", "2026-11-12"),
+            ("Example restaurant\nRFC: ZZZ010101XX0\nMexico\nPurchase date: 12/11/2026", "2026-11-12"),
+            (f"Country: United States\n{stamp}\nTOTAL EUR 84.50", "2026-12-11"),
+            (f"Country: GB\n{stamp}\nTOTAL JPY 2500", "2026-11-12"),
+            (f"País: Brasil\n{stamp}", "2026-11-12"),
+            (f"Land: Deutschland\n{stamp}", "2026-11-12"),
+            (f"Locale: en-IN\n{stamp}", "2026-11-12"),
+            ("Country: JP\n購入日: 2026年11月12日", "2026-11-12"),
+            ("Country: JP\nPurchase date (YY/MM/DD): 26/11/12", "2026-11-12"),
+            ("Date d'achat (JJ/MM/AAAA): 12/11/2026", "2026-11-12"),
+            ("Datumsformat: TT.MM.JJJJ\nKaufdatum: 12.11.2026", "2026-11-12"),
+            ("Country: JP\nPurchase date: 26/11/12", ""),
+            ("Country: CA\nPurchase date: 12/11/2026", ""),
+            (f"Locale: en-US\nCountry: GB\n{stamp}", ""),
+            (f"Country: US\nCountry: GB\n{stamp}", ""),
+            (f"Example restaurant\nTOTAL MXN 375.00\n{stamp}", ""),
+            (f"Example restaurant\nRFC: ZZZ010101XX0\n{stamp}", ""),
+            (f"Example restaurant\nBill to:\nRFC: ZZZ010101XX0\nC.P. 12345\n{stamp}", ""),
+            (f"Example restaurant\nBill to:\nCountry: US\n{stamp}", ""),
+            (f"{seller}\nDate format: MM/DD/YYYY\n{stamp}", "2026-12-11"),
+            (f"Date format: MM/DD/YYYY\nDate format: DD/MM/YYYY\n{stamp}", ""),
+            (f"{seller}\nPrint date\n{stamp}", ""),
+            ("打印日期\n２０２６年１１月１２日 08:10:26", ""),
+        )
+        for text, expected in examples:
+            with self.subTest(text=text):
+                self.assertEqual(printed_purchase_date(text, allow_timestamp=True) or "", expected)
+
+    def test_written_month_or_repeat_date_can_resolve_otherwise_ambiguous_dates(self):
+        examples = (
+            ("Purchase date: 12/11/2026\nDate de paiement: 12 novembre 2026", "2026-11-12"),
+            ("Purchase date: 12/11/2026\nDate de paiement: 10 novembre 2026", ""),
+            ("Locale: en-GB\nPurchase date: 19 MAR'26", "2026-03-19"),
+            ("Locale: teo-UG\nPurchase date: 19 MAR'26", "2026-05-19"),
+            ("Purchase date: 19 MAR'26", "2026-03-19"),
+            ("19 MAR'26 08:42AM", ""),
+        )
+        for text, expected in examples:
+            with self.subTest(text=text):
+                self.assertEqual(printed_purchase_date(text, allow_timestamp=True), expected)
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses macOS text recognition")
     def test_recovers_printed_timestamp_from_a_photo_without_qwen(self):
@@ -114,6 +175,8 @@ class LocalReceiptTests(unittest.TestCase):
         primary = {**_RECEIPT, "receipt_date": None}
         cases = (
             ("Date de paiement: 19.03.26\nPrint date: 2026-03-21", "2026-03-19"),
+            ("Example cafe\nRFC: ZZZ010101XX0\nC.P. 12345\nFecha de compra: 12/11/2026", "2026-11-12"),
+            ("Country: United States\nPurchase date: 12/11/2026", "2026-12-11"),
             ("Purchase date: 03/04/26", ""),
             ("Print date: 2026-03-19", ""),
             ("Date paid: 2026-03-19\nSale date: 2026-03-20", ""),

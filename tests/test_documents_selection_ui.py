@@ -32,7 +32,13 @@ root = Path(sys.argv[1])
 web.env_paths.user_data_dir = lambda: root
 import web.app as module
 import browser_automation
-from expense_lines_cache import save_analyses_snapshot
+from expense_lines_cache import (
+    save_analyses_snapshot,
+    save_expense_lines_cache,
+    save_receipt_line_matches,
+    save_submitted_receipts,
+)
+from persistence.atomic_json import atomic_write_json
 from web.service import ExpenseService
 module.svc = ExpenseService(root)
 module.svc.credentials_ready = lambda: True
@@ -103,13 +109,29 @@ for i in range(int(sys.argv[3])):
     analyses.append({"source_file": str(path), "vendor": f"{vendor} {i:03d}",
                      "total_amount": "12.50", "currency": "USD", "confidence": 0.99})
 save_analyses_snapshot(root, analyses)
+if sys.argv[6] == "linked":
+    save_expense_lines_cache(root, [{"line_id": "matched"}, {"line_id": "used"}])
+    save_receipt_line_matches(root, {
+        "matched": {"best_receipt": analyses[0]["source_file"], "confidence": 0.99},
+    })
+    save_submitted_receipts(root, {analyses[1]["source_file"]: {"line_id": "used"}})
+if sys.argv[5] == "missing" or sys.argv[7] == "mixed":
+    paths = [a["source_file"] for a in analyses]
+    unreviewed = root / "unreviewed.png"
+    if sys.argv[5] == "missing":
+        Path(paths[0]).unlink()
+    if sys.argv[7] == "mixed":
+        image.save(unreviewed)
+    atomic_write_json(root / "state.json", {"receipt_paths": [*paths, str(unreviewed)]})
 if sys.argv[4] != "select":
+    def scan_openai(paths, model, key, **kwargs):
+        kwargs["on_status"](f"OpenAI test scan with {model}")
+        return scan(paths, **kwargs)
+    browser_automation.analyze_receipts_with_llm = scan_openai
     if sys.argv[4] == "local":
         import local_receipts
         module.svc.save_settings(receipt_mode="local")
         local_receipts.analyze_receipts_locally = lambda paths, app_dir, **kwargs: scan(paths, **kwargs)
-    else:
-        browser_automation.analyze_receipts_with_llm = lambda paths, model, key, **kwargs: scan(paths, **kwargs)
     report = module.svc.create_expense_report_group("Synthetic travel")
     module.svc.assign_receipts_to_report([a["source_file"] for a in analyses], report.id)
     (root / "report-id").write_text(report.id)
@@ -123,7 +145,10 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     browser_name = "chromium"
 
     @contextmanager
-    def _documents_page(self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None):
+    def _documents_page(
+        self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
+        include_linked=False, include_unscanned=False,
+    ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -131,7 +156,12 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             sock.close()
             with open(Path(temp) / "server.log", "w+") as log:
                 server = subprocess.Popen(
-                    [sys.executable, "-c", _SERVER, temp, str(port), str(count), scan_mode or "select"],
+                    [
+                        sys.executable, "-c", _SERVER, temp, str(port), str(count), scan_mode or "select",
+                        "missing" if missing_originals else "available",
+                        "linked" if include_linked else "unlinked",
+                        "mixed" if include_unscanned else "scanned",
+                    ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
                 )
@@ -175,6 +205,54 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 finally:
                     server.terminate()
                     server.wait(timeout=10)
+
+    def test_headers_align_with_receipt_cells(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            rows = page.locator(".receipt-card")
+            expect(rows).to_have_count(3)
+            statuses = ("Matched", "Used", "Unmatched")
+            for index, status in enumerate(statuses):
+                expect(rows.nth(index)).to_contain_text(status)
+
+            select_all = page.get_by_role("checkbox", name="Select all receipts")
+            headings = page.locator(".sortable-header")
+            names = ["Checkbox", *headings.all_text_contents()]
+            content_lefts = """cells => cells.map(cell =>
+                cell.getBoundingClientRect().left + parseFloat(getComputedStyle(cell).paddingLeft))"""
+            for width in (1440, 640):
+                page.set_viewport_size({"width": width, "height": 1000})
+                if width == 640:
+                    self.assertGreater(select_all.evaluate("""checkbox => {
+                        const list = checkbox.parentElement.parentElement;
+                        list.scrollLeft = list.scrollWidth;
+                        return list.scrollLeft;
+                    }"""), 0)
+                header_x = [select_all.locator(".q-checkbox__bg").bounding_box()["x"],
+                            *headings.evaluate_all(content_lefts)]
+                for index, status in enumerate(statuses):
+                    row = rows.nth(index)
+                    row_x = [row.locator(".q-checkbox__bg").bounding_box()["x"],
+                             *row.locator(".receipt-cells > div").evaluate_all(content_lefts)]
+                    with self.subTest(width=width, status=status):
+                        for name, expected, actual in zip(names, header_x, row_x, strict=True):
+                            self.assertAlmostEqual(expected, actual, delta=1, msg=f"{name} is misaligned")
+
+    def test_scanned_column_shows_scan_state_and_sorts_both_ways(self):
+        with self._documents_page(count=2, include_unscanned=True) as page:
+            rows = page.locator(".receipt-card")
+            header = page.locator(".sortable-header").filter(has_text=re.compile(r"^Scanned"))
+            expect(header).to_have_text("Scanned")
+            for filename in ("receipt-000.png", "receipt-001.pdf"):
+                row = rows.filter(has_text=filename)
+                expect(row.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+                expect(row.get_by_role("checkbox")).not_to_be_checked()
+            unscanned = rows.filter(has_text="unreviewed.png")
+            expect(unscanned.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
+
+            header.click()
+            expect(rows).to_contain_text(["unreviewed.png", "receipt-000.png", "receipt-001.pdf"])
+            header.click()
+            expect(rows).to_contain_text(["receipt-000.png", "receipt-001.pdf", "unreviewed.png"])
 
     def test_fast_scroll_paints_receipt_text_before_previews_finish(self):
         pending = []
@@ -327,11 +405,95 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             clear.click()
             warning.get_by_role("button", name="Clear All Scan Data", exact=True).click()
             expect(rows.first).to_contain_text("Not yet reviewed")
+            expect(rows.first.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
             expect(search).to_have_value("receipt-000")
             expect(clear).to_be_hidden()
             expect(page.get_by_role("button", name="Scan Unreviewed (4)", exact=True)).to_be_visible()
             page.reload()
             expect(rows.get_by_text("Not yet reviewed", exact=True)).to_have_count(4)
+
+    def test_switching_back_to_openai_can_rescan_available_reviewed_receipts(self):
+        with self._documents_page(count=4, scan_mode="local", missing_originals=True) as page:
+            documents_url = page.url
+            page.goto("/settings")
+            page.get_by_role("button", name="OpenAI (default)", exact=True).click()
+            model = page.get_by_label("Model", exact=True)
+            model.fill("synthetic-openai-model")
+            page.get_by_role("button", name="Save Receipt AI Settings", exact=True).click()
+            expect(page.get_by_text("Receipt AI settings saved", exact=True)).to_be_visible()
+            page.goto(documents_url + "&terminal=open")
+
+            scan = page.get_by_role("button", name="Scan Unreviewed", exact=True)
+            search = page.get_by_placeholder("Search receipts…")
+            rows = page.locator(".receipt-card")
+            chooser = page.get_by_role("dialog", name="No unreviewed receipts")
+            disclosure = page.get_by_role("dialog", name="Receipt AI data sharing")
+            terminal = page.locator("#terminal-content")
+            expect(page.get_by_text("2 receipt originals unavailable", exact=True)).to_be_visible()
+            search.fill("receipt-000")
+            expect(rows).to_have_count(1)
+            scan.click()
+            expect(page.get_by_text("No receipt originals are available to scan in this view.", exact=False)).to_be_visible()
+            expect(chooser).to_be_hidden()
+            expect(disclosure).to_be_hidden()
+
+            search.fill("Cafe")
+            expect(rows).to_have_count(3)
+            scan.click()
+            expect(chooser).to_contain_text("2 available reviewed receipts in this view")
+            chooser.get_by_role("button", name="Rescan Available Receipts", exact=True).click()
+            expect(disclosure).to_contain_text("rescan 2 reviewed receipts using OpenAI")
+            expect(terminal).not_to_contain_text("OpenAI test scan")
+            expect(rows).to_contain_text(["Cafe 000", "Cafe 001", "Cafe 002"])
+            disclosure.get_by_role("button", name="Continue with OpenAI", exact=True).click()
+            expect(terminal).to_contain_text("OpenAI test scan with synthetic-openai-model")
+            for _ in range(2):
+                self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(terminal).to_contain_text("Receipt scan results: 2/2 scanned;")
+            expect(terminal).to_contain_text("Receipt Rescan complete")
+            search.clear()
+            expect(rows.get_by_text("Cafe 000", exact=True)).to_be_visible()
+            expect(rows.get_by_text("Hotel 003", exact=True)).to_be_visible()
+            expect(rows.get_by_text("Scanned receipt-001", exact=True)).to_be_visible()
+            expect(rows.get_by_text("Scanned receipt-002", exact=True)).to_be_visible()
+
+    def test_cancelled_local_rescan_resumes_only_unfinished_receipts(self):
+        with self._documents_page(count=3, scan_mode="local", missing_originals=True) as page:
+            banner = page.get_by_role("region", name="Background activity")
+            rows = page.locator(".receipt-card")
+            warning = page.get_by_role("dialog", name="Local model: performance and battery")
+            resume = page.get_by_role("button", name="Resume Rescan (1)", exact=True)
+            advance = "/test/advance-scan"
+
+            page.get_by_role("checkbox", name="Select all receipts").click()
+            page.get_by_role("button", name="Rescan selected", exact=True).click()
+            warning.get_by_role("button", name="Continue with Qwen").click()
+            expect(banner).to_contain_text("0/2 scanned")
+            self.assertTrue(page.request.post(advance).ok)
+            expect(banner).to_contain_text("1/2 scanned")
+            banner.get_by_role("button", name="Cancel", exact=True).click()
+            expect(banner).to_contain_text("Stopping Qwen")
+            self.assertTrue(page.request.post(advance).ok)
+            expect(banner).to_be_hidden()
+            expect(resume).to_be_visible()
+            expect(rows.get_by_text(re.compile(r"^Scanned receipt-00[12]$"))).to_have_count(1)
+            expect(rows.get_by_text(re.compile(r"^Cafe 00[12]$"))).to_have_count(1)
+
+            page.reload()
+            expect(resume).to_be_visible()
+            page.get_by_role("button", name="Scan Unreviewed", exact=True).click()
+            expect(page.get_by_text("Choose Resume Rescan to continue.", exact=False)).to_be_visible()
+            resume.click()
+            expect(warning).to_contain_text("rescan 1 unfinished receipt")
+            warning.get_by_role("button", name="Continue with Qwen").click()
+            expect(banner).to_contain_text("0/1 scanned")
+            self.assertTrue(page.request.post(advance).ok)
+            expect(banner).to_be_hidden()
+            expect(resume).to_be_hidden()
+            expect(rows.get_by_text(re.compile(r"^Scanned receipt-00[12]$"))).to_have_count(2)
+            expect(rows.get_by_text("Cafe 000", exact=True)).to_be_visible()
+            page.reload()
+            expect(resume).to_be_hidden()
 
     def test_bulk_rescan_banner_reports_progress_and_returns_to_the_scoped_page(self):
         with self._documents_page(count=2, scan_mode="openai") as page:
@@ -407,6 +569,45 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(terminal).to_contain_text("Receipt Rescan complete")
             expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Scanned receipt-001")
 
+    def test_terminal_results_open_the_receipt_preview_during_and_after_a_scan(self):
+        with self._documents_page(count=2, scan_mode="openai") as page:
+            page.get_by_role("button", name="Clear Scan Data", exact=True).click()
+            page.get_by_role("button", name="Clear All Scan Data", exact=True).click()
+            page.get_by_role("button", name="Scan Unreviewed (2)", exact=True).click()
+            page.get_by_role("button", name="Continue with OpenAI", exact=True).click()
+
+            banner = page.get_by_role("region", name="Background activity")
+            terminal = page.locator("#terminal-content")
+            preview = page.locator(".detail-side-drawer img")
+            banner.get_by_role("button", name="Open Terminal", exact=True).click()
+            page.get_by_placeholder("Search receipts…").fill("receipt-001.pdf")
+            expect(page.locator(".receipt-card")).to_have_count(1)
+
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            live_result = terminal.get_by_role("link", name=re.compile(r"^Scanned receipt-000\.png:"))
+            expect(live_result).to_be_visible()
+            live_result.click()
+            expect(terminal).to_be_visible()
+            expect(banner).to_contain_text("1/2 scanned")
+            expect(page.locator(".receipt-card.receipt-selected")).to_contain_text("receipt-000.png")
+            expect(preview).to_be_in_viewport()
+            expect(preview).to_have_attribute("src", re.compile(r"/api/image\?path=.*receipt-000\.png$"))
+            expect(preview).to_have_js_property("naturalWidth", 2400)
+
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(terminal).to_contain_text("Receipt Analysis complete")
+            page.goto("/history?terminal=open")
+            expect(terminal).to_be_visible()
+            expect(terminal.get_by_role("link")).to_have_count(2)
+            expect(terminal.get_by_text("Receipt Analysis complete", exact=True)).to_be_visible()
+            warning = terminal.get_by_role("link", name=re.compile(r"^REVIEW REQUIRED: Scanned receipt-001\.pdf:"))
+            warning.press("Enter")
+            expect(page.locator(".receipt-card.receipt-selected")).to_contain_text("receipt-001.pdf")
+            expect(preview).to_be_in_viewport()
+            expect(preview).to_have_attribute("src", re.compile(r"/api/pdf-thumb\?path=.*receipt-001\.pdf$"))
+            expect(preview).to_have_js_property("naturalWidth", 1200)
+            expect(terminal).to_be_visible()
+
     def test_local_rescan_banner_tracks_progress_without_blocking_the_app(self):
         with self._documents_page(count=2, scan_mode="local") as page:
             page.set_viewport_size({"width": 1050, "height": 770})
@@ -446,12 +647,12 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)
             expect(banner).to_be_hidden()
-            expect(terminal.get_by_text(
-                "Scanned receipt-000.png: Merchant: Scanned receipt-000; "
+            expect(terminal.get_by_role(
+                "link", name="Scanned receipt-000.png: Merchant: Scanned receipt-000; "
                 "Purchase date: 2026-03-19; Total: 18.50 USD",
                 exact=True,
             )).to_be_visible()
-            expect(terminal.locator(".terminal-warning .terminal-msg")).to_have_text(
+            expect(terminal.locator(".terminal-warning").get_by_role("link")).to_have_text(
                 "REVIEW REQUIRED: Scanned receipt-001.pdf: Merchant: Scanned receipt-001; "
                 "Total: 18.50 USD; Not found: purchase date"
             )

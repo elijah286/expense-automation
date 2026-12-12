@@ -14,6 +14,7 @@ class LogEntry:
     category: str
     message: str
     task_name: str = ""
+    receipt_path: str | None = None
 
 
 @dataclass
@@ -44,7 +45,9 @@ class ActivityLog:
     def _calling_task(self) -> _TaskActivity:
         return self._tasks.get(threading.current_thread(), self._visible_task())
 
-    def emit(self, category: str, message: str, task_name: str = "") -> None:
+    def emit(
+        self, category: str, message: str, task_name: str = "", *, receipt_path: str | None = None,
+    ) -> None:
         with self._lock:
             task = self._tasks.get(threading.current_thread())
             if task is not None:
@@ -54,6 +57,7 @@ class ActivityLog:
                 category=category,
                 message=message,
                 task_name=task_name or (task or self._visible_task()).name,
+                receipt_path=receipt_path,
             ))
 
     def set_active_task(

@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
+from difflib import SequenceMatcher
+from functools import lru_cache
 import math
 import re
 from typing import Any
@@ -69,8 +71,12 @@ def _merchant_key(tokens: list[str]) -> str:
     return key if key not in _GENERIC_MERCHANTS and any(char.isalpha() for char in key) else ""
 
 
+def _distinctive_word(word: str) -> bool:
+    return len(word) >= 4 and word.isalpha() and word not in _GENERIC_MERCHANT_WORDS
+
+
 def _has_distinctive_word(tokens: list[str]) -> bool:
-    return any(len(token) >= 4 and token.isalpha() and token not in _GENERIC_MERCHANT_WORDS for token in tokens)
+    return any(map(_distinctive_word, tokens))
 
 
 def _merchant_variant(first: list[str], second: list[str]) -> bool:
@@ -88,19 +94,44 @@ def _descriptor_words(tokens: list[str]) -> list[str]:
     return tokens
 
 
+@lru_cache(maxsize=4096)
+def merchant_name_similarity(merchant: str, vendor: str) -> float:
+    """Rank spelling and branch variants for re-checks, not as proof of identity."""
+    first = _descriptor_words(_merchant_tokens(merchant[:160]))
+    second = _descriptor_words(_merchant_tokens(vendor[:160]))
+    brand = max(
+        (SequenceMatcher(None, a, b, autojunk=False).ratio()
+         for a in first if _distinctive_word(a) for b in second if _distinctive_word(b)),
+        default=0.0,
+    )
+    if brand < 0.80:
+        return 0.0
+    name = SequenceMatcher(None, " ".join(first), " ".join(second), autojunk=False).ratio()
+    return (brand + name) / 2
+
+
 def _matching_store_prefix(descriptor: list[str], vendor: list[str]) -> bool:
     return len(descriptor) > 2 and descriptor[:2] == vendor[:2] and _has_distinctive_word(descriptor[:2])
 
 
-def merchant_in_receipt_header(txn: dict[str, Any], receipt: dict[str, Any], text: str) -> bool:
+def merchant_in_receipt_header(
+    txn: dict[str, Any], receipt: dict[str, Any], text: str, *, check_cached_spelling: bool = False,
+) -> bool:
     """Check complete descriptor words in the printed seller and location header."""
     merchant = txn.get("merchant_name") or txn.get("merchant")
     descriptor = _descriptor_words(_merchant_tokens(merchant))
     vendor = _merchant_tokens(receipt.get("vendor"))
     if len(descriptor) < 2 or not vendor or not _has_distinctive_word(descriptor):
         return False
-    rows = [_merchant_tokens(row) for row in text.splitlines()[:12] if row.strip()]
+    rows = []
+    for row in text.splitlines()[:12]:
+        if re.match(r"\s*(?:bill(?:ed)? to|ship(?:ped)? to|customer|cardholder)\b", row, re.IGNORECASE):
+            break
+        if row.strip():
+            rows.append(_merchant_tokens(row))
     for i, row in enumerate(rows):
+        if check_cached_spelling and i < 3 and row == descriptor:
+            return True
         if row != vendor:
             continue
         if row == descriptor:

@@ -139,6 +139,7 @@ class ReceiptDoc:
     matched: bool = False
     matched_line_ids: list[str] = field(default_factory=list)
     analyzed: bool = True
+    rescan_pending: bool = False
     date_added: str = ""
     raw_analysis: dict = field(default_factory=dict)
 
@@ -271,8 +272,8 @@ def _record_ai_match(
         match["auto_matched"] = True
     else:
         match["receipt_assessment"] = assessment_key
-        if paths:
-            match["review_receipts"] = list(dict.fromkeys([*paths, *match.get("review_receipts", [])]))
+        if paths and "review_receipts" not in match:
+            match["review_receipts"] = paths
     matches[line_id] = match
 
 
@@ -282,6 +283,18 @@ def _approved_receipt_paths(approved: dict[str, dict[str, Any]]) -> set[str]:
 
 def _unreserved_receipts(analyses: list[dict[str, Any]], reserved: set[str]) -> list[dict[str, Any]]:
     return [receipt for receipt in analyses if str(receipt.get("source_file") or "").strip() not in reserved]
+
+
+_PENDING_RECEIPT_RESCANS = "pending_receipt_rescans"
+
+
+def _receipt_state_paths(state: dict[str, Any], key: str) -> list[str]:
+    paths = state.get(key, [])
+    if not isinstance(paths, list):
+        from web.activity_log import activity_log
+        activity_log.emit("warning", f"The saved receipt library has an invalid {key} list.")
+        return []
+    return list(dict.fromkeys(p.strip() for p in paths if isinstance(p, str) and p.strip()))
 
 
 def _missing_receipt_notice(count: int) -> str:
@@ -493,27 +506,28 @@ class ExpenseService:
                     files.add(sf_str)
         return files
 
-    def _registered_receipt_paths(self) -> list[str]:
-        from web.activity_log import activity_log
-
+    def _load_receipt_state(self) -> dict[str, Any]:
         try:
             state = json.loads((self.app_dir / "state.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return []
+            return {}
+        if not isinstance(state, dict):
+            raise ValueError("Invalid saved document state.")
+        return state
+
+    def _read_receipt_library(self) -> dict[str, Any]:
+        try:
+            return self._load_receipt_state()
         except (OSError, ValueError) as exc:
+            from web.activity_log import activity_log
             activity_log.emit("warning", f"Could not read the receipt library ({type(exc).__name__}).")
-            return []
-        paths = state.get("receipt_paths", []) if isinstance(state, dict) else None
-        if not isinstance(paths, list):
-            activity_log.emit("warning", "The saved receipt library does not contain a valid file list.")
-            return []
-        return list(dict.fromkeys(p.strip() for p in paths if isinstance(p, str) and p.strip()))
+            return {}
 
     def get_unavailable_receipt_files(self) -> list[str]:
         """Return missing registered originals, not receipts kept in submitted History."""
         pending = self._get_pending_deletion_files()
         missing = [
-            path for path in self._registered_receipt_paths()
+            path for path in _receipt_state_paths(self._read_receipt_library(), "receipt_paths")
             if path not in pending and not Path(path).is_file()
         ]
         if not missing:
@@ -532,6 +546,8 @@ class ExpenseService:
         usage_map = self._get_used_receipt_map()
         match_map = self._get_matched_receipt_map()
         pending_files = self._get_pending_deletion_files()
+        state = self._read_receipt_library()
+        pending_rescans = set(_receipt_state_paths(state, _PENDING_RECEIPT_RESCANS))
         analyzed_files: set[str] = set()
         docs: list[ReceiptDoc] = []
         for a in analyses:
@@ -555,11 +571,12 @@ class ExpenseService:
                 rotation=int(a.get("display_rotation_quarter_turns", 0) or 0),
                 is_image=ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tiff"),
                 analyzed=True,
+                rescan_pending=sf in pending_rescans and Path(sf).is_file(),
                 date_added=self._file_date_added(sf),
                 raw_analysis={k: v for k, v in a.items() if k != "source_file"},
             ))
 
-        for p_str in self._registered_receipt_paths():
+        for p_str in _receipt_state_paths(state, "receipt_paths"):
             if p_str not in analyzed_files and p_str not in pending_files and Path(p_str).is_file():
                 ext = Path(p_str).suffix.lower()
                 docs.append(ReceiptDoc(
@@ -1912,6 +1929,7 @@ class ExpenseService:
     def _scan_receipt_files(
         self, paths: list[str], ai: ReceiptAIConfig, on_status: Callable[[str], None], *,
         on_each: Callable[[dict], None] | None = None,
+        on_receipt_status: Callable[[str, str], None] | None = None,
     ) -> list[dict]:
         from web.activity_log import activity_log
 
@@ -1928,7 +1946,10 @@ class ExpenseService:
             completed += 1
             needs_review += requires_review
             activity_log.set_progress(completed / total, f"{completed}/{total} scanned")
-            on_status(message)
+            if on_receipt_status is not None:
+                on_receipt_status(message, parsed["source_file"])
+            else:
+                on_status(message)
 
         try:
             if ai.mode == "local":
@@ -1950,7 +1971,10 @@ class ExpenseService:
                 f"{completed - needs_review} with all key fields; {needs_review} missing key fields."
             )
 
-    def analyze_receipts(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
+    def analyze_receipts(
+        self, on_status: Callable[[str], None] | None = None, *, ai: ReceiptAIConfig | None = None,
+        on_receipt_status: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
         """Analyze unscanned receipts using the selected mode."""
         from web.activity_log import activity_log
 
@@ -1963,7 +1987,8 @@ class ExpenseService:
         existing = load_analyses_snapshot(self.app_dir)
         existing_files = {str(a.get("source_file", "")).strip() for a in existing}
 
-        new_paths = [p for p in self._registered_receipt_paths() if p not in existing_files and Path(p).is_file()]
+        registered_paths = _receipt_state_paths(self._read_receipt_library(), "receipt_paths")
+        new_paths = [p for p in registered_paths if p not in existing_files and Path(p).is_file()]
         notice = _missing_receipt_notice(len(missing)) if missing else ""
         if notice:
             if on_status:
@@ -1984,7 +2009,9 @@ class ExpenseService:
                 existing = existing + [parsed]
                 save_analyses_snapshot(self.app_dir, existing)
 
-            new_analyses = self._scan_receipt_files(new_paths, ai, log, on_each=_save_incremental)
+            new_analyses = self._scan_receipt_files(
+                new_paths, ai, log, on_each=_save_incremental, on_receipt_status=on_receipt_status,
+            )
             return {"analyzed": len(new_analyses)}
         except Exception as exc:
             activity_log.emit("error", f"Receipt analysis failed: {exc}")
@@ -2071,15 +2098,17 @@ class ExpenseService:
             save_analyses_snapshot(self.app_dir, kept)
 
         def _remove_paths(state: dict) -> None:
-            rp = state.get("receipt_paths", [])
-            if isinstance(rp, list):
-                state["receipt_paths"] = [p for p in rp if p not in used_paths]
+            for key in ("receipt_paths", _PENDING_RECEIPT_RESCANS):
+                paths = state.get(key)
+                if isinstance(paths, list):
+                    state[key] = [p for p in paths if p not in used_paths]
         self._update_state_json(_remove_paths)
 
         return removed
 
     def rescan_receipts(
-        self, source_files: list[str], on_status=None, *, ai: ReceiptAIConfig | None = None,
+        self, source_files: list[str], on_status: Callable[[str], None] | None = None, *,
+        ai: ReceiptAIConfig | None = None, on_receipt_status: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
         """Force re-analyze specific receipt files using the selected mode."""
         log = on_status or (lambda s: None)
@@ -2094,17 +2123,30 @@ class ExpenseService:
 
         log(f"Rescanning {len(valid)} receipt(s) using {ai.label}...")
         try:
-            new_analyses = self._scan_receipt_files(valid, ai, log)
+            new_analyses = self._scan_receipt_files(valid, ai, log, on_receipt_status=on_receipt_status)
         except Exception as exc:
             return {"error": str(exc)}
 
         rescan_set = {a["source_file"] for a in new_analyses}
-        if not rescan_set:
-            return {"rescanned": 0}
-        existing = load_analyses_snapshot(self.app_dir)
-        kept = [a for a in existing if str(a.get("source_file", "")).strip() not in rescan_set]
-        all_analyses = kept + new_analyses
-        save_analyses_snapshot(self.app_dir, all_analyses)
+        with self._state_lock:
+            existing = load_analyses_snapshot(self.app_dir)
+            kept = [a for a in existing if str(a.get("source_file", "")).strip() not in rescan_set]
+            if new_analyses:
+                save_analyses_snapshot(self.app_dir, kept + new_analyses)
+
+            state = self._load_receipt_state()
+            pending = set(_receipt_state_paths(state, _PENDING_RECEIPT_RESCANS))
+            # Files without older results already remain eligible for Scan Unreviewed.
+            unfinished = set(valid).intersection(str(a.get("source_file", "")).strip() for a in kept)
+            remaining = (pending | unfinished) - rescan_set
+            if remaining != pending:
+                if remaining:
+                    state[_PENDING_RECEIPT_RESCANS] = sorted(remaining)
+                else:
+                    state.pop(_PENDING_RECEIPT_RESCANS, None)
+                atomic_write_json(self.app_dir / "state.json", state)
+        if unfinished:
+            log(f"REVIEW REQUIRED: {len(unfinished)} unfinished. Use Resume Rescan in Documents to continue.")
         return {"rescanned": len(new_analyses)}
 
     def update_receipt_fields(self, source_file: str, updates: dict[str, Any]) -> bool:
@@ -2122,12 +2164,7 @@ class ExpenseService:
         """Clear saved scans without removing the receipt files or their links."""
         state_path = self.app_dir / "state.json"
         with self._state_lock:
-            try:
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                state = {}
-            if not isinstance(state, dict):
-                raise ValueError("Invalid saved document state.")
+            state = self._load_receipt_state()
             paths = state.get("receipt_paths", [])
             if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
                 raise ValueError("Invalid saved receipt paths.")
@@ -2139,9 +2176,10 @@ class ExpenseService:
             # Register snapshot-only receipts before removing their analysis records.
             scanned_paths = [str(a.get("source_file") or "").strip() for a in analyses]
             kept_paths = list(dict.fromkeys([*paths, *(path for path in scanned_paths if path)]))
-            if kept_paths != paths or "analyses" in state:
+            if kept_paths != paths or "analyses" in state or _PENDING_RECEIPT_RESCANS in state:
                 state["receipt_paths"] = kept_paths
                 state.pop("analyses", None)
+                state.pop(_PENDING_RECEIPT_RESCANS, None)
                 atomic_write_json(state_path, state)
             if analyses:
                 save_analyses_snapshot(self.app_dir, [])
@@ -2164,9 +2202,10 @@ class ExpenseService:
             save_analyses_snapshot(self.app_dir, kept)
 
         def _remove(state: dict) -> None:
-            rp = state.get("receipt_paths", [])
-            if isinstance(rp, list):
-                state["receipt_paths"] = [p for p in rp if p not in paths_to_remove]
+            for key in ("receipt_paths", _PENDING_RECEIPT_RESCANS):
+                paths = state.get(key)
+                if isinstance(paths, list):
+                    state[key] = [p for p in paths if p not in paths_to_remove]
             assignments = state.get("receipt_report_assignments", {})
             if isinstance(assignments, dict):
                 state["receipt_report_assignments"] = {

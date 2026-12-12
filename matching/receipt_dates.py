@@ -1,0 +1,309 @@
+"""Interpret printed Gregorian receipt dates without the transaction or currency."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import defaultdict
+from datetime import date
+from functools import lru_cache
+
+from babel import Locale, UnknownLocaleError, localedata
+from babel.core import get_global
+from babel.dates import get_date_format, get_month_names
+
+
+_FORMAT_PART = r"(?:d{1,2}|m{1,2}|t{1,2}|y{1,2}|y{4}|j{1,2}|j{4}|a{2}|a{4})"
+_FORMAT = rf"{_FORMAT_PART}[./-]{_FORMAT_PART}[./-]{_FORMAT_PART}"
+_FORMAT_LINE = re.compile(
+    rf"^(?:(?:date format|formato de fecha|format de date|datumsformat|formato da data)\s*[:=]\s*)?({_FORMAT})$",
+    re.IGNORECASE,
+)
+_LABEL_LANGUAGE = {
+    label: language
+    for language, labels in {
+        "en": "purchase date|date of purchase|sale date|transaction date|date of transaction|date paid|"
+              "paid on|payment date|date of payment|receipt date",
+        "de": "kaufdatum|zahlungsdatum|transaktionsdatum",
+        "fr": "date d'achat|date de paiement|payé le",
+        "es": "fecha de compra|fecha de pago|fecha de transacción",
+        "it": "data acquisto|data pagamento",
+        "pt": "data da compra|data do pagamento",
+        "nl": "aankoopdatum|betalingsdatum",
+        "pl": "data zakupu",
+        "cs": "datum nákupu",
+        "sv": "köpdatum",
+        "nb": "kjøpsdato",
+        "da": "transaktionsdato",
+        "fi": "ostopäivä",
+        "ru": "дата покупки|дата оплаты",
+        "uk": "дата оплати",
+        "ja": "購入日|取引日|決済日",
+        "zh": "交易日期|消费日期|付款日期",
+        "ko": "구매일|결제일",
+        "ar": "تاريخ الشراء|تاريخ الدفع",
+        "hi": "खरीद की तारीख|भुगतान की तारीख",
+        "th": "วันที่ซื้อ|วันที่ชำระเงิน",
+    }.items()
+    for label in labels.split("|")
+}
+_PURCHASE_LABEL = re.compile(
+    rf"^[ \t]*(?P<label>{'|'.join(map(re.escape, _LABEL_LANGUAGE))})"
+    rf"(?:[ \t]*\((?P<format>{_FORMAT})\))?(?=[ \t:\n\d-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?(?P<value>[^\n]+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TIMESTAMP = re.compile(
+    r"(?P<day>.+?)(?:\s+|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?"
+    r"(?:\s*(?:[AP]M|Z|[+-]\d{2}:?\d{2}))?",
+    re.IGNORECASE,
+)
+_NON_PURCHASE_DATE = re.compile(
+    r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
+    r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
+    r"impression|imprim[ée]|druckdatum|druckzeit|impresi[oó]n|fecha de vencimiento|"
+    r"data de impressão|datum van afdruk|дата печати|تاريخ الطباعة)\b|打印日期|列印日期|印刷日時|인쇄일",
+    re.IGNORECASE,
+)
+_NUMBERED_REPRINT = re.compile(r"reprint\s*[:#]?\s*\d{1,3}", re.IGNORECASE)
+_NUMERIC = re.compile(r"(\d{1,4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,4})\.?")
+_EAST_ASIAN_NUMERIC = re.compile(r"(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]?")
+_BUYER_HEADER = re.compile(
+    r"^(?:bill(?:ed)? to|ship(?:ped)? to|customer|cardholder|cliente|receptor|"
+    r"dados do cliente|datos del (?:cliente|receptor)|acheteur|käufer)\b",
+    re.IGNORECASE,
+)
+_SELLER_COUNTRY = re.compile(
+    r"^(?:(?:merchant|seller|vendor|store) )?(?:country|país(?: del vendedor)?|pays|land|paese|"
+    r"страна|国|国家|국가|الدولة|देश)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_LOCALE = re.compile(
+    r"^(?:(?:date|document|receipt) )?locale\s*:\s*([a-z]{2,3}(?:[-_][a-z]{4})?[-_](?:[a-z]{2}|\d{3}))$",
+    re.IGNORECASE,
+)
+_MEXICAN_RFC = re.compile(
+    r"^[ \t]*r\.?f\.?c\.?[ \t]*[:#]?[ \t]*[a-z]{3,4}[ \t]*\d{6}[ \t]*[a-z0-9]{3}\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MEXICAN_ADDRESS = re.compile(r"\b(?:m[eé]xico|c\.?[ \t]*p\.?[ \t]*:?[ \t]*\d{5})\b", re.IGNORECASE)
+_ORDERS = {"dmy", "mdy", "ymd"}
+
+
+def _normalized(text: str) -> str:
+    return "".join(
+        str(unicodedata.decimal(c)) if c.isdecimal() else c
+        for c in unicodedata.normalize("NFKC", text).replace("’", "'")
+        if unicodedata.category(c) != "Cf"
+    )
+
+
+@lru_cache(maxsize=256)
+def _locale(id: str) -> Locale | None:
+    try:
+        return Locale.parse(id.replace("-", "_"))
+    except (UnknownLocaleError, ValueError):
+        return None
+
+
+def _order(template: str) -> str:
+    order = "".join(part[0] for part in re.split(r"[./-]", template.casefold()))
+    order = order.translate(str.maketrans({"a": "y", "t": "d", "j": "y" if "t" in order else "d"}))
+    return order if order in _ORDERS else ""
+
+
+def _locale_order(locale: Locale) -> str:
+    pattern = re.sub(r"'[^']*'", "", get_date_format("short", locale=locale).pattern)
+    order = "".join(part[0].lower() for part in re.findall(r"y+|M+|d+", pattern))
+    return order if order in _ORDERS else ""
+
+
+@lru_cache(maxsize=256)
+def _territory_locales(code: str) -> tuple[Locale, ...]:
+    languages = get_global("territory_languages").get(code, {})
+    national = {
+        language for language, info in languages.items()
+        if info.get("official_status") in ("official", "de_facto_official")
+    }
+    if not national and (likely := get_global("likely_subtags").get("und_" + code)):
+        national.add(likely.split("_")[0])
+    return tuple(
+        locale for language in sorted(national)
+        if (locale := _locale(f"{language}_{code}") or _locale(language))
+    )
+
+
+@lru_cache(maxsize=1)
+def _territory_names() -> dict[str, set[str]]:
+    result: dict[str, set[str]] = defaultdict(set)
+    known = get_global("territory_languages")
+    for id in localedata.locale_identifiers():
+        if "_" in id:
+            continue
+        for code, name in Locale.parse(id).territories.items():
+            if code in known:
+                result[_normalized(name).casefold()].add(code)
+    return result
+
+
+def _country_codes(name: str) -> set[str]:
+    if name.upper() in get_global("territory_languages"):
+        return {name.upper()}
+    return _territory_names().get(name.casefold(), set())
+
+
+def _header_hints(text: str) -> tuple[set[str], str, Locale | None]:
+    rows = []
+    for row in text.splitlines()[:16]:
+        row = row.strip()
+        if _BUYER_HEADER.match(row):
+            break
+        rows.append(row)
+    territory_codes = set()
+    declarations = set()
+    locales = set()
+    for row in rows:
+        if match := _FORMAT_LINE.fullmatch(row):
+            if order := _order(match[1]):
+                declarations.add(order)
+        elif match := _LOCALE.fullmatch(row):
+            if locale := _locale(match[1]):
+                locales.add(locale)
+        elif match := _SELLER_COUNTRY.fullmatch(row):
+            territory_codes.update(_country_codes(match[1]))
+    header = "\n".join(rows)
+    if _MEXICAN_RFC.search(header) and _MEXICAN_ADDRESS.search(header):
+        territory_codes.add("MX")
+    locale = next(iter(locales)) if len(locales) == 1 else None
+    if len(territory_codes) > 1 or len(locales) > 1 or (
+        locale and territory_codes and locale.territory not in territory_codes
+    ):
+        return declarations, "", None
+    if locale:
+        return declarations, _locale_order(locale), locale
+    national = _territory_locales(next(iter(territory_codes))) if territory_codes else ()
+    orders = {_locale_order(candidate) for candidate in national}
+    order = next(iter(orders)) if len(orders) == 1 else ""
+    locale = national[0] if len(national) == 1 else None
+    return declarations, order, locale
+
+
+def _month_key(text: str) -> str:
+    return " ".join(_normalized(text).strip(" \t.,/'-").casefold().split())
+
+
+def _add_months(result: dict[str, set[int]], locale: Locale) -> None:
+    for width in ("wide", "abbreviated"):
+        for context in ("format", "stand-alone"):
+            for month, name in get_month_names(width, context, locale=locale).items():
+                key = _month_key(name)
+                if key and not any(c.isdigit() for c in key):
+                    result[key].add(month)
+
+
+@lru_cache(maxsize=128)
+def _months(locale: Locale | None) -> dict[str, set[int]]:
+    names: dict[str, set[int]] = defaultdict(set)
+    if locale:
+        _add_months(names, locale)
+    else:
+        for id in localedata.locale_identifiers():
+            if "_" not in id:
+                _add_months(names, Locale.parse(id))
+    return names
+
+
+def _calendar_date(year: str, month: int, day: int) -> set[date]:
+    if len(year) not in (2, 4):
+        return set()
+    try:
+        return {date(int(year) + (2000 if len(year) == 2 else 0), month, day)}
+    except ValueError:
+        return set()
+
+
+def _named_date(value: str, locale: Locale | None) -> set[date] | None:
+    numbers = list(re.finditer(r"\d+", value))
+    if len(numbers) != 2:
+        return None
+    first, last = numbers
+    before, middle, after = (
+        _month_key(part) for part in (value[:first.start()], value[first.end():last.start()], value[last.end():])
+    )
+    if after or bool(before) == bool(middle):
+        return None
+    name = (before or middle).removeprefix("de ").removesuffix(" de")
+    months = (_months(locale).get(name) if locale else None) or _months(None).get(name)
+    if not months:
+        return None
+    year, day = (first[0], last[0]) if len(first[0]) == 4 and not before else (last[0], first[0])
+    if len(day) > 2:
+        return set()
+    return {result for month in months for result in _calendar_date(year, month, int(day))}
+
+
+def _date_candidates(value: str, *, declared: str = "", region: str = "", locale: Locale | None = None) -> set[date] | None:
+    value = value.strip()
+    if match := _TIMESTAMP.fullmatch(value):
+        value = match["day"]
+    if match := _EAST_ASIAN_NUMERIC.fullmatch(value):
+        return _calendar_date(match[1], int(match[2]), int(match[3]))
+    if match := _NUMERIC.fullmatch(value):
+        parts = match[1], match[3], match[4]
+
+        def in_order(order: str) -> set[date]:
+            fields = dict(zip(order, parts))
+            if len(fields["m"]) > 2 or len(fields["d"]) > 2:
+                return set()
+            return _calendar_date(fields["y"], int(fields["m"]), int(fields["d"]))
+
+        if len(parts[0]) == 4:
+            return in_order("ymd")
+        if declared:
+            return in_order(declared)
+        options = in_order("dmy") | in_order("mdy")
+        if region == "ymd":
+            return options | in_order("ymd")
+        if len(options) > 1 and region in ("dmy", "mdy"):
+            return in_order(region)
+        return options
+    return _named_date(value, locale)
+
+
+def read_printed_date(value: object) -> str:
+    """Normalize a single date when its own text is sufficient."""
+    dates = _date_candidates(_normalized(value.strip()[:160])) if isinstance(value, str) else None
+    return next(iter(dates)).isoformat() if dates and len(dates) == 1 else ""
+
+
+def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
+    """None means no printed evidence; an empty date means ambiguous or conflicting evidence."""
+    text = _normalized(text)
+    declared, region, locale = _header_hints(text)
+    evidence: list[set[date]] = []
+    labels = list(_PURCHASE_LABEL.finditer(text))
+    declared.update(order for match in labels if match["format"] and (order := _order(match["format"])))
+    if len(declared) > 1:
+        region = ""
+    order = next(iter(declared)) if len(declared) == 1 else ""
+    if labels:
+        for match in labels:
+            language = _LABEL_LANGUAGE.get(match["label"].casefold())
+            month_locale = locale or (_locale(language) if language else None)
+            evidence.append(
+                _date_candidates(match["value"], declared=order, region=region, locale=month_locale) or set(),
+            )
+    elif allow_timestamp:
+        for row in text.splitlines():
+            if _NON_PURCHASE_DATE.search(row):
+                # A numbered copy mark after the sale time does not identify another date.
+                if evidence and _NUMBERED_REPRINT.fullmatch(row.strip(" \t*-=#|.")):
+                    continue
+                return None
+            if (stamp := _TIMESTAMP.fullmatch(row.strip())) and (
+                candidates := _date_candidates(stamp["day"], declared=order, region=region, locale=locale)
+            ) is not None:
+                evidence.append(candidates)
+    if not evidence:
+        return None
+    dates = set.intersection(*evidence)
+    return next(iter(dates)).isoformat() if len(dates) == 1 else ""

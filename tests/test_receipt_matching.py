@@ -242,6 +242,102 @@ class ReceiptMatchingTests(unittest.TestCase):
                     self.assertEqual(result["review_receipts"], [str(path)])
         self.build.assert_not_called()
 
+    def test_fuzzy_merchant_recovers_a_missing_date_after_original_verification(self):
+        import pymupdf
+
+        for targeted in (False, True):
+            with self.subTest(targeted=targeted), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "receipt.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text(
+                        (55, 55), "RIVER CAFE\nPurchase date: 2026-03-10\nTOTAL USD 18.50",
+                    )
+                    pdf.save(path)
+                stale = {**RECEIPT, "source_file": str(path), "vendor": "Rvier Caffe", "receipt_date": ""}
+                save_analyses_snapshot(root, [stale])
+                save_expense_lines_cache(root, [LINE])
+
+                service = ExpenseService(root)
+                with patch("local_qwen.local_reader") as text, patch("local_receipts.local_reader") as vision:
+                    text.return_value.return_value = {
+                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                    }
+                    result = (
+                        service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI) if targeted
+                        else service.run_full_matching_pipeline(ai=LOCAL_AI)
+                    )
+                    text.return_value.assert_called_once()
+                    vision.assert_not_called()
+
+                self.assertEqual((result["deterministic_updated"], result["llm_updated"]), (0, 1))
+                match = load_receipt_line_matches(root)["line-1"]
+                self.assertEqual(match["best_receipt"], str(path))
+                self.assertIn("printed store header", match["reason"])
+                self.assertEqual(load_analyses_snapshot(root), [stale])
+        self.build.assert_not_called()
+
+    def test_ranked_rereads_are_bounded_and_an_unchecked_candidate_cannot_be_ignored(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            place = {"city": "Riverton", "region": "UT"}
+            branch = {"city": "Westfield", "region": "UT"}
+            candidates = []
+            for name, seller, location in [
+                *((f"unrelated-{i}", "Oak Stationery", {}) for i in range(6)),
+                ("a-other-branch", "Rvier Caffe", branch),
+                ("z-best-branch", "Rvier Caffe", place),
+            ]:
+                path = root / f"{name}.pdf"
+                path.touch()
+                candidates.append({
+                    **RECEIPT, "vendor": seller, "source_file": str(path), "merchant_location": location,
+                })
+            line = {**LINE, "merchant_location": place}
+            save_expense_lines_cache(root, [line])
+            save_analyses_snapshot(root, candidates)
+            expected = candidates[-1]["source_file"]
+
+            def reread(path, *_args, **_kwargs):
+                return RECEIPT if str(path) == expected else {}
+
+            with patch("local_receipts.read_receipt_text", return_value=""), patch(
+                "local_receipts.reread_receipt_for_matching", side_effect=reread,
+            ) as check, patch("local_qwen.local_reader") as text:
+                service = ExpenseService(root)
+                service.run_full_matching_pipeline(ai=LOCAL_AI)
+                self.assertEqual(check.call_count, 6)
+                self.assertEqual(check.call_args_list[0].args[0], Path(expected))
+                text.assert_not_called()
+
+            match = load_receipt_line_matches(root)["line-1"]
+            self.assertIsNone(match["best_receipt"])
+            self.assertIn("More plausible receipts need review", match["reason"])
+            self.assertEqual(match["review_receipts"][:2], [expected, candidates[-2]["source_file"]])
+            alternatives = service.get_match_review_queue()[0].alternatives
+            self.assertEqual([doc.source_file for doc in alternatives[:2]], [expected, candidates[-2]["source_file"]])
+        self.build.assert_not_called()
+
+    def test_similar_seller_in_buyer_address_does_not_verify_the_merchant(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.pdf"
+            path.touch()
+            stale = {**RECEIPT, "source_file": str(path), "vendor": "Rvier Caffe", "receipt_date": ""}
+            with patch(
+                "local_receipts.read_receipt_text",
+                return_value="Rvier Caffe\nBill to:\nRiver Cafe\nPurchase date: 2026-03-10\nTOTAL USD 18.50",
+            ), patch(
+                "local_receipts.reread_receipt_for_matching",
+                return_value={**stale, "receipt_date": "2026-03-10"},
+            ), patch("local_qwen.local_reader") as text:
+                result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
+                self.assertIsNone(result["best_receipt"])
+                self.assertEqual(result["review_receipts"], [str(path)])
+                self.assertIn("verified merchant", result["reason"])
+                text.assert_not_called()
+        self.build.assert_not_called()
+
     def test_qwen_repairs_a_split_tender_without_linking_the_overall_total(self):
         import pymupdf
 

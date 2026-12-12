@@ -16,7 +16,7 @@ from PIL import Image, ImageOps
 
 from browser_automation import build_openai_client, openai_tls_troubleshooting_hint
 from expense_match_normalize import parse_to_iso_date
-from matching.location import merchant_location, photo_near_purchase, printed_place_matches
+from matching.location import merchant_location, photo_near_purchase, printed_place_matches, same_merchant_place
 from matching.pipeline import (
     DEFAULT_AMOUNT_TOLERANCE,
     DEFAULT_DATE_WINDOW_DAYS,
@@ -24,6 +24,7 @@ from matching.pipeline import (
     amounts_indistinguishable,
     charge_printed_in_receipt,
     merchant_in_receipt_header,
+    merchant_name_similarity,
     receipt_match_evidence,
 )
 from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
@@ -109,6 +110,7 @@ def normalize_best_receipt_path(raw: str | None, valid_files: set[str]) -> str:
 REVIEW_CONFIDENCE_THRESHOLD = 0.70
 _AI_DATE_WINDOW_DAYS = 7
 _MAX_CANDIDATES = 6
+_MIN_MERCHANT_SIMILARITY = 0.75
 _PHOTO_EXTENSIONS = {".jpeg", ".jpg", ".png"}
 _REREAD_EXTENSIONS = _PHOTO_EXTENSIONS | {".pdf", ".tif", ".tiff", ".webp"}
 _RECEIPT_EVIDENCE_FIELDS = (
@@ -124,6 +126,8 @@ class _Candidate:
     analysis: dict[str, Any]
     evidence: ReceiptMatchEvidence
     printed_header: str = ""
+    seller_similarity: float = 0.0
+    place_agrees: bool = False
 
     @property
     def can_link(self) -> bool:
@@ -136,9 +140,22 @@ class _Candidate:
     @property
     def can_reread(self) -> bool:
         return (
-            (_can_reread_evidence(self.evidence) or _can_verify_header(self.evidence) or _can_recover_charge(self.evidence))
+            _can_reread(self.evidence, self.seller_similarity)
+            and self.analysis.get("card_charge_conflict") is not True
             and Path(self.path).suffix.lower() in _REREAD_EXTENSIONS
         )
+
+    @property
+    def review_score(self) -> float:
+        evidence = self.evidence
+        seller = self.seller_similarity
+        if evidence.merchant_matches:
+            seller = 0.95 if evidence.merchant_variant else 1.0
+        charge = evidence.amount_delta
+        amount_score = max(0.0, 1.0 - charge / DEFAULT_AMOUNT_TOLERANCE) if charge is not None else 0.0
+        gap = evidence.date_gap
+        date_score = max(0, _AI_DATE_WINDOW_DAYS + 1 - gap) / (_AI_DATE_WINDOW_DAYS + 1) if gap is not None else 0.0
+        return 0.42 * seller + 0.33 * amount_score + 0.20 * date_score + 0.05 * self.place_agrees
 
     @property
     def rank(self) -> tuple[bool, bool, int, float]:
@@ -151,24 +168,43 @@ class _Candidate:
         )
 
 
-def _can_reread_evidence(evidence: ReceiptMatchEvidence) -> bool:
+def _can_reread_evidence(evidence: ReceiptMatchEvidence, *, similar_merchant: bool = False) -> bool:
     return evidence.exact_amount and (
-        evidence.merchant_matches if evidence.date_gap is None else
+        (evidence.merchant_matches or similar_merchant) if evidence.date_gap is None else
         not evidence.merchant_matches and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
     )
 
 
-def _can_verify_header(evidence: ReceiptMatchEvidence) -> bool:
+def _can_verify_header(evidence: ReceiptMatchEvidence, *, similar_merchant: bool = False) -> bool:
     return evidence.exact_amount and not evidence.merchant_matches and (
-        evidence.merchant_prefix_matches if evidence.date_gap is None else evidence.date_gap <= _AI_DATE_WINDOW_DAYS
+        (evidence.merchant_prefix_matches or similar_merchant) if evidence.date_gap is None else
+        evidence.date_gap <= _AI_DATE_WINDOW_DAYS
     )
 
 
-def _can_recover_charge(evidence: ReceiptMatchEvidence) -> bool:
+def _can_recover_charge(evidence: ReceiptMatchEvidence, *, similar_merchant: bool = False) -> bool:
     return (
-        evidence.merchant_matches and not evidence.exact_amount
+        (evidence.merchant_matches or similar_merchant) and not evidence.exact_amount
         and evidence.date_gap is not None and evidence.date_gap <= DEFAULT_DATE_WINDOW_DAYS
     )
+
+
+def _can_reread(evidence: ReceiptMatchEvidence, seller_similarity: float) -> bool:
+    similar = seller_similarity >= _MIN_MERCHANT_SIMILARITY
+    return (
+        _can_reread_evidence(evidence, similar_merchant=similar)
+        or _can_verify_header(evidence, similar_merchant=similar)
+        or _can_recover_charge(evidence, similar_merchant=similar)
+    )
+
+
+def _seller_similarity(line: dict[str, Any], analysis: dict[str, Any], evidence: ReceiptMatchEvidence) -> float:
+    if evidence.merchant_matches or not (
+        evidence.exact_amount or (evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS)
+    ):
+        return 0.0
+    return merchant_name_similarity(str(line.get("merchant_name") or line.get("merchant") or ""),
+                                    str(analysis.get("vendor") or ""))
 
 
 def _photo_key(path: Path) -> tuple[tuple[int, int], bytes]:
@@ -197,7 +233,7 @@ def distinct_matching_photos(
         for line in lines:
             evidence = receipt_match_evidence(line, receipt, merchant_aliases)
             if _can_reread_evidence(evidence) or (
-                include_local_checks and (_can_verify_header(evidence) or _can_recover_charge(evidence))
+                include_local_checks and _can_reread(evidence, _seller_similarity(line, receipt, evidence))
             ) or (
                 evidence.merchant_matches
                 and evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
@@ -258,13 +294,28 @@ def _shortlist(
         evidence = receipt_match_evidence(line, analysis, merchant_aliases)
         delta, gap = evidence.amount_delta, evidence.date_gap
         nearby_date = gap is not None and gap <= _AI_DATE_WINDOW_DAYS
+        similarity = _seller_similarity(line, analysis, evidence) if include_local_checks else 0.0
         # Retain close amounts with either a nearby date or a merchant match for review.
         close_amount = delta is not None and delta <= DEFAULT_AMOUNT_TOLERANCE
         if (close_amount and (nearby_date or evidence.merchant_matches)) or (
             delta is None and evidence.merchant_matches and nearby_date
-        ) or (include_local_checks and (_can_verify_header(evidence) or _can_recover_charge(evidence))):
-            candidates.append(_Candidate(path, analysis, evidence))
-    return sorted(candidates, key=lambda candidate: candidate.rank)
+        ) or (include_local_checks and _can_reread(evidence, similarity)):
+            candidates.append(_Candidate(
+                path, analysis, evidence, seller_similarity=similarity,
+                place_agrees=include_local_checks and same_merchant_place(
+                    line.get("merchant_location"), analysis.get("merchant_location"),
+                ),
+            ))
+    return _rank_shortlist(candidates, local=include_local_checks)
+
+
+def _rank_shortlist(candidates: list[_Candidate], *, local: bool) -> list[_Candidate]:
+    if not local:
+        return sorted(candidates, key=lambda candidate: candidate.rank)
+    # Fuzzy evidence only orders candidates that have not already passed the strict gate.
+    return sorted(candidates, key=lambda c: (c.rank, c.path) if c.can_link else (
+        (True, False, -c.review_score, 0.0), c.path,
+    ))
 
 
 def _local_receipt_text(path: Path, cache: dict[str, str], log: Callable[[str], None]) -> str:
@@ -292,7 +343,9 @@ def _verify_printed_header(
         return None
     analysis = {**candidate.analysis, "receipt_date": day}
     evidence = receipt_match_evidence(line, analysis, merchant_aliases)
-    if not charge_printed_in_receipt(line, text) or not merchant_in_receipt_header(line, analysis, text):
+    if not charge_printed_in_receipt(line, text) or not merchant_in_receipt_header(
+        line, analysis, text, check_cached_spelling=candidate.seller_similarity >= _MIN_MERCHANT_SIMILARITY,
+    ):
         return None
     verified = _Candidate(
         candidate.path, analysis, replace(evidence, merchant_matches=True, merchant_variant=True), text,
@@ -313,11 +366,12 @@ def _reread_candidate(
         raise LocalScanCancelled()
     path = Path(candidate.path)
     text = _local_receipt_text(path, printed_headers, log)
-    if text and _can_verify_header(candidate.evidence):
+    similar = candidate.seller_similarity >= _MIN_MERCHANT_SIMILARITY
+    if text and _can_verify_header(candidate.evidence, similar_merchant=similar):
         if verified := _verify_printed_header(candidate, line, merchant_aliases, text):
             return verified
-    recover_charge = _can_recover_charge(candidate.evidence)
-    if not (_can_reread_evidence(candidate.evidence) or recover_charge):
+    recover_charge = _can_recover_charge(candidate.evidence, similar_merchant=similar)
+    if not (_can_reread_evidence(candidate.evidence, similar_merchant=similar) or recover_charge):
         return candidate
 
     if candidate.path not in cache:
@@ -369,6 +423,22 @@ def _no_link(reason: str, *, review: bool = False) -> dict[str, Any]:
         "decision": "review" if review else "no_match",
         "reason": f"Review needed: {reason}" if review else reason,
     }
+
+
+def _unverified_reason(candidate: _Candidate) -> str:
+    if candidate.can_reread and not Path(candidate.path).is_file():
+        return "The original file for the strongest candidate is unavailable."
+    evidence = candidate.evidence
+    missing = []
+    if not evidence.merchant_matches:
+        missing.append("a verified merchant")
+    if evidence.date_gap is None or evidence.date_gap > _AI_DATE_WINDOW_DAYS:
+        missing.append("a confirmed purchase date near the transaction")
+    if candidate.analysis.get("card_charge_conflict") is True:
+        missing.append("a charge without conflicting card amounts")
+    elif not evidence.exact_amount:
+        missing.append("a matching stated charge in the transaction currency")
+    return f"The strongest candidate still needs {', '.join(missing)}."
 
 
 def _validate_match_decision(
@@ -437,33 +507,35 @@ def match_one_expense_line_to_receipts(
     if not shortlist:
         return _no_link("No receipt had corroborating amount, merchant, and date evidence.")
 
+    def with_local_review(result: dict[str, Any]) -> dict[str, Any]:
+        if ai.mode == "local" and not result.get("best_receipt"):
+            result["review_receipts"] = [candidate.path for candidate in shortlist[:_MAX_CANDIDATES]]
+        return result
+
+    def review(reason: str) -> dict[str, Any]:
+        return with_local_review(_no_link(reason, review=True))
+
     cancelled = cancel_check or (lambda: False)
     headers = printed_headers if printed_headers is not None else {}
-    checked: list[str] = []
     line_date = str(line.get("transaction_date") or line.get("date") or "")
     if ai.mode == "local" and not shortlist[0].can_link and parse_to_iso_date(line_date):
         reread = [c for c in shortlist if c.can_reread and Path(c.path).is_file()]
-        if len(reread) > _MAX_CANDIDATES:
-            return _no_link("Too many receipts share the same charge evidence; choose a receipt manually.", review=True)
         if reread:
             if app_dir is None:
                 raise ValueError("Qwen receipt matching requires an application data directory.")
             cache = local_rereads if local_rereads is not None else {}
-            checked = [c.path for c in reread]
             verified = {
                 c.path: _reread_candidate(c, line, app_dir, merchant_aliases, cache, headers, cancelled, log)
-                for c in reread
+                for c in reread[:_MAX_CANDIDATES]
             }
-            shortlist = sorted((verified.get(c.path, c) for c in shortlist), key=lambda c: c.rank)
+            shortlist = _rank_shortlist([verified.get(c.path, c) for c in shortlist], local=True)
+            if len(reread) > _MAX_CANDIDATES:
+                return review("Only the strongest originals were re-checked. More plausible receipts need review.")
     if not shortlist[0].can_link:
-        if checked:
-            return {
-                **_no_link("The original receipts did not verify the merchant, date, and charge.", review=True),
-                "review_receipts": checked,
-            }
-        return _no_link(
+        if ai.mode == "local":
+            return review(_unverified_reason(shortlist[0]))
+        return review(
             "Candidate receipts lack a matching merchant, nearby date, or stated charge in the same currency.",
-            review=True,
         )
     best = shortlist[0]
     location_tiebreak = False
@@ -498,10 +570,10 @@ def match_one_expense_line_to_receipts(
 
     if len(tied) > 1:
         if len(tied) > _MAX_CANDIDATES:
-            return _no_link("Multiple receipts have comparable evidence; choose a receipt manually.", review=True)
+            return review("Multiple receipts have comparable evidence; choose a receipt manually.")
         scores = sorted(((location_score(line, c), c) for c in tied), key=lambda item: item[0], reverse=True)
         if scores[0][0] <= scores[1][0]:
-            return _no_link("Multiple receipts have comparable evidence; choose a receipt manually.", review=True)
+            return review("Multiple receipts have comparable evidence; choose a receipt manually.")
         best = scores[0][1]
         location_tiebreak = True
     for other in transactions or []:
@@ -511,7 +583,10 @@ def match_one_expense_line_to_receipts(
         if (
             best.printed_header
             and charge_printed_in_receipt(other, best.printed_header)
-            and merchant_in_receipt_header(other, best.analysis, best.printed_header)
+            and merchant_in_receipt_header(
+                other, best.analysis, best.printed_header,
+                check_cached_spelling=_seller_similarity(other, best.analysis, evidence) >= _MIN_MERCHANT_SIMILARITY,
+            )
         ):
             evidence = replace(evidence, merchant_matches=True, merchant_variant=True)
         rank = _Candidate(best.path, best.analysis, evidence).rank
@@ -519,7 +594,7 @@ def match_one_expense_line_to_receipts(
             location_tiebreak = True
             continue
         if rank <= best.rank:
-            return _no_link("Another transaction is at least as plausible for this receipt.", review=True)
+            return review("Another transaction is at least as plausible for this receipt.")
 
     eligible = [best] if location_tiebreak else shortlist[:_MAX_CANDIDATES]
     candidates = {f"r{i}": candidate for i, candidate in enumerate(eligible, start=1)}
@@ -562,7 +637,9 @@ def match_one_expense_line_to_receipts(
         log(f"Qwen: matching line {lid} against {len(candidates)} receipt candidate(s) on this device.")
         read = local_reader(app_dir, prompt=prompt, schema=json_object_schema(properties))
         decision = read(None, cancelled)
-        return _validate_match_decision(decision, candidates, "Qwen", location_tiebreak=location_tiebreak)
+        return with_local_review(
+            _validate_match_decision(decision, candidates, "Qwen", location_tiebreak=location_tiebreak),
+        )
 
     from openai import APIError
 

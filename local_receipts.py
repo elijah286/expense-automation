@@ -6,12 +6,12 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from datetime import date, datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
+from matching.receipt_dates import printed_purchase_date, read_printed_date
 from receipt_previews import PDF_RENDERER
 
 
@@ -20,26 +20,6 @@ _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
 _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp"}
-_PRINTED_PURCHASE_DATE = re.compile(
-    r"^[ \t]*(?:purchase date|date of purchase|sale date|transaction date|date of transaction|date paid|"
-    r"paid on|payment date|date of payment|receipt date|kaufdatum|zahlungsdatum|transaktionsdatum|"
-    r"date d['’]achat|date de paiement|payé le|fecha de compra|fecha de pago|fecha de transacción|"
-    r"data acquisto|data pagamento)(?=[ \t:\n-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?([^\n]+)$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_TIMESTAMP = re.compile(
-    r"(?P<day>.+?)(?:\s+|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[AP]M)?",
-    re.IGNORECASE,
-)
-_SHORT_YEAR_DATE = re.compile(r"(\d{1,2})\s+([A-Za-z]{3})\s*['\u2019]\s*(\d{2})")
-_YEAR_FIRST_DATE = re.compile(r"(\d{4})([./-])(\d{1,2})\2(\d{1,2})")
-_NUMERIC_DATE = re.compile(r"(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})")
-_NON_PURCHASE_DATE = re.compile(
-    r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
-    r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
-    r"impression|imprim[ée]|druckdatum|druckzeit|impresi[oó]n|fecha de vencimiento)\b",
-    re.IGNORECASE,
-)
 _CARD_LABEL = (
     r"(?:card (?:charge(?:d)?|payment)|(?:amount )?charged to (?:the |your )?card|"
     r"(?:paid|payment) (?:by|with) (?:credit |debit )?card|"
@@ -98,71 +78,6 @@ def _text(value: object) -> str:
     return value.strip()[:160] if isinstance(value, str) else ""
 
 
-def _date(value: object) -> str:
-    text = _text(value)
-    if numeric := _YEAR_FIRST_DATE.fullmatch(text):
-        try:
-            return date(int(numeric[1]), int(numeric[3]), int(numeric[4])).isoformat()
-        except ValueError:
-            return ""
-    for fmt in ("%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y"):
-        try:
-            return datetime.strptime(text, fmt).date().isoformat()
-        except ValueError:
-            continue
-    return ""
-
-
-def _read_printed_date(value: object) -> str:
-    text = _text(value)
-    if timestamp := _TIMESTAMP.fullmatch(text):
-        text = timestamp["day"]
-    if normalized := _date(text):
-        return normalized
-    if short_year := _SHORT_YEAR_DATE.fullmatch(text):
-        day, month, year = short_year.groups()
-        return _date(f"{day} {month} 20{year}")
-
-    match = _NUMERIC_DATE.fullmatch(text)
-    if not match:
-        return ""
-    first, separator, second, year = match.groups()
-    a, b = int(first), int(second)
-    # Dot dates are day-first; avoid guessing the order of ambiguous slash or dash dates.
-    if separator == "." or a > 12:
-        day, month = a, b
-    elif b > 12:
-        month, day = a, b
-    elif a == b:
-        month, day = a, b
-    else:
-        return ""
-    full_year = int(year) if len(year) == 4 else 2000 + int(year)
-    try:
-        return date(full_year, month, day).isoformat()
-    except ValueError:
-        return ""
-
-
-def _printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
-    """None means no printed evidence; an empty date means conflicting or ambiguous evidence."""
-    labelled = _PRINTED_PURCHASE_DATE.findall(text)
-    if labelled:
-        return _only({_read_printed_date(value) for value in labelled}) or ""
-    if not allow_timestamp or _NON_PURCHASE_DATE.search(text):
-        return None
-    timestamps = {
-        _read_printed_date(stamp["day"]) for row in text.splitlines()
-        if (stamp := _TIMESTAMP.fullmatch(row.strip()))
-        and (_NUMERIC_DATE.fullmatch(stamp["day"]) or _read_printed_date(stamp["day"]))
-    }
-    return (_only(timestamps) or "") if timestamps else None
-
-
-def _purchase_date_from_text(text: str, *, allow_timestamp: bool = False) -> str:
-    return _printed_purchase_date(text, allow_timestamp=allow_timestamp) or ""
-
-
 def _printed_card_charges(text: str) -> set[tuple[float, str]]:
     result: set[tuple[float, str]] = set()
     for prefix, first, second, suffix in _PRINTED_CARD_CHARGE.findall(text):
@@ -197,6 +112,8 @@ def _photo_text_on_macos(path: Path) -> str:
             request = VNRecognizeTextRequest.alloc().init()
             request.setRecognitionLevel_(VNRequestTextRecognitionLevelAccurate)
             request.setUsesLanguageCorrection_(False)
+            if hasattr(request, "setAutomaticallyDetectsLanguage_"):
+                request.setAutomaticallyDetectsLanguage_(True)
             handler = VNImageRequestHandler.alloc().initWithURL_options_(NSURL.fileURLWithPath_(str(path)), {})
             ok, _ = handler.performRequests_error_([request], None)
             if not ok:
@@ -228,7 +145,7 @@ def read_receipt_text(path: Path) -> str:
 
 
 def purchase_date_from_receipt_text(path: Path, text: str) -> str:
-    return _purchase_date_from_text(text, allow_timestamp=path.suffix.lower() != ".pdf")
+    return printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf") or ""
 
 
 def recover_purchase_date(path: Path) -> str:
@@ -273,7 +190,7 @@ def with_recovered_purchase_date(receipt: dict, day: str) -> dict:
 
 def _merge_pages(pages: list[dict]) -> dict:
     merchants = {vendor.casefold(): vendor for page in pages if (vendor := _text(page.get("vendor")))}
-    dates = {day for page in pages if (day := _read_printed_date(page.get("receipt_date")))}
+    dates = {day for page in pages if (day := read_printed_date(page.get("receipt_date")))}
     totals = {
         (amount, _currency(page.get("currency")))
         for page in pages if (amount := _amount(page.get("total_amount"))) is not None
@@ -311,7 +228,7 @@ def _merge_pages(pages: list[dict]) -> dict:
 
 
 def _with_printed_facts(path: Path, result: dict, text: str) -> dict:
-    if (day := _printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
+    if (day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
         result["receipt_date"] = day
     if charges := _printed_card_charges(text):
         result.pop("card_charged_amount", None)

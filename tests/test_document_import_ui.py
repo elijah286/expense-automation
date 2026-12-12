@@ -176,6 +176,45 @@ class DocumentImportBrowserTests(unittest.TestCase):
         expect(self.page).to_have_url(self.base + "/documents")
         self._expect_highlighted("uncategorized.png")
 
+    def _expect_navigation_theme(self, href, scheme):
+        body = self.page.locator("body")
+        theme_class = re.compile(rf"\bbody--{scheme}\b")
+        expect(body).to_have_class(theme_class)
+        background = body.evaluate("el => getComputedStyle(el).backgroundColor")
+        script = "**/nicegui.js"
+        pending = []
+        hold_script = pending.append
+        self.page.route(script, hold_script)
+        try:
+            with self.page.expect_request(script):
+                self.page.locator(f'.q-drawer a[href="{href}"]').click(no_wait_after=True)
+                self.page.wait_for_url(self.base + href, wait_until="commit")
+            expect(self.page.locator(".ea-header")).to_have_count(0)
+            expect(body).to_have_css("background-color", background)
+            root = self.page.locator("html")
+            expect(root).to_have_css("background-color", background)
+            expect(root).to_have_css("color-scheme", scheme)
+        finally:
+            self.page.unroute(script, hold_script)
+            for route in pending:
+                route.continue_()
+        expect(body).to_have_class(theme_class)
+        expect(body).to_have_css("background-color", background)
+
+    def test_saved_dark_theme_paints_before_the_next_view_mounts(self):
+        self.page.goto(f"{self.base}/documents?report={self.report_id}")
+        self.page.get_by_title("Switch theme").click()
+        self.page.get_by_text("Dark", exact=True).click()
+        self._expect_navigation_theme(f"/transactions?report={self.report_id}", "dark")
+
+    def test_navigation_follows_system_theme_unless_light_is_selected(self):
+        self.page.goto(self.base + "/history")
+        self.page.emulate_media(color_scheme="dark")
+        self._expect_navigation_theme("/documents", "dark")
+        self.page.get_by_title("Switch theme").click()
+        self.page.get_by_text("Light", exact=True).click()
+        self._expect_navigation_theme("/history", "light")
+
     def test_dashboard_preserves_settings_handoff_then_links_to_oracle_import(self):
         self.setup_marker.unlink()
         self.addCleanup(self.setup_marker.touch)

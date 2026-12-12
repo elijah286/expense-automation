@@ -58,7 +58,7 @@ model_release = threading.Event()
 model_release.set()
 model_cancelled = threading.Event()
 
-def analyze(on_status=None, *, ai):
+def analyze(on_status=None, *, ai, on_receipt_status=None):
     ai_calls.append(["documents", ai.label, ai.model])
     if ai.mode == "local":
         on_status("Scanning a test receipt with Qwen")

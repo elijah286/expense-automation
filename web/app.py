@@ -22,7 +22,7 @@ from decimal import Decimal
 from hashlib import sha256
 from html import escape
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Protocol
 
 from nicegui import app, events, run, ui
 from PIL import Image
@@ -69,7 +69,7 @@ from web.service import (
     ReportReadiness,
     TransactionRow,
 )
-from web.activity_log import activity_log
+from web.activity_log import LogEntry, activity_log
 from web.manual_expenses import ManualExpenseStore
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
 from web.history_ui import history_screen
@@ -195,8 +195,12 @@ async def _receipt_ai_privacy_dialog(
         dialog.delete()
 
 
+class _ActivityStatus(Protocol):
+    def __call__(self, message: str, receipt_path: str | None = None, /) -> None: ...
+
+
 async def _run_local_model(
-    task_name: str, action: str, fn: Callable[[Callable[[str], None], Callable[[], bool]], Any], *,
+    task_name: str, action: str, fn: Callable[[_ActivityStatus, Callable[[], bool]], Any], *,
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
     on_done: Callable[[Any], None] | None = None,
 ) -> None:
@@ -362,11 +366,12 @@ def _run_background(
         lines.extend(status_lines)
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def _on_status(msg: str):
+    def _on_status(msg: str, receipt_path: str | None = None) -> None:
         status_lines.append(msg)
         activity_log.emit(
             "warning" if "[CREDENTIALS_REJECTED]" in msg or msg.startswith("REVIEW REQUIRED:") else "info",
             msg,
+            receipt_path=receipt_path,
         )
         with _task_lock:
             if _running_tasks.get(task_name) is task:
@@ -465,7 +470,7 @@ def _run_background(
 
 
 async def _run_receipt_scan(
-    task_name: str, action: str, fn: Callable[[ReceiptAIConfig, Callable[[str], None]], dict[str, Any]], *,
+    task_name: str, action: str, fn: Callable[[ReceiptAIConfig, _ActivityStatus], dict[str, Any]], *,
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
     on_done: Callable[[Any], None] | None = None,
 ) -> None:
@@ -550,8 +555,8 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
 
             async def _scan_first():
                 dlg.close()
-                def _do_scan(ai, on_status):
-                    result = svc.analyze_receipts(on_status=on_status, ai=ai)
+                def _do_scan(ai: ReceiptAIConfig, on_status: _ActivityStatus) -> dict[str, Any]:
+                    result = svc.analyze_receipts(on_status=on_status, ai=ai, on_receipt_status=on_status)
                     if result.get("error"):
                         return result
                     if activity_log.is_cancel_requested():
@@ -997,17 +1002,21 @@ def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
     return dialog
 
 
-def _format_terminal_entries(entries) -> str:
+def _format_terminal_entries(entries: list[LogEntry]) -> str:
     """Render log entries as terminal HTML lines."""
-    def _e(s: str) -> str:
-        return (s.replace("&", "&amp;").replace("<", "&lt;")
-                 .replace(">", "&gt;").replace('"', "&quot;"))
-
     parts: list[str] = []
     for e in entries:
         ts = time.strftime("%H:%M:%S", time.localtime(e.timestamp))
         cat = e.category
-        msg = _e(e.message)
+        msg = escape(e.message)
+        if e.receipt_path is not None:
+            target = _activity_target("/documents", receipt=_receipt_activity_key(e.receipt_path), terminal="open")
+            message_html = (
+                f'<a class="terminal-msg terminal-link" href="{escape(target)}" '
+                f'title="Open receipt in Documents">{msg}</a>'
+            )
+        else:
+            message_html = f'<span class="terminal-msg">{msg}</span>'
         raw_text = f"{ts}  {cat.upper()}  {e.message}"
         # Use JSON encoding for safe embedding in onclick attribute
         raw_js = json.dumps(raw_text)
@@ -1015,8 +1024,8 @@ def _format_terminal_entries(entries) -> str:
             f'<div class="terminal-line terminal-{cat}">'
             f'<span class="terminal-time">{ts}</span>'
             f'<span class="terminal-cat">{cat}</span>'
-            f'<span class="terminal-msg">{msg}</span>'
-            f'<span class="terminal-copy" title="Copy" onclick="navigator.clipboard.writeText({_e(raw_js)});'
+            f'{message_html}'
+            f'<span class="terminal-copy" title="Copy" onclick="navigator.clipboard.writeText({escape(raw_js)});'
             f'this.textContent=&quot;check&quot;;setTimeout(()=>this.textContent=&quot;content_copy&quot;,800)"'
             f'>content_copy</span>'
             f'</div>'
@@ -1112,6 +1121,7 @@ _GOOGLE_FONTS_HTML = (
 CUSTOM_CSS = """
 
 :root {
+    color-scheme: light;
     --color-high: #16a34a;
     --color-medium: #d97706;
     --color-low: #dc2626;
@@ -1143,7 +1153,8 @@ CUSTOM_CSS = """
     --badge-unmatched-color: #64748b;
 }
 
-body.body--dark {
+:root.ea-dark {
+    color-scheme: dark;
     --bg-page: #0a1628;
     --bg-card: #1e293b;
     --bg-surface: #162032;
@@ -1170,14 +1181,17 @@ body.body--dark {
     --badge-unmatched-color: #94a3b8;
 }
 
+html, body {
+    background: var(--bg-page) !important;
+}
+
 body {
     font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
-    background: var(--bg-page) !important;
     color: var(--text-primary);
 }
 
 .q-drawer { background: #ffffff !important; border-right: 1px solid #e2e8f0; }
-body.body--dark .q-drawer { background: #0f172a !important; border-right: 1px solid rgba(255,255,255,0.07); }
+html.ea-dark .q-drawer { background: #0f172a !important; border-right: 1px solid rgba(255,255,255,0.07); }
 /* Left nav drawer: never reserve space for a horizontal scrollbar. Windows shows one
    even when not needed; macOS overlay scrollbars hide it. */
 .q-drawer__content { overflow-x: hidden !important; }
@@ -1258,7 +1272,7 @@ body.body--dark .q-drawer { background: #0f172a !important; border-right: 1px so
     padding-inline: clamp(16px, 4vw, 40px);
     max-width: 1220px;
 }
-body.body--dark .dashboard { --dashboard-accent: #a8c1ff; }
+html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .dashboard h1, .dashboard h2 { margin: 0; color: var(--text-primary); font-weight: 700; }
 .dashboard h1 { font-size: clamp(1.8rem, 4vw, 2.55rem); line-height: 1.13; letter-spacing: -0.045em; }
 .dashboard h2 { font-size: 1rem; line-height: 1.25; letter-spacing: -0.015em; }
@@ -1343,10 +1357,36 @@ body.body--dark .dashboard { --dashboard-accent: #a8c1ff; }
 .badge-low { background: var(--badge-low-bg); color: var(--badge-low-color); }
 .badge-unmatched { background: var(--badge-unmatched-bg); color: var(--badge-unmatched-color); }
 
+.receipt-grid {
+    display: grid;
+    grid-template-columns: 28px 72px minmax(0, 1fr) 120px 110px 100px 80px 90px 110px 40px;
+    align-items: center;
+    border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
+}
+.receipt-list-header,
+.receipt-list-rows { min-width: 820px; }
+.receipt-list-header {
+    padding: 8px 0;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border-bottom: 2px solid var(--border-default);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+}
+.receipt-grid > .q-checkbox { margin: 0 0 0 4px; padding: 0; min-height: 0; }
+.receipt-list-header > .sortable-header { padding-block: 4px; border-radius: 4px; }
+
 .receipt-card {
     background: var(--bg-card);
     border-radius: 12px;
     overflow: hidden;
+    margin-bottom: 8px;
+    user-select: none;
     box-shadow: 0 1px 3px rgba(0,0,0,0.08);
     transition: all 0.2s;
     cursor: pointer;
@@ -1385,10 +1425,21 @@ body.body--dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-thumbnail.preview-ready img { visibility: visible; }
 .receipt-thumbnail.preview-ready .q-icon { visibility: hidden; }
 .receipt-cells { display: contents; }
-.receipt-cells > div { padding: 8px 12px; }
-.receipt-cells > .receipt-name { padding: 8px 16px; overflow: hidden; }
-.receipt-name > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.receipt-cells > .receipt-status { padding: 8px; }
+.receipt-cells > div { padding-block: 8px; }
+.receipt-cells > div,
+.receipt-list-header > .sortable-header { padding-inline: 12px; }
+.receipt-grid .receipt-vendor { padding-inline: 16px; }
+.receipt-grid .receipt-scanned {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 0;
+    white-space: nowrap;
+}
+.receipt-scanned .material-icons { font-size: 1.125rem; color: var(--badge-high-color); }
+.receipt-grid .receipt-status { padding-inline: 8px; }
+.receipt-cells > .receipt-vendor { overflow: hidden; }
+.receipt-vendor > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .receipt-status span.receipt-status-badge {
     display: inline-flex;
     align-items: center;
@@ -1537,28 +1588,28 @@ body.body--dark .dashboard { --dashboard-accent: #a8c1ff; }
 .nav-item { color: #475569; }
 .nav-item:hover { background: #f1f5f9; color: #1e293b; }
 .nav-item.active { background: #3b82f6; color: white; }
-body.body--dark .nav-item { color: #94a3b8; }
-body.body--dark .nav-item:hover { background: #1e293b; color: #e2e8f0; }
+html.ea-dark .nav-item { color: #94a3b8; }
+html.ea-dark .nav-item:hover { background: #1e293b; color: #e2e8f0; }
 
 /* Header light/dark */
 .ea-header { background: #ffffff !important; border-bottom: 1px solid #e2e8f0 !important; }
 .ea-header .header-title { color: #0f172a; }
 .ea-header .header-menu-btn { color: #475569; }
-body.body--dark .ea-header { background: #0f172a !important; border-bottom: 1px solid rgba(255,255,255,0.07) !important; }
-body.body--dark .ea-header .header-title { color: #f1f5f9; }
-body.body--dark .ea-header .header-menu-btn { color: rgba(255,255,255,0.65); }
+html.ea-dark .ea-header { background: #0f172a !important; border-bottom: 1px solid rgba(255,255,255,0.07) !important; }
+html.ea-dark .ea-header .header-title { color: #f1f5f9; }
+html.ea-dark .ea-header .header-menu-btn { color: rgba(255,255,255,0.65); }
 
 /* Theme switcher light/dark */
 .ea-theme-toggle-btn { color: #475569; }
-body.body--dark .ea-theme-toggle-btn { color: rgba(255,255,255,0.65); }
+html.ea-dark .ea-theme-toggle-btn { color: rgba(255,255,255,0.65); }
 .ea-theme-dropdown { background: #ffffff; border: 1px solid #e2e8f0; }
-body.body--dark .ea-theme-dropdown { background: #1e293b; border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }
+html.ea-dark .ea-theme-dropdown { background: #1e293b; border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 8px 28px rgba(0,0,0,0.45); }
 .ea-theme-menu-item { color: #334155; }
-body.body--dark .ea-theme-menu-item { color: #e2e8f0; }
+html.ea-dark .ea-theme-menu-item { color: #e2e8f0; }
 
 /* Sidebar section titles light/dark */
 .q-drawer .nav-section-title { color: #94a3b8; }
-body.body--dark .q-drawer .nav-section-title { color: #475569; }
+html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 
 /* Hamburger menu button — hidden on wide viewports */
 .hamburger-btn { display: none !important; }
@@ -1854,6 +1905,9 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
     min-width: 58px; text-transform: uppercase; letter-spacing: 0.03em;
 }
 .terminal-msg { color: #cbd5e1; word-break: break-word; }
+.terminal-link { text-decoration: underline; text-decoration-color: #60a5fa; text-underline-offset: 2px; }
+.terminal-link:hover { text-decoration-color: currentColor; }
+.terminal-link:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
 .terminal-copy {
     font-family: 'Material Icons'; font-size: 14px; color: #475569;
     cursor: pointer; opacity: 0; transition: opacity 0.15s;
@@ -1902,7 +1956,7 @@ body.body--dark .q-drawer .nav-section-title { color: #475569; }
     margin-bottom: 8px;
     overflow: hidden;
 }
-body.body--dark .activity-banner { --activity-accent: #93c5fd; }
+html.ea-dark .activity-banner { --activity-accent: #93c5fd; }
 .activity-banner-icon {
     padding: 7px;
     border-radius: 8px;
@@ -1949,32 +2003,32 @@ body.body--dark .activity-banner { --activity-accent: #93c5fd; }
 
 /* ---- Dark mode: Quasar component overrides ---- */
 
-body.body--dark .q-page-container, body.body--dark .q-page { background: var(--bg-page) !important; }
+html.ea-dark .q-page-container, html.ea-dark .q-page { background: var(--bg-page) !important; }
 
-body.body--dark .q-dialog .q-card { background: var(--bg-card) !important; color: var(--text-primary) !important; }
-body.body--dark .q-dialog .q-card .q-card__section { color: var(--text-primary) !important; }
+html.ea-dark .q-dialog .q-card { background: var(--bg-card) !important; color: var(--text-primary) !important; }
+html.ea-dark .q-dialog .q-card .q-card__section { color: var(--text-primary) !important; }
 
-body.body--dark .q-field__control { background: var(--bg-surface) !important; }
-body.body--dark .q-field__control:before { border-color: var(--border-default) !important; }
-body.body--dark .q-field__native, body.body--dark .q-field__input { color: var(--text-primary) !important; }
-body.body--dark .q-field__label { color: var(--text-muted) !important; }
-body.body--dark .q-select__dropdown-icon { color: var(--text-muted) !important; }
+html.ea-dark .q-field__control { background: var(--bg-surface) !important; }
+html.ea-dark .q-field__control:before { border-color: var(--border-default) !important; }
+html.ea-dark .q-field__native, html.ea-dark .q-field__input { color: var(--text-primary) !important; }
+html.ea-dark .q-field__label { color: var(--text-muted) !important; }
+html.ea-dark .q-select__dropdown-icon { color: var(--text-muted) !important; }
 
-body.body--dark .q-menu { background: var(--bg-card) !important; color: var(--text-primary) !important; }
-body.body--dark .q-item { color: var(--text-primary) !important; }
-body.body--dark .q-item:hover, body.body--dark .q-item--active { background: var(--bg-row-hover) !important; }
+html.ea-dark .q-menu { background: var(--bg-card) !important; color: var(--text-primary) !important; }
+html.ea-dark .q-item { color: var(--text-primary) !important; }
+html.ea-dark .q-item:hover, html.ea-dark .q-item--active { background: var(--bg-row-hover) !important; }
 
-body.body--dark .bg-white { background-color: var(--bg-card) !important; }
-body.body--dark .bg-slate-50 { background-color: var(--bg-surface) !important; }
-body.body--dark .text-slate-900, body.body--dark .text-slate-800 { color: var(--text-primary) !important; }
-body.body--dark .text-slate-700, body.body--dark .text-slate-600 { color: var(--text-body) !important; }
-body.body--dark .text-slate-500 { color: var(--text-muted) !important; }
-body.body--dark .text-blue-600 { color: #60a5fa !important; }
-body.body--dark .shadow-sm { box-shadow: 0 1px 3px rgba(0,0,0,0.3) !important; }
+html.ea-dark .bg-white { background-color: var(--bg-card) !important; }
+html.ea-dark .bg-slate-50 { background-color: var(--bg-surface) !important; }
+html.ea-dark .text-slate-900, html.ea-dark .text-slate-800 { color: var(--text-primary) !important; }
+html.ea-dark .text-slate-700, html.ea-dark .text-slate-600 { color: var(--text-body) !important; }
+html.ea-dark .text-slate-500 { color: var(--text-muted) !important; }
+html.ea-dark .text-blue-600 { color: #60a5fa !important; }
+html.ea-dark .shadow-sm { box-shadow: 0 1px 3px rgba(0,0,0,0.3) !important; }
 
-body.body--dark ::-webkit-scrollbar-track { background: var(--bg-surface); }
-body.body--dark ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
-body.body--dark ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+html.ea-dark ::-webkit-scrollbar-track { background: var(--bg-surface); }
+html.ea-dark ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+html.ea-dark ::-webkit-scrollbar-thumb:hover { background: #64748b; }
 """
 
 
@@ -2581,8 +2635,17 @@ _DARK_MODE_JS = """<script>
     function getSystemDark() { return mq.matches; }
     function getPref() { return localStorage.getItem(PREF_KEY) || 'system'; }
 
-    function applyTheme(pref) {
+    function applyDocumentTheme(pref) {
         var dark = pref === 'dark' || (pref === 'system' && getSystemDark());
+        document.documentElement.classList.toggle('ea-dark', dark);
+        return dark;
+    }
+
+    // Sidebar navigation loads a new document; theme its canvas before Quasar mounts.
+    applyDocumentTheme(getPref());
+
+    function applyTheme(pref) {
+        var dark = applyDocumentTheme(pref);
         if (window.Quasar && window.Quasar.Dark) {
             window.Quasar.Dark.set(dark);
         }
@@ -2700,10 +2763,10 @@ _THEME_SWITCHER_HTML = """
 
 def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
-    ui.add_head_html(_GOOGLE_FONTS_HTML)
-    ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
-    ui.add_head_html(_receipt_import_html(report_id))
     ui.add_head_html(_DARK_MODE_JS)
+    ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
+    ui.add_head_html(_GOOGLE_FONTS_HTML)
+    ui.add_head_html(_receipt_import_html(report_id))
     nav_drawer = shared_nav(active, report_id)
     _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
@@ -3408,8 +3471,6 @@ def _receipt_activity_key(path: str) -> str:
     return sha256(os.fsencode(path)).hexdigest()
 
 
-_DOCUMENT_GRID_COLUMNS = "28px 72px 1fr 120px 110px 100px 90px 110px 40px"
-
 # Set src near the viewport rather than relying on WebKit's native lazy loading.
 _DOCUMENT_PREVIEWS_JS = """
 (() => {
@@ -3698,23 +3759,83 @@ async def page_documents(request: Request):
             await _run_receipt_scan(
                 "Receipt Rescan",
                 action,
-                lambda ai, on_status: svc.rescan_receipts(paths, on_status=on_status, ai=ai),
+                lambda ai, on_status: svc.rescan_receipts(
+                    paths, on_status=on_status, ai=ai, on_receipt_status=on_status,
+                ),
                 details=details,
                 target=_activity_target("/documents", report_filter_id, receipt=receipt),
                 on_started=on_started,
+            )
+
+        async def _offer_rescan_reviewed():
+            reviewed = [path for path in displayed_paths if receipt_snapshot[path].analyzed]
+            paths = await run.io_bound(lambda: [path for path in reviewed if Path(path).is_file()])
+            if paths is None:
+                return
+            if not paths:
+                ui.notify(
+                    "No receipt originals are available to scan in this view. "
+                    "Clear your filters or use Add Files to import receipts.",
+                    type="warning" if missing_receipts else "info",
+                )
+                return
+
+            count = len(paths)
+            noun = "receipt" if count == 1 else "receipts"
+            title = "No unreviewed receipts"
+            with ui.dialog().props(f'aria-label="{title}"') as dialog, ui.card().classes(
+                "w-full max-w-lg gap-4 rounded-xl p-6"
+            ):
+                ui.label(title).classes("text-lg font-bold")
+                ui.label(
+                    "Changing receipt processing modes keeps existing scans. "
+                    f"You can rescan {count} available reviewed {noun} "
+                    "in this view with the provider selected in Settings."
+                ).classes("text-sm")
+                ui.label("To rescan a smaller batch, select those receipts and choose Rescan.").classes("text-sm")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
+                    ui.button("Rescan Available Receipts", on_click=lambda: dialog.submit(True)).props(
+                        "no-caps unelevated color=primary"
+                    ).classes("action-btn")
+            try:
+                confirmed = (await dialog) is True
+            finally:
+                dialog.delete()
+            if confirmed:
+                await _start_rescan(
+                    paths, f"rescan {count} reviewed {noun}",
+                    details="Rescanning replaces existing analysis for these files, including edited scan fields.",
+                )
+
+        def _pending_rescan_paths() -> list[str]:
+            return [path for path in displayed_paths if receipt_snapshot[path].rescan_pending]
+
+        async def _resume_rescan():
+            if _receipt_work_running():
+                ui.notify("Finish or stop the current receipt scan before resuming.", type="warning")
+                return
+            await _refresh_documents()
+            paths = _pending_rescan_paths()
+            if not paths:
+                ui.notify("No unfinished receipt rescans in this view.", type="info")
+                return
+            count = len(paths)
+            await _start_rescan(
+                paths, f"rescan {count} unfinished receipt{'s' if count != 1 else ''}",
+                details="Only the unfinished receipts in this view will be rescanned. Existing analysis is replaced after a successful scan.",
             )
 
         async def _start_review():
             receipts = await run.io_bound(svc.get_receipts)
             if receipts is None:
                 return
-            cnt = sum(1 for r in receipts if not r.analyzed)
-            if not cnt:
+            if all(r.analyzed for r in receipts):
                 await _refresh_documents()
-                if missing_receipts:
-                    ui.notify("Re-import the unavailable receipt originals before scanning them.", type="warning")
+                if _pending_rescan_paths():
+                    ui.notify("An interrupted rescan has unfinished receipts. Choose Resume Rescan to continue.", type="info")
                 else:
-                    ui.notify("All receipts already reviewed", type="info")
+                    await _offer_rescan_reviewed()
                 return
 
             def on_started():
@@ -3724,7 +3845,7 @@ async def page_documents(request: Request):
             await _run_receipt_scan(
                 "Receipt Analysis",
                 "scan unreviewed receipts",
-                lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai),
+                lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai, on_receipt_status=on_status),
                 target=_activity_target("/documents", report_filter_id),
                 on_started=on_started,
             )
@@ -3875,6 +3996,9 @@ async def page_documents(request: Request):
                     return query in haystack
 
                 receipts = [r for r in receipts if _matches(r)]
+            pending_rescan_count = sum(r.rescan_pending for r in receipts)
+            resume_rescan_button.set_text(f"Resume Rescan ({pending_rescan_count})")
+            resume_rescan_button.set_visibility(bool(pending_rescan_count))
             if total_count:
                 _update_summary(receipts, total_count, bool(query))
 
@@ -3884,6 +4008,7 @@ async def page_documents(request: Request):
                 "amount": lambda r: _safe_amount_float(r.total),
                 "date": lambda r: _parse_date_sort_key(r.date),
                 "added": lambda r: r.date_added,
+                "scanned": lambda r: r.analyzed,
                 "parse": lambda r: r.confidence,
                 "status": lambda r: r.used,
             }
@@ -3916,7 +4041,7 @@ async def page_documents(request: Request):
                     continue
                 if path not in row_slots:
                     with rows_container:
-                        row_slots[path] = ui.element("div").style("min-width:740px")
+                        row_slots[path] = ui.element("div")
                     if path in imported_paths:
                         row_slots[path].classes("receipt-import-highlight")
                 else:
@@ -4297,6 +4422,9 @@ async def page_documents(request: Request):
                 ).props("no-caps unelevated").classes("action-btn").style(
                     "background:#7c3aed !important;color:white !important"
                 )
+                resume_rescan_button = ui.button(
+                    "Resume Rescan", icon="refresh", on_click=_resume_rescan,
+                ).props("color=primary no-caps outline").classes("action-btn")
                 ui.button("Add Files", icon="upload_file").props(
                     "color=primary no-caps unelevated"
                 ).classes("action-btn").on("click", js_handler="() => window.eaReceiptImport.pickFiles()")
@@ -4342,29 +4470,23 @@ async def page_documents(request: Request):
                     ).style("font-size:0.7rem;color:#94a3b8")
 
                 sort_labels: dict[str, tuple[str, ui.label]] = {}
-                with ui.element("div").style(
-                    f"display:grid;grid-template-columns:{_DOCUMENT_GRID_COLUMNS};"
-                    "gap:0;padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
-                    "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
-                    "background:var(--bg-surface);border-bottom:2px solid var(--border-default);"
-                    "position:sticky;top:0;z-index:10;min-width:740px;"
-                ) as table_header:
+                with ui.element("div").classes("receipt-grid receipt-list-header") as table_header:
                     select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
                         'dense size=xs aria-label="Select all receipts"'
-                    ).style("margin:0;padding:0;min-height:0")
+                    )
                     ui.element("div")
                     for col, label in [
                         ("vendor", "Vendor / File"), ("amount", "Amount"), ("date", "Date"),
-                        ("added", "Added"), ("parse", "Parse"), ("status", "Status"),
+                        ("added", "Added"), ("scanned", "Scanned"), ("parse", "Parse"), ("status", "Status"),
                     ]:
-                        element = ui.label(label).classes("sortable-header").style(
-                            "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;user-select:none;"
+                        element = ui.label(label).classes(
+                            f"sortable-header receipt-{col}"
                         ).on("click", lambda _, c=col: _doc_toggle_sort(c))
                         sort_labels[col] = label, element
                 with ui.element("div").style("padding:40px 20px;text-align:center;") as no_matches:
                     ui.icon("search_off").classes("text-4xl text-slate-300 mb-2")
                     ui.label("No receipts match your search").classes("text-sm text-slate-400")
-                rows_container = ui.element("div")
+                rows_container = ui.element("div").classes("receipt-list-rows")
 
         def _reveal_imports(e: events.GenericEventArguments) -> None:
             if not isinstance(e.args, list) or not all(isinstance(path, str) for path in e.args):
@@ -4393,6 +4515,8 @@ async def page_documents(request: Request):
                 if _receipt_activity_key(path) == initial_receipt:
                     row, _ = row_selection_controls[path]
                     _select_doc(path)
+                    if not Path(path).is_file():
+                        ui.notify("The original receipt file is unavailable.", type="warning")
                     ui.run_javascript(
                         f"requestAnimationFrame(() => getHtmlElement({row.id})"
                         '?.scrollIntoView({block: "center", inline: "nearest"}))'
@@ -4413,18 +4537,18 @@ def _receipt_row(
     on_rescan: Callable[[], Awaitable[None]],
     on_checkbox: Callable[[events.ValueChangeEventArguments], None],
 ) -> tuple[ui.element, ui.checkbox]:
-    classes = "receipt-card" + (" receipt-checked" if selected else "") + (" receipt-selected" if focused else "")
-    border_style = ("border-left:3px solid #16a34a;opacity:0.65;" if r.used else
-                    "border-left:3px solid #3b82f6;" if r.matched else "")
-    row_el = ui.element("div").classes(classes).style(
-        f"display:grid;grid-template-columns:{_DOCUMENT_GRID_COLUMNS};"
-        "align-items:center;margin-bottom:8px;user-select:none;min-width:740px;"
-        + border_style
+    classes = (
+        "receipt-grid receipt-card"
+        + (" receipt-checked" if selected else "")
+        + (" receipt-selected" if focused else "")
     )
+    status_style = ("border-left-color:#16a34a;opacity:0.65;" if r.used else
+                    "border-left-color:#3b82f6;" if r.matched else "")
+    row_el = ui.element("div").classes(classes).style(status_style)
     with row_el:
         checkbox = ui.checkbox("", value=selected, on_change=on_checkbox).props(
             "dense size=xs"
-        ).style("margin:0 0 0 4px;padding:0;min-height:0")
+        )
         with ui.menu().props("context-menu") as menu:
             async def _remove_from_menu():
                 menu.close()
@@ -4462,6 +4586,11 @@ def _receipt_cells_html(r: ReceiptDoc) -> str:
         f'<span class="font-semibold text-slate-800 tabular-nums">{escape(f"{r.currency} {r.total}")}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
+    scanned = (
+        '<span class="material-icons" role="img" aria-label="Scanned" title="Scanned">check_box</span>'
+        if r.analyzed else
+        '<span class="text-slate-500" role="img" aria-label="Not scanned" title="Not scanned">&mdash;</span>'
+    )
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:
         level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
@@ -4479,12 +4608,13 @@ def _receipt_cells_html(r: ReceiptDoc) -> str:
     else:
         status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
     return (
-        '<div class="receipt-name">'
+        '<div class="receipt-vendor">'
         f'<div class="font-semibold text-sm {vendor_cls}">{escape(vendor)}</div>'
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
         f'<div class="text-sm">{amount}</div>'
         f'<div class="text-sm text-slate-600">{escape(r.date) or "&mdash;"}</div>'
         f'<div class="text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
+        f'<div class="receipt-scanned">{scanned}</div>'
         f'<div>{parse}</div>'
         f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
         f'<span class="material-icons">{icon}</span>{status}</span></div>'
