@@ -166,13 +166,18 @@ def _country_codes(name: str) -> set[str]:
     return _territory_names().get(name.casefold(), set())
 
 
-def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
+def seller_header_rows(text: str) -> list[str]:
     rows = []
     for row in text.splitlines()[:16]:
         row = row.strip()
         if _BUYER_HEADER.match(row):
             break
         rows.append(row)
+    return rows
+
+
+def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
+    rows = seller_header_rows(text)
     territory_codes = set()
     declarations = set()
     locales = set()

@@ -419,6 +419,29 @@ class LocalReceiptTests(unittest.TestCase):
             )
             self.assertFalse(receipt["receipt_date"])
 
+    @unittest.skipUnless(sys.platform == "darwin", "Uses macOS text recognition for PDF image pages")
+    def test_mixed_pdf_uses_ocr_for_an_image_page_and_keeps_the_text_page(self):
+        with tempfile.TemporaryDirectory() as temp, patch("local_receipts.local_reader") as factory:
+            root = Path(temp)
+            photo = root / "page.png"
+            image = Image.new("RGB", (1050, 450), "white")
+            ImageDraw.Draw(image).multiline_text(
+                (35, 40), "RIVER CAFE\nAMOUNT PAID GBP 18.50",
+                font=ImageFont.load_default(size=52), fill="black", spacing=22,
+            )
+            image.save(photo)
+            path = root / "mixed.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text((55, 60), "Merchant: River Cafe\nPurchase date: 2025-03-19")
+                image_page = document.new_page(width=525, height=225)
+                image_page.insert_image(image_page.rect, filename=photo)
+                self.assertFalse(image_page.get_text().strip())
+                document.save(path)
+            factory.return_value.return_value = {"purchase_facts": []}
+            receipt, = analyze_receipts_locally([str(path)], root, on_status=lambda _: None, cancel_check=lambda: False)
+        self.assertEqual((receipt["vendor"], receipt["receipt_date"]), ("River Cafe", "2025-03-19"))
+        self.assertEqual((receipt["total_amount"], receipt["currency"]), (18.50, "GBP"))
+
     def test_printed_facts_recover_a_separate_card_payment_without_guessing_dates_or_fx(self):
         extraction = {
             **_RECEIPT, "receipt_date": "2026-04-03", "total_amount": 63.50,

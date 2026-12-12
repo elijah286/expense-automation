@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -27,6 +28,13 @@ def english_translation(original: object, english: object) -> str:
         if translated.casefold().split() != original.casefold().split():
             return translated
     return ""
+
+
+def receipt_scan_conflicts(receipt: Mapping[str, object]) -> list[str]:
+    return [label for key, label in (
+        ("total_amount_conflict", "total"), ("currency_conflict", "currency"),
+        ("card_charge_conflict", "card payments"),
+    ) if receipt.get(key) is True]
 
 
 @dataclass(frozen=True)

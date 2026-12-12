@@ -1031,6 +1031,26 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertIn("focuses on the payment section", vision.call_args.kwargs["prompt"])
         self.build.assert_not_called()
 
+    def test_payment_reread_does_not_promote_a_card_charge_when_the_original_total_conflicts(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.pdf"
+            with pymupdf.open() as pdf:
+                pdf.new_page().insert_text((45, 50), "RIVER CAFE\nPurchase date: 2026-03-15\nFinal total: USD 12.50")
+                pdf.save(path)
+            stale = {**RECEIPT, "source_file": str(path), "receipt_date": LINE["transaction_date"], "total_amount": 15}
+            with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as scoring:
+                vision.return_value.return_value = {
+                    "total_amount": 18.50, "currency": "USD",
+                    "card_charged_amount": 18.50, "card_charged_currency": "USD", "card_charge_label": "Paid by card",
+                }
+                self._respond_locally(scoring)
+                result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
+                self.assertIn("focuses on the payment section", vision.call_args.kwargs["prompt"])
+                self.assertIsNone(result["best_receipt"])
+
     def test_rescan_counts_transactions_without_model_candidates_in_progress_and_summary(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -33,7 +33,7 @@ from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LocalScanCancelled
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation, receipt_scan_conflicts
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
@@ -4603,6 +4603,11 @@ async def page_documents(request: Request):
                                 "text-xs text-amber-700"
                             )
                         return
+
+                    if conflicts := receipt_scan_conflicts(raw):
+                        ui.label(f"Conflicting scan evidence: {', '.join(conflicts)}").classes(
+                            "text-sm font-semibold text-amber-600"
+                        ).props("role=status")
 
                     # Amounts table
                     currency = doc.currency

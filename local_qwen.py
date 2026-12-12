@@ -77,8 +77,9 @@ RECEIPT_SCAN_SCHEMA = {
             for key in _FIELDS
         },
         "card_payments": CARD_PAYMENTS_SCHEMA,
+        "purchase_facts": {"type": "array", "items": {"type": "string"}},
     },
-    "required": [*_FIELDS, "card_payments"],
+    "required": [*_FIELDS, "card_payments", "purchase_facts"],
     "additionalProperties": False,
 }
 RECEIPT_SCAN_PROMPT = (
@@ -97,7 +98,10 @@ RECEIPT_SCAN_PROMPT = (
     "Never report a quote, exchange rate, authorization hold, or estimated conversion as a charge. "
     "Copy the printed subtotal, tax, tip_amount, and pre_tip_amount only when shown. Keep a pre-tip amount "
     "separate from the final total, including when a tip or final total is handwritten. Do not calculate missing amounts. "
-    f"{CARD_PAYMENTS_PROMPT}Use null for unverified fields."
+    f"{CARD_PAYMENTS_PROMPT}"
+    "Use purchase_facts for up to four short, printed details about what was bought: item names, quantities, service "
+    "time, lodging nights, or trip endpoints. Leave out personal names, addresses, card or account information, "
+    "and document or transaction IDs. Do not infer a business purpose. Use [] if none, and null for unverified scalar fields."
 )
 
 

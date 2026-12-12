@@ -60,7 +60,7 @@ from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliase
 from matching.receipt_details import suggest_receipt_details, valid_rich_description
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode, english_translation
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
 
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
@@ -267,6 +267,7 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
         "currency": str(parsed.get("currency") or "").strip(),
     }
     missing = [label for label, value in fields.items() if not value]
+    conflicts = receipt_scan_conflicts(parsed)
     dollar_unconfirmed = not fields["currency"] and parsed.get("currency_symbol") == "$"
     if fields["total"] and fields["currency"]:
         fields["total"] += f" {fields['currency']}"
@@ -277,14 +278,17 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
     if not fields["purchase date"] and (capture_day := parsed.get("photo_taken_date")):
         details.append(f"Photo taken: {capture_day} (not purchase date)")
     if missing:
-        not_found = [label for label in missing if label != "currency" or not dollar_unconfirmed]
+        not_found = [label for label in missing if label not in conflicts and (label != "currency" or not dollar_unconfirmed)]
         if not_found:
             details.append(f"Not found: {', '.join(not_found)}")
         if dollar_unconfirmed:
             details.append("Currency unconfirmed ($)")
+    if conflicts:
+        details.append(f"Conflicting evidence: {', '.join(conflicts)}")
     filename = " ".join(Path(parsed["source_file"]).name.split())
-    prefix = "REVIEW REQUIRED: " if missing else ""
-    return f"{prefix}Scanned {filename}: {'; '.join(details)}", bool(missing)
+    requires_review = bool(missing or conflicts)
+    prefix = "REVIEW REQUIRED: " if requires_review else ""
+    return f"{prefix}Scanned {filename}: {'; '.join(details)}", requires_review
 
 
 _USER_MARKED_RECEIPT_MISSING = "Marked as receipt missing by user."
@@ -2193,7 +2197,7 @@ class ExpenseService:
             activity_log.set_receipt_scan_queue([])
             on_status(
                 f"Receipt scan results: {completed}/{total} scanned; "
-                f"{completed - needs_review} with all key fields; {needs_review} missing key fields."
+                f"{completed - needs_review} with all key fields; {needs_review} requiring review."
             )
 
     def _discarded_scan_reason(

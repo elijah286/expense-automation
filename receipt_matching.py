@@ -30,7 +30,7 @@ from matching.pipeline import (
     receipt_match_evidence,
     representative_receipt_copy,
 )
-from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
+from receipt_ai import ReceiptAIConfig, json_object_schema, receipt_scan_conflicts, structured_json_format
 
 
 _PHOTOS_EXPORT_UUID_RE = re.compile(
@@ -421,7 +421,7 @@ def _reread_candidate(
         if parse_to_iso_date(str(saved_date)) != reread.get("receipt_date"):
             return candidate
     if recover_charge:
-        if reread.get("card_charge_conflict"):
+        if receipt_scan_conflicts(reread):
             return candidate
         stated_charge = {key: reread.get(key) for key in ("card_charged_amount", "card_charged_currency")}
         separate = bool(separate_card_payments(reread))

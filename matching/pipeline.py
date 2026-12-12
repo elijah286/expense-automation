@@ -393,7 +393,10 @@ def receipt_match_evidence(
                 photo_days_after = gap
     payments = separate_card_payments(receipt)
     payment_key = ""
-    if receipt.get("card_charge_conflict") or (receipt.get("card_payments") and not payments):
+    if (
+        receipt.get("card_charge_conflict") or receipt.get("total_amount_conflict") or receipt.get("currency_conflict")
+        or (receipt.get("card_payments") and not payments)
+    ):
         delta = None
     elif payments:
         amount = _to_amount(txn.get("amount"))

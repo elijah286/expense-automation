@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 import httpx
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT, photo_taken_date, scanned_merchant_place
-from matching.payments import is_explicit_card_label, normalize_card_payments
-from matching.receipt_dates import printed_purchase_date, read_printed_date
+from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT, scanned_merchant_place
+from matching.payments import is_explicit_card_label
+from matching.receipt_dates import read_printed_date
 from matching.receipt_details import purchase_facts
 from receipt_ai import (
     CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, SCAN_TRANSLATION_INSTRUCTIONS,
@@ -251,23 +251,6 @@ def resolve_receipt_paths(
     return [str(path) for path in exported_files]
 
 
-def _normalize_receipt_date_fields(parsed: dict, path: Path, on_status: Callable[[str], None]) -> None:
-    from local_receipts import read_receipt_text, supports_purchase_date_recovery
-
-    day = read_printed_date(parsed.get("printed_date"))
-    if supports_purchase_date_recovery(path):
-        try:
-            text = read_receipt_text(path)
-        except (ImportError, OSError, RuntimeError, ValueError):
-            on_status(f"REVIEW REQUIRED: Could not independently read the printed purchase date in {path.name}.")
-        else:
-            printed_day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=day)
-            if printed_day is not None:
-                day = printed_day
-    parsed["receipt_date"] = day or None
-    parsed["transaction_date"] = day or None
-
-
 def normalize_currency_code(val: object | None) -> str:
     """Best-effort ISO 4217-style code from LLM or scraper (uppercase, trimmed)."""
     if val is None:
@@ -287,6 +270,10 @@ def normalize_currency_code(val: object | None) -> str:
 
 
 def _normalize_receipt_currency_root(parsed: dict) -> None:
+    if parsed.get("currency") == "$":
+        parsed["currency_symbol"] = "$"
+    else:
+        parsed.pop("currency_symbol", None)
     parsed["currency"] = normalize_currency_code(parsed.get("currency"))
 
 
@@ -582,6 +569,8 @@ def analyze_receipts_with_llm(
     on_start: Callable[[str], None] | None = None,
 ) -> list[dict]:
     """Scan receipts, delegating result reporting to on_each when provided."""
+    from local_receipts import verify_scanned_receipt
+
     if not receipt_paths:
         print("[warn] No receipt files available for LLM inspection.")
         return []
@@ -615,8 +604,8 @@ def analyze_receipts_with_llm(
             "a print, receipt-generation, stay, or expiry date. If the printed purchase date is unreadable or absent, return null. "
             "For total_amount use the final payable or paid amount in the receipt's native currency, not the "
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
-            "payable_total_label if present. Currency must be the ISO code supported by the receipt; do not assume "
-            "that an ambiguous currency symbol denotes USD. "
+            "payable_total_label if present. Copy the stated ISO currency code, or \"$\" if the total shows only "
+            "the dollar symbol. Do not assume that an ambiguous currency symbol denotes USD. "
             "Only use card_charged_amount and card_charged_currency for a separately printed actual card charge, "
             "such as an explicit dynamic currency conversion. Copy its label into card_charge_label. "
             "A displayed exchange rate or a conversion offered but not charged does not count. "
@@ -643,25 +632,29 @@ def analyze_receipts_with_llm(
             raise RuntimeError(f"OpenAI did not return valid receipt JSON for {path_obj.name}.") from None
         if not isinstance(parsed, dict) or not parsed:
             raise RuntimeError(f"OpenAI did not return receipt fields for {path_obj.name}.")
-        _normalize_receipt_date_fields(parsed, path_obj, on_status or print)
+        parsed["receipt_date"] = read_printed_date(parsed.get("printed_date"))
         _normalize_receipt_currency_root(parsed)
-        _normalize_receipt_line_items(parsed)
         _normalize_receipt_card_charge(parsed)
-        normalize_card_payments(parsed)
         parsed.pop("merchant_location", None)
         parsed.pop("photo_taken_date", None)
         if place := scanned_merchant_place(parsed):
             parsed["merchant_location"] = place
         for field in PLACE_FIELDS:
             parsed.pop(f"merchant_{field}", None)
-        if not parsed["receipt_date"] and (capture_day := photo_taken_date(path_obj, on_status or print)):
-            parsed["photo_taken_date"] = capture_day
+        parsed["matched_amount"] = parsed.get("total_amount")
+        verify_scanned_receipt(path_obj, parsed, on_status or print)
+        if cancel_check and cancel_check():
+            if on_status:
+                on_status("Cancelled by user")
+            break
+        parsed["receipt_date"] = parsed["receipt_date"] or None
+        parsed["transaction_date"] = parsed["receipt_date"]
+        _normalize_receipt_line_items(parsed)
         if english := english_translation(parsed.get("vendor"), parsed.pop("vendor_english", None)):
             parsed["vendor_english"] = english
         _normalize_receipt_purchase_facts(parsed)
         parsed.pop("estimated_usd_total", None)
         parsed.pop("estimated_usd_fx_note", None)
-        parsed["matched_amount"] = parsed.get("total_amount")
         parsed["source_file"] = str(path_obj)
         analyses.append(parsed)
         print(f"[ok] LLM reviewed: {path_obj.name}")

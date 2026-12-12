@@ -1344,6 +1344,6 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 "Total: 18.50 USD; Not found: purchase date"
             )
             expect(terminal).to_contain_text(
-                "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 missing key fields."
+                "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 requiring review."
             )
             expect(terminal).to_contain_text("Receipt Rescan complete")

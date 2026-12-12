@@ -17,6 +17,7 @@ from expense_lines_cache import (
     save_expense_lines_cache,
     save_submitted_receipts,
 )
+from matching.pipeline import receipt_match_evidence
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.activity_log import ActivityLog
@@ -91,6 +92,65 @@ class ReceiptScanLibraryTests(unittest.TestCase):
 
 
 class OpenAIReceiptTests(unittest.TestCase):
+    def test_both_scan_paths_recover_the_same_fields_from_originals_and_keep_conflicts_out_of_matching(self):
+        cases = (
+            (
+                "Seller: Example Rail\nCountry: Canada\nTransactionDate: 14/MAY/2025 18:30 (EDT)\n"
+                "Amount paid:\n$18.50",
+                {}, "Example Rail", "2025-05-14", 18.50, "CAD", 18.50, "CAD", False,
+            ),
+            (
+                "Merchant: Example Hotel\nDate de paiement: 19.05.2025\nTotal EUR 18.50\nPaid by card USD 20.35",
+                {}, "Example Hotel", "2025-05-19", 18.50, "EUR", 20.35, "USD", False,
+            ),
+            (
+                "Merchant: Example Shop\nPurchase date: 2025-05-19\nTotal USD 18.50",
+                {"total_amount": 98.50, "currency": "USD", "card_charged_amount": 98.50,
+                 "card_charged_currency": "USD", "card_charge_label": "Paid by card"}, "Example Shop", "2025-05-19",
+                None, "USD", 98.50, "USD", True,
+            ),
+            (
+                "Merchant: Example Shop\nPurchase date: 2025-05-19\nTotal CAD 18.50",
+                {"total_amount": 18.50, "currency": "USD"}, "Example Shop", "2025-05-19",
+                18.50, "", 18.50, "USD", False,
+            ),
+            (
+                "Purchase date: 2025-05-19\nTotal $18.50\nBill to:\nMerchant: Sample Buyer\nCountry: US",
+                {}, "", "2025-05-19", 18.50, "", 18.50, "USD", False,
+            ),
+        )
+        key = "synthetic"
+        for mode in ("openai", "local"):
+            for text, model_fields, vendor, day, total, currency, amount, txn_currency, conflict in cases:
+                with self.subTest(mode=mode, text=text), tempfile.TemporaryDirectory() as temp:
+                    service = ExpenseService(Path(temp))
+                    sample = Path(temp) / "sample.pdf"
+                    with pymupdf.open() as pdf:
+                        pdf.new_page().insert_text((55, 55), text)
+                        pdf.save(sample)
+                    path = service.import_uploaded_content("receipt.pdf", sample.read_bytes())
+                    fields = {"purchase_facts": ["Two seats"], **model_fields}
+                    ai = ReceiptAIConfig("test-model", key if mode == "openai" else "", mode=mode)
+                    messages = []
+                    with patch("browser_automation.build_openai_client") as cloud, patch("local_receipts.local_reader") as local:
+                        cloud.return_value.files.create.return_value.id = "synthetic-pdf-id"
+                        cloud.return_value.responses.create.return_value.output_text = json.dumps(fields)
+                        local.return_value.return_value = fields
+                        self.assertEqual(service.analyze_receipts(messages.append, ai=ai), {"analyzed": 1})
+                    receipt, = load_analyses_snapshot(Path(temp))
+                    self.assertEqual((receipt.get("vendor") or "", receipt["receipt_date"]), (vendor, day))
+                    self.assertEqual((receipt["total_amount"], receipt["currency"]), (total, currency))
+                    self.assertEqual(receipt["purchase_facts"], ["Two seats"])
+                    self.assertEqual(bool(receipt.get("total_amount_conflict")), conflict)
+                    txn = {"amount": amount, "currency": txn_currency}
+                    self.assertEqual(receipt_match_evidence(txn, receipt).exact_amount, bool(currency and not conflict))
+                    if conflict:
+                        self.assertTrue(any("Conflicting evidence: total" in message for message in messages))
+                    if not currency and "$" in text:
+                        self.assertEqual(service.get_receipt_by_path(path).display_total, "$18.5")
+                    if not currency and model_fields.get("currency"):
+                        self.assertTrue(any("Conflicting evidence: currency" in message for message in messages))
+
     def test_searchable_pdf_transaction_date_takes_precedence_over_generation_date(self):
         generated = "22/MAY/2025 07:47:39 IST"
         purchase = "TransactionDate :\n06/APR/2025 09:43:33 (IST)"
@@ -262,7 +322,7 @@ class OpenAIReceiptTests(unittest.TestCase):
                 messages,
             )
             self.assertEqual(
-                messages[-1], "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 missing key fields.",
+                messages[-1], "Receipt scan results: 2/2 scanned; 1 with all key fields; 1 requiring review.",
             )
             build.assert_called_once_with("openai-key", http_verify_preferred=None)
             client.files.create.assert_called_once_with(

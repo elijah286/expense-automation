@@ -5,25 +5,31 @@ from __future__ import annotations
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
+from babel.core import get_global
 from babel.numbers import get_currency_symbol, get_territory_currencies
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
-from matching.location import PLACE_FIELDS, photo_taken_date, scanned_merchant_place
+from matching.location import PLACE_FIELDS, merchant_place, photo_taken_date, scanned_merchant_place
 from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
 from matching.receipt_dates import (
-    has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date, territory_locales,
+    has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date,
+    seller_header_rows, territory_locales,
 )
-from receipt_ai import english_translation
+from matching.receipt_details import purchase_facts
+from receipt_ai import english_translation, receipt_scan_conflicts
 from receipt_previews import PDF_RENDERER
+
+if TYPE_CHECKING:
+    from pymupdf import Page
 
 
 _PIXELS = 1700
@@ -31,6 +37,7 @@ _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
 _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp"}
+_SELLER_NAME = re.compile(r"^[ \t]*(?:seller|vendor|merchant)(?: name)?[ \t]*:[ \t]*(\S.*)$", re.IGNORECASE)
 _PRINTED_MONEY = r"-?(?:\d{1,3}(?:[., ']\d{3})+|\d{1,12})(?:[.,]\d{1,2})?"
 _PRINTED_CARD_CHARGE = re.compile(
     rf"^[ \t]*{CARD_CHARGE_LABEL}[ \t]*:?[ \t]*(?:\n[ \t]*)?"
@@ -38,7 +45,8 @@ _PRINTED_CARD_CHARGE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _PRINTED_TOTAL = re.compile(
-    rf"^[ \t]*(?:final (?:card )?total|grand total|total(?: (?:paid|pagado|a pagar))?)[ \t]*:?[ \t]*"
+    rf"^[ \t]*(?:final (?:card )?total|grand total|amount paid|total(?: (?:paid|pagado|a pagar))?)"
+    rf"[ \t]*:?[ \t]*(?:\n[ \t]*)?"
     rf"(?:([A-Z]{{3}}|\$)[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}|\$))[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -49,6 +57,7 @@ _TIPPED_AMOUNT = re.compile(
     re.IGNORECASE,
 )
 ReceiptRegion = Literal["header", "payment"]
+_Page = TypeVar("_Page")
 
 
 def _region(height: int, region: ReceiptRegion | None) -> tuple[int, int]:
@@ -59,34 +68,42 @@ def _region(height: int, region: ReceiptRegion | None) -> tuple[int, int]:
     return 0, height
 
 
-def _pdf_images(path: Path, region: ReceiptRegion | None) -> Iterator[Image.Image]:
+def _pdf_pages(path: Path, convert: Callable[[Page], _Page]) -> Generator[_Page, None, None]:
     import pymupdf
 
     with pymupdf.open(path) as document:
         if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
             raise RuntimeError(f"{path.name} must be an unlocked PDF with 1 to {_MAX_PAGES} pages.")
         for page in document:
-            box = page.rect
-            clip = box
-            if region and box.height > box.width and box.height > 1:
-                start, end = _region(round(box.height), region)
-                clip = pymupdf.Rect(box.x0, box.y0 + start, box.x1, min(box.y0 + end, box.y1))
-            scale = min(3.0, _PIXELS / max(clip.width, clip.height))
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
-            yield Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            yield convert(page)
+
+
+def _on_pdf_worker(pages: Generator[_Page, None, None]) -> Iterator[_Page]:
+    try:
+        while (page := PDF_RENDERER.submit(next, pages, None).result()) is not None:
+            yield page
+    finally:
+        PDF_RENDERER.submit(pages.close).result()
+
+
+def _pdf_image(page: Page, region: ReceiptRegion | None = None) -> Image.Image:
+    import pymupdf
+
+    box = page.rect
+    clip = box
+    if region and box.height > box.width and box.height > 1:
+        start, end = _region(round(box.height), region)
+        clip = pymupdf.Rect(box.x0, box.y0 + start, box.x1, min(box.y0 + end, box.y1))
+    scale = min(3.0, _PIXELS / max(clip.width, clip.height))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
 
 def _images(path: Path, region: ReceiptRegion | None = None) -> Iterator[Image.Image]:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise RuntimeError(f"{path.name} is too large for local scanning (limit: 64 MiB).")
     if path.suffix.lower() == ".pdf":
-        pages = _pdf_images(path, region)
-        try:
-            # Release the PDF worker between pages, including while the model runs.
-            while (image := PDF_RENDERER.submit(next, pages, None).result()) is not None:
-                yield image
-        finally:
-            PDF_RENDERER.submit(pages.close).result()
+        yield from _on_pdf_worker(_pdf_pages(path, lambda page: _pdf_image(page, region)))
         return
     try:
         with Image.open(path) as image:
@@ -122,8 +139,10 @@ def _printed_money(token: str) -> float | None:
 def _printed_amounts(text: str, pattern: re.Pattern[str]) -> set[tuple[float, str]]:
     result: set[tuple[float, str]] = set()
     for prefix, first, second, suffix in pattern.findall(text):
-        if (value := _printed_money(first or second)) is not None:
-            result.add((value, (prefix or suffix).upper()))
+        printed = (prefix or suffix).upper()
+        unit = printed if printed == "$" else _currency(printed)
+        if unit and (value := _printed_money(first or second)) is not None:
+            result.add((value, unit))
     return result
 
 
@@ -172,13 +191,9 @@ def _verified_tipped_total(receipt: dict, text: str) -> dict:
     }
 
 
-def _pdf_receipt_text(path: Path) -> str:
-    import pymupdf
-
-    with pymupdf.open(path) as document:
-        if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
-            raise RuntimeError("An unlocked PDF of up to 12 pages is required for date recovery.")
-        return "\n\n".join(page.get_text() for page in document)
+def _pdf_page_text_or_image(page: Page) -> str | Image.Image:
+    text = page.get_text(sort=True)
+    return text if text.strip() or sys.platform != "darwin" else _pdf_image(page)
 
 
 @dataclass(frozen=True)
@@ -256,7 +271,16 @@ def read_receipt_text(path: Path) -> str:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise ValueError("The receipt exceeds the file size limit for date recovery.")
     if path.suffix.lower() == ".pdf":
-        return PDF_RENDERER.submit(_pdf_receipt_text, path).result()
+        with tempfile.TemporaryDirectory(prefix="expense-receipt-text-") as tmp:
+            picture = Path(tmp) / "page.png"
+            text = []
+            for page in _on_pdf_worker(_pdf_pages(path, _pdf_page_text_or_image)):
+                if isinstance(page, str):
+                    text.append(page)
+                else:
+                    page.save(picture)
+                    text.append(_photo_text_on_macos(picture))
+            return "\n\n".join(text)
     return _photo_text_on_macos(path)
 
 
@@ -270,12 +294,13 @@ def recover_purchase_date(path: Path) -> str:
 
 
 def _currency(value: object) -> str:
-    text = _text(value).upper()
-    return text if re.fullmatch(r"[A-Z]{3}", text) else ""
+    code = _text(value).upper()
+    if code == "RMB":
+        return "CNY"
+    return code if code in get_global("all_currencies") else ""
 
 
-def _confirm_dollar_currency(text: str) -> str:
-    territory = printed_seller_territory(text)
+def _confirm_dollar_currency(territory: str) -> str:
     currencies = get_territory_currencies(territory) if territory else []
     if len(currencies) == 1:
         code = currencies[0]
@@ -294,13 +319,48 @@ def _only(values: set):
     return next(iter(values)) if len(values) == 1 else None
 
 
+def _original_total_amounts(result: dict, text: str, territory: str) -> set[float]:
+    totals = _printed_amounts(text, _PRINTED_TOTAL)
+    codes = {unit for _, unit in totals if unit != "$"}
+    currency = _currency(result.get("currency"))
+    if len(codes) == 1 and (not currency or currency in codes):
+        currency = next(iter(codes))
+        result.pop("currency_conflict", None)
+    elif codes and currency not in codes:
+        currency = ""
+        result["currency_conflict"] = True
+    if any(unit == "$" for _, unit in totals):
+        result["currency_symbol"] = "$"
+    if not currency and not result.get("currency_conflict") and result.get("currency_symbol") == "$":
+        currency = _confirm_dollar_currency(territory)
+    result["currency"] = currency
+    # A separately stated foreign total must not be compared with the native total.
+    if codes:
+        return {amount for amount, unit in totals if unit == currency}
+    return {amount for amount, unit in totals if unit == "$"}
+
+
+def _record_original_total(result: dict, amounts: set[float]) -> None:
+    if not amounts:
+        return
+    total = _only(amounts)
+    if total is not None and _amount(result.get("total_amount")) in (None, total):
+        result.update(total_amount=total, matched_amount=total)
+        if result["currency"]:
+            result["printed_total_verified"] = True
+        result.pop("total_amount_conflict", None)
+    else:
+        result.update(total_amount=None, matched_amount=None, total_amount_conflict=True)
+        result.pop("printed_total_verified", None)
+
+
 def _scan_notes(result: dict) -> str:
+    conflicts = receipt_scan_conflicts(result)
     missing = [label for key, label in (
         ("vendor", "merchant"), ("receipt_date", "purchase date"),
         ("total_amount", "total"), ("currency", "currency"),
-    ) if result.get(key) in (None, "")]
-    if result.get("card_charge_conflict"):
-        missing.append("conflicting card payments")
+    ) if result.get(key) in (None, "") and label not in conflicts]
+    missing.extend(f"conflicting {label}" for label in conflicts)
     return (
         f"On-device Qwen scan: verify {', '.join(missing)} manually." if missing else
         "Scanned on this device with Qwen. Review the extracted fields before submitting."
@@ -356,6 +416,8 @@ def _merge_pages(pages: list[dict]) -> dict:
         result["currency_symbol"] = "$"
     if len(currencies) > 1:
         result["currency_conflict"] = True
+    if total is None and totals:
+        result["total_amount_conflict"] = True
     if vendor := result["vendor"]:
         translations = {
             translation for page in pages
@@ -364,6 +426,9 @@ def _merge_pages(pages: list[dict]) -> dict:
         }
         if english := _only(translations):
             result["vendor_english"] = english
+    facts = [fact for page in pages for fact in purchase_facts(page.get("purchase_facts"))[:4]]
+    if facts:
+        result["purchase_facts"] = list(dict.fromkeys(facts))[:12]
     for field in ("subtotal", "tax", "tip_amount", "pre_tip_amount"):
         if (value := _only({amount for page in pages if (amount := _amount(page.get(field))) is not None})) is not None:
             result[field] = value
@@ -378,7 +443,8 @@ def _merge_pages(pages: list[dict]) -> dict:
     charge = _only(charge_pairs)
     if charge:
         result.update(card_charged_amount=charge[0], card_charged_currency=charge[1], explicit_card_charge=True)
-    normalize_card_payments(result)
+    if total is not None and currency:
+        normalize_card_payments(result)
     if len(charge_pairs) > 1 and not result["card_payments"]:
         result["card_charge_conflict"] = True
     places = [scanned_merchant_place(page) for page in pages]
@@ -397,6 +463,18 @@ def _merge_pages(pages: list[dict]) -> dict:
 
 
 def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable[[str], None]) -> dict:
+    territory = printed_seller_territory(text) if text else ""
+    if territory:
+        place = merchant_place(result.get("merchant_location"))
+        if not place.get("country"):
+            result["merchant_location"] = {**place, "country": territory}
+    if not result.get("vendor"):
+        sellers = {
+            _text(label[1]) for row in seller_header_rows(text)
+            if (label := _SELLER_NAME.fullmatch(row)) and any(char.isalpha() for char in label[1])
+        }
+        if seller := _only(sellers):
+            result["vendor"] = seller
     day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"])
     if day is not None:
         result["receipt_date"] = day
@@ -408,19 +486,10 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
     if not result["receipt_date"] and "photo_taken_date" not in result:
         if capture_day := photo_taken_date(path, on_status):
             result["photo_taken_date"] = capture_day
-    printed_totals = _printed_amounts(text, _PRINTED_TOTAL)
-    stated_totals = {(amount, unit) for amount, unit in printed_totals if unit != "$"}
-    if final := _only(stated_totals):
-        if result.get("total_amount") in (None, final[0]) and result.get("currency") in ("", final[1]):
-            result.update(total_amount=final[0], matched_amount=final[0], currency=final[1], printed_total_verified=True)
-    if (result.get("total_amount"), "$") in printed_totals:
-        result["currency_symbol"] = "$"
-    if (
-        result.get("currency_symbol") == "$" and not result.get("currency")
-        and not stated_totals and not result.get("currency_conflict")
-        and (currency := _confirm_dollar_currency(text))
-    ):
-        result["currency"] = currency
+    totals = _original_total_amounts(result, text, territory)
+    if result.get("total_amount") is None and len(totals) == 1:
+        _record_original_total(result, totals)
+    normalize_card_payments(result)
     if charges := _printed_amounts(text, _PRINTED_CARD_CHARGE):
         result.pop("card_charged_amount", None)
         result.pop("card_charged_currency", None)
@@ -433,9 +502,23 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
             result.update(card_charged_amount=charge[0], card_charged_currency=charge[1], explicit_card_charge=True)
         else:
             result["card_charge_conflict"] = True
-    result.update(_verified_tipped_total(result, text))
-    result["notes"] = _scan_notes(result)
+    if tipped := _verified_tipped_total(result, text):
+        result.update(tipped)
+        result.pop("total_amount_conflict", None)
+    else:
+        _record_original_total(result, totals)
     return result
+
+
+def verify_scanned_receipt(path: Path, result: dict, on_status: Callable[[str], None]) -> dict:
+    """Check transcribed fields against the original without another provider call."""
+    text = ""
+    if supports_purchase_date_recovery(path):
+        try:
+            text = read_receipt_text(path)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            on_status(f"REVIEW REQUIRED: Could not verify the printed receipt fields in {path.name}.")
+    return _with_printed_facts(path, result, text, on_status)
 
 
 def _read_pages(
@@ -474,7 +557,9 @@ def reread_receipt_for_matching(
     reader = local_reader(app_dir, prompt=focus + RECEIPT_SCAN_PROMPT, schema=RECEIPT_SCAN_SCHEMA)
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
         pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
-    return _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
+    result = _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
+    result["notes"] = _scan_notes(result)
+    return result
 
 
 def analyze_receipts_locally(
@@ -505,17 +590,10 @@ def analyze_receipts_locally(
                 break
             if cancel_check():
                 break
-            parsed = _merge_pages(pages)
-            text = ""
-            if supports_purchase_date_recovery(path):
-                try:
-                    text = read_receipt_text(path)
-                except (ImportError, OSError, RuntimeError, ValueError):
-                    on_status(f"REVIEW REQUIRED: Could not verify the printed receipt fields in {path.name}.")
+            parsed = verify_scanned_receipt(path, _merge_pages(pages), on_status)
             if cancel_check():
                 break
-            _with_printed_facts(path, parsed, text, on_status)
-            parsed.update(source_file=source, analysis_source="local", analysis_model=LOCAL_MODEL_NAME)
+            parsed.update(source_file=source, analysis_source="local", analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))
             results.append(parsed)
             if on_each:
                 on_each(parsed)
