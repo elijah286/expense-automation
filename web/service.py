@@ -1229,6 +1229,7 @@ class ExpenseService:
             lines, available, merchant_aliases, reserved,
             on_warning=lambda message: activity_log.emit("warning", message),
             cancelled=activity_log.is_cancel_requested,
+            include_printed_headers=ai.mode == "local",
         )
 
     def run_matching_pipeline(self, on_status=None) -> dict[str, Any]:
@@ -1454,11 +1455,12 @@ class ExpenseService:
 
         llm_ids: set[str] = set()
         local_rereads: dict[str, dict[str, Any]] = {}
+        printed_headers: dict[str, str] = {}
         model_requests = 0
 
         def _on_model_request(message: str) -> None:
             nonlocal model_requests
-            model_requests += 1
+            model_requests += message.startswith(("Qwen:", "OpenAI:"))
             if on_status:
                 on_status(message)
             else:
@@ -1491,6 +1493,7 @@ class ExpenseService:
                     merchant_aliases=aliases,
                     on_status=_on_model_request,
                     local_rereads=local_rereads,
+                    printed_headers=printed_headers,
                 )
                 if ai.mode == "local" and activity_log.is_cancel_requested():
                     break
@@ -1570,7 +1573,13 @@ class ExpenseService:
                 )
                 unscanned_count = sum(not receipt.analyzed for receipt in self.get_receipts())
                 missing_dates = sum(not (r.get("receipt_date") or r.get("transaction_date")) for r in available_analyses)
-                notes = ["No receipts were linked."]
+                notes = ["No new receipts were linked."]
+                kept = sum(
+                    bool(matches.get(lid, {}).get("best_receipt") or approved.get(lid, {}).get("source_file"))
+                    for line in lines if (lid := str(line.get("line_id") or "").strip())
+                )
+                if kept:
+                    notes.append(f"Kept {kept} existing receipt link{'s' if kept != 1 else ''}.")
                 if not model_requests:
                     notes.append(f"No candidates met the evidence requirements for {provider} to check.")
                 if review_count:
@@ -1663,6 +1672,7 @@ class ExpenseService:
         llm_ids: set[str] = set()
         reviewed_ids: set[str] = set()
         local_rereads: dict[str, dict[str, Any]] = {}
+        printed_headers: dict[str, str] = {}
         if ai.mode == "local" or ai.api_key:
             assessment_key = _receipt_assessment_key(analyses)
             still_unmatched = [
@@ -1688,6 +1698,7 @@ class ExpenseService:
                         ),
                         on_status=on_status or (lambda msg: activity_log.emit("llm", msg)),
                         local_rereads=local_rereads,
+                        printed_headers=printed_headers,
                     )
                     if ai.mode == "local" and activity_log.is_cancel_requested():
                         break

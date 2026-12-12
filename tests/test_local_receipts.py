@@ -42,7 +42,13 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertIn("verify", merged["notes"])
 
     def test_local_scan_keeps_unambiguous_printed_dates_from_qwen(self):
-        for raw, expected in (("19.03.26 14:20", "2026-03-19"), ("03/04/26", "")):
+        for raw, expected in (
+            ("19.03.26 14:20", "2026-03-19"),
+            ("9 Nov '26 4:32 PM", "2026-11-09"),
+            ("19 MAR\u201926 8:42AM", "2026-03-19"),
+            ("29 Feb '26 4:32 PM", ""),
+            ("03/04/26", ""),
+        ):
             with self.subTest(raw=raw):
                 self.assertEqual(_merge_pages([{**_RECEIPT, "receipt_date": raw}])["receipt_date"], expected)
 

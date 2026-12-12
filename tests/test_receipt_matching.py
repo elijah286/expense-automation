@@ -238,6 +238,97 @@ class ReceiptMatchingTests(unittest.TestCase):
                     self.assertEqual(result["review_receipts"], [str(path)])
         self.build.assert_not_called()
 
+    def test_local_matching_recovers_seller_and_date_from_printed_header(self):
+        import pymupdf
+
+        for targeted, merchant, vendor, printed, cached_date in (
+            (False, "XYZ CONC LINDEN BOOKS", "Terminal Retail XYZ",
+             "Terminal Retail XYZ\nLinden Books\nPurchase date: 10 MAR '26 4:32 PM", "2026-03-10"),
+            (True, "TST RIVER CAFE HILL", "River Cafe Kitchen",
+             "River Cafe Kitchen\nHill Shopping Center\nPurchase date: 10 MAR '26 4:32 PM", ""),
+        ):
+            with self.subTest(targeted=targeted), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "receipt.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((55, 55), printed + "\nTOTAL USD 18.50")
+                    pdf.save(path)
+                stale = {**RECEIPT, "source_file": str(path), "vendor": vendor, "receipt_date": cached_date}
+                save_analyses_snapshot(root, [stale])
+                save_expense_lines_cache(root, [{**LINE, "merchant_name": merchant}])
+                svc = ExpenseService(root)
+                with patch("local_qwen.local_reader") as text, patch("local_receipts.local_reader") as vision:
+                    text.return_value.return_value = {
+                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                    }
+                    outcome = (
+                        svc.rescan_lines_for_match(["line-1"], ai=LOCAL_AI) if targeted
+                        else svc.run_full_matching_pipeline(ai=LOCAL_AI)
+                    )
+                    text.return_value.assert_called_once()
+                    self.assertIsNone(text.return_value.call_args.args[0])
+                    vision.assert_not_called()
+                self.assertEqual((outcome["deterministic_updated"], outcome["llm_updated"]), (0, 1))
+                linked = load_receipt_line_matches(root)["line-1"]
+                self.assertEqual(linked["best_receipt"], str(path))
+                self.assertIn("printed store header", linked["reason"])
+                self.assertEqual(load_analyses_snapshot(root), [stale])
+        self.build.assert_not_called()
+
+    def test_printed_header_does_not_override_conflicting_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.pdf"
+            path.touch()
+            stale = {**RECEIPT, "source_file": str(path), "vendor": "Terminal Retail XYZ"}
+            line = {**LINE, "merchant_name": "XYZ CONC LINDEN BOOKS"}
+            for outlet, printed, total in (
+                ("Different Books", "10 MAR '26", "18.50"),
+                ("Linden Books", "11 MAR '26", "18.50"),
+                ("Linden Books", "03/10/26", "18.50"),
+                ("Linden Books", "10 MAR '26", "1,018.50"),
+            ):
+                with self.subTest(outlet=outlet, date=printed, total=total), patch(
+                    "local_receipts.read_receipt_text",
+                    return_value=f"Terminal Retail XYZ\n{outlet}\nPurchase date: {printed}\nTOTAL USD {total}",
+                ), patch("local_receipts.reread_receipt_for_matching", return_value={}), patch(
+                    "local_qwen.local_reader",
+                ) as text:
+                    result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=[stale], app_dir=root)
+                    self.assertIsNone(result["best_receipt"])
+                    self.assertEqual(result["review_receipts"], [str(path)])
+                    text.assert_not_called()
+
+    def test_verified_header_does_not_break_ties_between_transactions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.pdf"
+            path.touch()
+            stale = {**RECEIPT, "source_file": str(path), "vendor": "Terminal Retail XYZ"}
+            line = {**LINE, "merchant_name": "XYZ CONC LINDEN BOOKS"}
+            with patch(
+                "local_receipts.read_receipt_text",
+                return_value="Terminal Retail XYZ\nLinden Books\nPurchase date: 10 MAR '26\nTOTAL USD 18.50",
+            ), patch("local_qwen.local_reader") as text:
+                result = match_one_expense_line_to_receipts(
+                    ai=LOCAL_AI, line=line, analyses=[stale], app_dir=root,
+                    transactions=[line, {**line, "line_id": "line-2"}],
+                )
+                self.assertIsNone(result["best_receipt"])
+                self.assertIn("Another transaction", result["reason"])
+                text.assert_not_called()
+
+    def test_matching_notice_distinguishes_existing_links_from_no_new_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            save_expense_lines_cache(root, [LINE, {**LINE, "line_id": "line-2", "amount": "30.00"}])
+            save_analyses_snapshot(root, [RECEIPT])
+            matched = {"best_receipt": RECEIPT["source_file"], "confidence": 0.95}
+            save_receipt_line_matches(root, {"line-1": matched})
+            outcome = ExpenseService(root).run_full_matching_pipeline(ai=LOCAL_AI)
+            self.assertIn("No new receipts were linked. Kept 1 existing receipt link.", outcome["notice"])
+            self.assertEqual(load_receipt_line_matches(root)["line-1"], matched)
+
     def test_matching_counts_only_pixel_identical_copies_once(self):
         for identical, reserved in ((True, False), (True, True), (False, False)):
             with self.subTest(identical=identical, reserved=reserved), tempfile.TemporaryDirectory() as temp:

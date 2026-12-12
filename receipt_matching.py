@@ -6,7 +6,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,8 @@ from matching.pipeline import (
     DEFAULT_AMOUNT_TOLERANCE,
     ReceiptMatchEvidence,
     amounts_indistinguishable,
+    charge_printed_in_receipt,
+    merchant_in_receipt_header,
     receipt_match_evidence,
 )
 from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
@@ -118,6 +120,7 @@ class _Candidate:
     path: str
     analysis: dict[str, Any]
     evidence: ReceiptMatchEvidence
+    printed_header: str = ""
 
     @property
     def can_link(self) -> bool:
@@ -129,7 +132,10 @@ class _Candidate:
 
     @property
     def can_reread(self) -> bool:
-        return _can_reread_evidence(self.evidence) and Path(self.path).suffix.lower() in _REREAD_EXTENSIONS
+        return (
+            (_can_reread_evidence(self.evidence) or _can_verify_header(self.evidence))
+            and Path(self.path).suffix.lower() in _REREAD_EXTENSIONS
+        )
 
     @property
     def rank(self) -> tuple[bool, bool, int, float]:
@@ -149,6 +155,12 @@ def _can_reread_evidence(evidence: ReceiptMatchEvidence) -> bool:
     )
 
 
+def _can_verify_header(evidence: ReceiptMatchEvidence) -> bool:
+    return evidence.exact_amount and not evidence.merchant_matches and (
+        evidence.merchant_prefix_matches if evidence.date_gap is None else evidence.date_gap <= _AI_DATE_WINDOW_DAYS
+    )
+
+
 def _photo_key(path: Path) -> tuple[tuple[int, int], bytes]:
     with Image.open(path) as image:
         if image.width * image.height > 32_000_000 or (
@@ -162,7 +174,7 @@ def _photo_key(path: Path) -> tuple[tuple[int, int], bytes]:
 def distinct_matching_photos(
     lines: list[dict[str, Any]], analyses: list[dict[str, Any]],
     merchant_aliases: Mapping[str, str], reserved: set[str], *,
-    on_warning: Callable[[str], None], cancelled: Callable[[], bool],
+    on_warning: Callable[[str], None], cancelled: Callable[[], bool], include_printed_headers: bool = False,
 ) -> list[dict[str, Any]]:
     """Count identical photos once without deleting files or resolving conflicting scans."""
     photos: list[tuple[str, dict[str, Any]]] = []
@@ -174,7 +186,7 @@ def distinct_matching_photos(
             continue
         for line in lines:
             evidence = receipt_match_evidence(line, receipt, merchant_aliases)
-            if _can_reread_evidence(evidence) or (
+            if _can_reread_evidence(evidence) or (include_printed_headers and _can_verify_header(evidence)) or (
                 evidence.merchant_matches
                 and evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
                 and evidence.amount_delta is not None and evidence.amount_delta <= DEFAULT_AMOUNT_TOLERANCE
@@ -222,6 +234,7 @@ def distinct_matching_photos(
 
 def _shortlist(
     line: dict[str, Any], analyses: list[dict[str, Any]], merchant_aliases: Mapping[str, str] | None,
+    *, include_printed_headers: bool = False,
 ) -> list[_Candidate]:
     candidates: list[_Candidate] = []
     seen: set[str] = set()
@@ -237,17 +250,55 @@ def _shortlist(
         close_amount = delta is not None and delta <= DEFAULT_AMOUNT_TOLERANCE
         if (close_amount and (nearby_date or evidence.merchant_matches)) or (
             delta is None and evidence.merchant_matches and nearby_date
-        ):
+        ) or (include_printed_headers and _can_verify_header(evidence)):
             candidates.append(_Candidate(path, analysis, evidence))
     return sorted(candidates, key=lambda candidate: candidate.rank)
+
+
+def _verify_printed_header(
+    candidate: _Candidate, line: dict[str, Any], merchant_aliases: Mapping[str, str] | None,
+    cache: dict[str, str], log: Callable[[str], None],
+) -> _Candidate | None:
+    from local_receipts import purchase_date_from_receipt_text, read_receipt_text
+
+    path = Path(candidate.path)
+    if candidate.path not in cache:
+        try:
+            cache[candidate.path] = read_receipt_text(path)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            log(f"REVIEW REQUIRED: Could not read the printed receipt header in {path.name}.")
+            cache[candidate.path] = ""
+    text = cache[candidate.path]
+    day = purchase_date_from_receipt_text(path, text)
+    saved_date = candidate.analysis.get("receipt_date") or candidate.analysis.get("transaction_date")
+    if not day or (candidate.evidence.date_gap is not None and parse_to_iso_date(str(saved_date)) != day):
+        return None
+    analysis = {**candidate.analysis, "receipt_date": day}
+    evidence = receipt_match_evidence(line, analysis, merchant_aliases)
+    if not charge_printed_in_receipt(line, text) or not merchant_in_receipt_header(line, analysis, text):
+        return None
+    verified = _Candidate(
+        candidate.path, analysis, replace(evidence, merchant_matches=True, merchant_variant=True), text,
+    )
+    return verified if verified.can_link else None
 
 
 def _reread_candidate(
     candidate: _Candidate, line: dict[str, Any], app_dir: Path,
     merchant_aliases: Mapping[str, str] | None, cache: dict[str, dict[str, Any]],
+    printed_headers: dict[str, str],
     cancel_check: Callable[[], bool], log: Callable[[str], None],
 ) -> _Candidate:
-    from local_receipts import reread_receipt_for_matching
+    from local_receipts import reread_receipt_for_matching, supports_purchase_date_recovery
+    from local_qwen import LocalScanCancelled
+
+    if cancel_check():
+        raise LocalScanCancelled()
+    if _can_verify_header(candidate.evidence) and supports_purchase_date_recovery(Path(candidate.path)):
+        if verified := _verify_printed_header(candidate, line, merchant_aliases, printed_headers, log):
+            return verified
+    if not _can_reread_evidence(candidate.evidence):
+        return candidate
 
     if candidate.path not in cache:
         log("Qwen: re-reading a possible receipt on this device.")
@@ -281,6 +332,7 @@ def _candidate_details(candidate: _Candidate) -> dict[str, Any]:
         "amount_difference": candidate.evidence.amount_delta,
         "merchant_agrees": candidate.evidence.merchant_matches,
         "review_only": not candidate.can_link,
+        **({"merchant_and_date_verified_from_printed_header": True} if candidate.printed_header else {}),
     }
 
 
@@ -315,14 +367,17 @@ def _validate_match_decision(
     if not selected.can_link or selected.rank != best.rank:
         return _no_link(f"{provider}'s choice was not supported by the strongest local evidence.", review=True)
     gap = selected.evidence.date_gap
+    if selected.printed_header:
+        reason = "Verified by the printed store header, purchase date, and stated charge."
+    elif selected.evidence.merchant_variant:
+        reason = "Amount and date agree. Review the merchant's billing-name variant before accepting."
+    else:
+        reason = "Matched by merchant, date, and stated charge."
     return {
         "best_receipt": selected.path,
         "confidence": 0.90 if gap is not None and gap <= 2 and not selected.evidence.merchant_variant else 0.75,
         "decision": "match",
-        "reason": (
-            "Amount and date agree. Review the merchant's billing-name variant before accepting."
-            if selected.evidence.merchant_variant else "Matched by merchant, date, and stated charge."
-        ),
+        "reason": reason,
         "translated_merchant_name": str(decision.get("translated_merchant_name") or "").strip() or None,
     }
 
@@ -339,13 +394,14 @@ def match_one_expense_line_to_receipts(
     app_dir: Path | None = None,
     cancel_check: Callable[[], bool] | None = None,
     local_rereads: dict[str, dict[str, Any]] | None = None,
+    printed_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Match one transaction without turning uncertainty into a receipt link."""
     log = on_status or (lambda _s: None)
     lid = str(line.get("line_id") or "").strip()
     if not lid:
         raise ValueError("A transaction ID is required for receipt matching.")
-    shortlist = _shortlist(line, analyses, merchant_aliases)
+    shortlist = _shortlist(line, analyses, merchant_aliases, include_printed_headers=ai.mode == "local")
     if not shortlist:
         return _no_link("No receipt had corroborating amount, merchant, and date evidence.")
 
@@ -360,15 +416,17 @@ def match_one_expense_line_to_receipts(
             if app_dir is None:
                 raise ValueError("Qwen receipt matching requires an application data directory.")
             cache = local_rereads if local_rereads is not None else {}
+            headers = printed_headers if printed_headers is not None else {}
             checked = [c.path for c in reread]
             verified = {
-                c.path: _reread_candidate(c, line, app_dir, merchant_aliases, cache, cancelled, log) for c in reread
+                c.path: _reread_candidate(c, line, app_dir, merchant_aliases, cache, headers, cancelled, log)
+                for c in reread
             }
             shortlist = sorted((verified.get(c.path, c) for c in shortlist), key=lambda c: c.rank)
     if not shortlist[0].can_link:
         if checked:
             return {
-                **_no_link("Qwen re-read the originals but could not verify the merchant, date, and charge.", review=True),
+                **_no_link("The original receipts did not verify the merchant, date, and charge.", review=True),
                 "review_receipts": checked,
             }
         return _no_link(
@@ -385,6 +443,12 @@ def match_one_expense_line_to_receipts(
         if str(other.get("line_id") or "").strip() == lid or not amounts_indistinguishable(line, other):
             continue
         evidence = receipt_match_evidence(other, best.analysis, merchant_aliases)
+        if (
+            best.printed_header
+            and charge_printed_in_receipt(other, best.printed_header)
+            and merchant_in_receipt_header(other, best.analysis, best.printed_header)
+        ):
+            evidence = replace(evidence, merchant_matches=True, merchant_variant=True)
         if _Candidate(best.path, best.analysis, evidence).rank <= best.rank:
             return _no_link("Another transaction is at least as plausible for this receipt.", review=True)
 
@@ -398,6 +462,13 @@ def match_one_expense_line_to_receipts(
         "The app computed amount_difference in the transaction currency, date_gap_days, and merchant_agrees. "
         "Trust these checks: merchant_agrees includes known billing aliases and descriptor prefixes, "
         "and the amount check includes an explicitly charged card amount or split component. "
+    )
+    if any(candidate.printed_header for candidate in candidates.values()):
+        prompt += (
+            "When merchant_and_date_verified_from_printed_header is true, the original receipt confirmed the "
+            "billing descriptor across the printed seller and branch lines. A different cached vendor label is not a conflict. "
+        )
+    prompt += (
         "The app has already allowed reasonable posting delays. Do not reject a candidate for those differences "
         "or for missing optional fields when the stated charge, merchant, and date all agree. "
         "If exactly one candidate has review_only=false and there is no concrete contradiction, return match. "

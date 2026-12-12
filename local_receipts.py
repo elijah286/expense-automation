@@ -40,6 +40,7 @@ _TIMESTAMP = re.compile(
     r"(?P<day>.+?)(?:\s+|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[AP]M)?",
     re.IGNORECASE,
 )
+_SHORT_YEAR_DATE = re.compile(r"(\d{1,2})\s+([A-Za-z]{3})\s*['\u2019]\s*(\d{2})")
 _NON_PURCHASE_DATE = re.compile(
     r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
     r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
@@ -113,6 +114,9 @@ def _read_printed_date(value: object) -> str:
         text = timestamp["day"]
     if normalized := _date(text):
         return normalized
+    if short_year := _SHORT_YEAR_DATE.fullmatch(text):
+        day, month, year = short_year.groups()
+        return _date(f"{day} {month} 20{year}")
 
     match = re.fullmatch(r"(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})", text)
     if not match:
@@ -148,13 +152,13 @@ def _purchase_date_from_text(text: str, *, allow_timestamp: bool = False) -> str
     }) or ""
 
 
-def _purchase_date_from_pdf(path: Path) -> str:
+def _pdf_receipt_text(path: Path) -> str:
     import pymupdf
 
     with pymupdf.open(path) as document:
         if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
             raise RuntimeError("An unlocked PDF of up to 12 pages is required for date recovery.")
-        return _purchase_date_from_text("\n\n".join(page.get_text() for page in document))
+        return "\n\n".join(page.get_text() for page in document)
 
 
 def _photo_text_on_macos(path: Path) -> str:
@@ -189,15 +193,24 @@ def supports_purchase_date_recovery(path: Path) -> bool:
     return suffix == ".pdf" or (sys.platform == "darwin" and suffix in _PHOTO_EXTENSIONS)
 
 
-def recover_purchase_date(path: Path) -> str:
-    """Read printed dates only; do not use file metadata or transaction dates."""
+def read_receipt_text(path: Path) -> str:
+    """Read receipt text on-device; searchable PDFs do not require an OCR runtime."""
     if not supports_purchase_date_recovery(path):
         return ""
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise ValueError("The receipt exceeds the file size limit for date recovery.")
     if path.suffix.lower() == ".pdf":
-        return PDF_RENDERER.submit(_purchase_date_from_pdf, path).result()
-    return _purchase_date_from_text(_photo_text_on_macos(path), allow_timestamp=True)
+        return PDF_RENDERER.submit(_pdf_receipt_text, path).result()
+    return _photo_text_on_macos(path)
+
+
+def purchase_date_from_receipt_text(path: Path, text: str) -> str:
+    return _purchase_date_from_text(text, allow_timestamp=path.suffix.lower() != ".pdf")
+
+
+def recover_purchase_date(path: Path) -> str:
+    """Read printed dates only; do not use file metadata or transaction dates."""
+    return purchase_date_from_receipt_text(path, read_receipt_text(path))
 
 
 def _currency(value: object) -> str:

@@ -82,6 +82,48 @@ def _merchant_variant(first: list[str], second: list[str]) -> bool:
     )
 
 
+def _descriptor_words(tokens: list[str]) -> list[str]:
+    if tokens and tokens[0] in _SPACE_SEPARATED_PROCESSORS and _has_distinctive_word(tokens[1:]):
+        return tokens[1:]
+    return tokens
+
+
+def _matching_store_prefix(descriptor: list[str], vendor: list[str]) -> bool:
+    return len(descriptor) > 2 and descriptor[:2] == vendor[:2] and _has_distinctive_word(descriptor[:2])
+
+
+def merchant_in_receipt_header(txn: dict[str, Any], receipt: dict[str, Any], text: str) -> bool:
+    """Check complete descriptor words in the printed seller and location header."""
+    merchant = txn.get("merchant_name") or txn.get("merchant")
+    descriptor = _descriptor_words(_merchant_tokens(merchant))
+    vendor = _merchant_tokens(receipt.get("vendor"))
+    if len(descriptor) < 2 or not vendor or not _has_distinctive_word(descriptor):
+        return False
+    rows = [_merchant_tokens(row) for row in text.splitlines()[:12] if row.strip()]
+    for i, row in enumerate(rows):
+        if row != vendor:
+            continue
+        if row == descriptor:
+            return True
+        if i + 1 < len(rows) and len(descriptor[0]) == 3 and row[-1] == descriptor[0]:
+            # Terminal concessions print the location code and full outlet on adjacent lines.
+            outlet = rows[i + 1]
+            if len(outlet) >= 2 and _has_distinctive_word(outlet):
+                if descriptor[1:] == outlet or (
+                    2 <= len(descriptor[1]) <= 4 and descriptor[1].isalpha() and descriptor[2:] == outlet
+                ):
+                    return True
+        # Square and Toast can use the branch label in place of the seller's suffix.
+        if (
+            re.match(r"\s*(?:sq|tst)\b", str(merchant), re.IGNORECASE)
+            and len(descriptor) == 3 and _matching_store_prefix(descriptor, row)
+            and descriptor[2] not in _GENERIC_MERCHANT_WORDS
+            and any(branch[:1] == descriptor[2:] and len(branch) > 1 for branch in rows[i + 1:i + 3])
+        ):
+            return True
+    return False
+
+
 def approved_merchant_aliases(
     transactions: list[dict[str, Any]],
     receipts: list[dict[str, Any]],
@@ -153,6 +195,14 @@ def _txn_currency(txn: dict[str, Any]) -> str:
     return t_cur
 
 
+def charge_printed_in_receipt(txn: dict[str, Any], text: str) -> bool:
+    amount = _to_amount(txn.get("amount"))
+    if amount is None:
+        return False
+    whole, cents = f"{amount:.2f}".split(".")
+    return bool(re.search(rf"(?<![\d.,(-]){re.escape(whole)}[.,]{cents}(?![\d.,])", text))
+
+
 def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | None:
     """Compare only stated amounts in the transaction's currency, not FX estimates."""
     t_amt = _to_amount(txn.get("amount"))
@@ -203,6 +253,7 @@ class ReceiptMatchEvidence:
     date_gap: int | None
     merchant_matches: bool
     merchant_variant: bool = False
+    merchant_prefix_matches: bool = False
 
     @property
     def exact_amount(self) -> bool:
@@ -216,14 +267,13 @@ def receipt_match_evidence(
     vendor_tokens = _merchant_tokens(receipt.get("vendor"))
     merchant = _merchant_key(merchant_tokens)
     vendor = _merchant_key(vendor_tokens)
+    descriptor = _descriptor_words(merchant_tokens)
     known_vendor = (merchant_aliases or {}).get(merchant)
     same = bool(vendor and (vendor == merchant or vendor == known_vendor))
     variant = bool(merchant and vendor and not same and _merchant_variant(merchant_tokens, vendor_tokens))
-    if merchant and vendor and not same and merchant_tokens[0] in _SPACE_SEPARATED_PROCESSORS:
+    if merchant and vendor and not same and descriptor != merchant_tokens:
         # Some Oracle card descriptors lose the asterisk after the processor code.
-        descriptor = merchant_tokens[1:]
-        if _has_distinctive_word(descriptor):
-            variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
+        variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
     t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
     r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
     return ReceiptMatchEvidence(
@@ -231,6 +281,7 @@ def receipt_match_evidence(
         date_gap=abs((t_date - r_date).days) if t_date and r_date else None,
         merchant_matches=same or variant,
         merchant_variant=variant,
+        merchant_prefix_matches=_matching_store_prefix(descriptor, vendor_tokens),
     )
 
 
