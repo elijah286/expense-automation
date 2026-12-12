@@ -387,6 +387,8 @@ class LocalReceiptTests(unittest.TestCase):
             ("Purchase date: 03/04/26", ""),
             ("Print date: 2026-03-19", ""),
             ("Date paid: 2026-03-19\nSale date: 2026-03-20", ""),
+            ("TransactionDate:\n06/APR/2025 23:43:33 (PDT)\nReceiptGeneratedOn: 22/MAY/2025 07:47:39 PDT",
+             "2025-04-06"),
         )
         with tempfile.TemporaryDirectory() as temp:
             for index, (text, expected_date) in enumerate(cases):
@@ -402,6 +404,20 @@ class LocalReceiptTests(unittest.TestCase):
                     self.assertEqual(receipt["receipt_date"], expected_date)
                     self.assertEqual(receipt["total_amount"], primary["total_amount"])
                     factory.return_value.assert_called_once()
+
+    def test_local_scan_does_not_promote_labeled_generation_date(self):
+        with tempfile.TemporaryDirectory() as temp, patch("local_receipts.local_reader") as factory:
+            path = Path(temp) / "receipt.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text(
+                    (50, 60), "Sample Shop\nReceiptGeneratedOn:\n22/MAY/2025 07:47:39 IST",
+                )
+                document.save(path)
+            factory.return_value.return_value = {**_RECEIPT, "receipt_date": "22/MAY/2025 07:47:39 IST"}
+            receipt, = analyze_receipts_locally(
+                [str(path)], Path(temp), on_status=lambda _: None, cancel_check=lambda: False,
+            )
+            self.assertFalse(receipt["receipt_date"])
 
     def test_printed_facts_recover_a_separate_card_payment_without_guessing_dates_or_fx(self):
         extraction = {

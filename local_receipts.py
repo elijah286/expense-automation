@@ -397,7 +397,8 @@ def _merge_pages(pages: list[dict]) -> dict:
 
 
 def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable[[str], None]) -> dict:
-    if (day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
+    day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"])
+    if day is not None:
         result["receipt_date"] = day
     elif result["receipt_date"] and text.strip() and not has_possible_printed_date(text):
         # A model can supply a calendar date even when readable receipt text contains no date.

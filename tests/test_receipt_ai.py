@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pymupdf
 from PIL import ExifTags, Image
 
 from browser_automation import analyze_receipts_with_llm
@@ -90,6 +91,33 @@ class ReceiptScanLibraryTests(unittest.TestCase):
 
 
 class OpenAIReceiptTests(unittest.TestCase):
+    def test_searchable_pdf_transaction_date_takes_precedence_over_generation_date(self):
+        generated = "22/MAY/2025 07:47:39 IST"
+        purchase = "TransactionDate :\n06/APR/2025 09:43:33 (IST)"
+        cases = (
+            (purchase, "2025-04-06"),
+            ("", None),
+            ("TransactionDate : unreadable", None),
+        )
+        client = Mock()
+        client.files.create.return_value.id = "synthetic-pdf-id"
+        client.responses.create.return_value.output_text = json.dumps({
+            "vendor": "Sample Shop", "printed_date": generated, "currency": "USD", "total_amount": 18.50,
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ):
+            for i, (field, expected) in enumerate(cases):
+                with self.subTest(field=field):
+                    pdf = Path(temp) / f"receipt-{i}.pdf"
+                    with pymupdf.open() as document:
+                        document.new_page().insert_text(
+                            (50, 60), f"Sample Shop\nReceipt Generated On : {generated}\n{field}\nTotal: USD 18.50",
+                        )
+                        document.save(pdf)
+                    receipt, = analyze_receipts_with_llm([str(pdf)], "gpt-4.1-mini", "test-key")
+                    self.assertEqual((receipt["receipt_date"], receipt["transaction_date"]), (expected, expected))
+
     def test_scan_saves_english_text_alongside_original_matching_evidence(self):
         client = Mock()
         client.responses.create.return_value.output_text = json.dumps({

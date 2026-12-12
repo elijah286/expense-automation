@@ -22,7 +22,7 @@ _FORMAT_LINE = re.compile(
 _LABEL_LANGUAGE = {
     label: language
     for language, labels in {
-        "en": "purchase date|date of purchase|sale date|transaction date|date of transaction|date paid|"
+        "en": "purchase date|date of purchase|sale date|transaction date|transactiondate|date of transaction|date paid|"
               "paid on|payment date|date of payment|receipt date",
         "de": "kaufdatum|zahlungsdatum|transaktionsdatum",
         "fr": "date d'achat|date de paiement|payé le",
@@ -52,13 +52,16 @@ _PURCHASE_LABEL = re.compile(
     rf"(?:[ \t]*\((?P<format>{_FORMAT})\))?(?=[ \t:\n\d-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?(?P<value>[^\n]+)$",
     re.IGNORECASE | re.MULTILINE,
 )
-_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:[ \t]*(?:[AP]M|Z|[+-]\d{2}:?\d{2}))?"
+_CLOCK = (
+    r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:[ \t]*[AP]M)?"
+    r"(?:[ \t]*(?:Z|[+-]\d{2}:?\d{2}|\([A-Z]{2,5}\))|[ \t]+(?-i:[A-Z]{2,5}))?"
+)
 _TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:\s+|T){_CLOCK}", re.IGNORECASE)
 _SALE_TIME_LABEL = re.compile(r"^(?:trans(?:action)?|sale)[ \t]+time[ \t]*:[ \t]*", re.IGNORECASE)
 _OPEN_TIME_LABEL = re.compile(r"^open(?:ed)?[ \t]*:[ \t]*", re.IGNORECASE)
 _CHECK_NUMBER = re.compile(r"\b(?:chk|check)[ \t:#]+\d+\b", re.IGNORECASE)
 _NON_PURCHASE_DATE = re.compile(
-    r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
+    r"\b(?:receipt[ \t]*generated[ \t]*on|print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
     r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
     r"impression|imprim[ée]|druckdatum|druckzeit|impresi[oó]n|fecha de vencimiento|"
     r"data de impressão|datum van afdruk|дата печати|تاريخ الطباعة)\b|打印日期|列印日期|印刷日時|인쇄일",
@@ -317,8 +320,20 @@ def has_possible_printed_date(text: str) -> bool:
     )
 
 
-def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
-    """None means no printed evidence; an empty date means ambiguous or conflicting evidence."""
+def _matches_non_purchase_day(text: str, day: str) -> bool:
+    rows = text.splitlines()
+    for i, row in enumerate(rows):
+        if label := _NON_PURCHASE_DATE.search(row):
+            value = re.sub(r"^(?:[ \t:\-]|(?:on|at|date|time)\b)*", "", row[label.end():], flags=re.IGNORECASE)
+            if not value and i + 1 < len(rows):
+                value = rows[i + 1]
+            if any(candidate.isoformat() == day for candidate in _date_candidates(value) or ()):
+                return True
+    return False
+
+
+def printed_purchase_date(text: str, *, allow_timestamp: bool, fallback_day: str = "") -> str | None:
+    """None means no usable evidence; an empty string blocks the model's fallback date."""
     text = _normalized(text)
     declared, region, locale, _ = _header_hints(text)
     evidence: list[set[date]] = []
@@ -343,7 +358,8 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
                 # A numbered copy mark after the sale time does not identify another date.
                 if evidence and _NUMBERED_REPRINT.fullmatch(row.strip(" \t*-=#|.")):
                     continue
-                return None
+                evidence.clear()
+                break
             day = ""
             value = _SALE_TIME_LABEL.sub("", row.strip())
             check_open = check_number and i < 16 and bool(_OPEN_TIME_LABEL.match(value))
@@ -358,7 +374,8 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
                 day = header_day[1]
             if day and (candidates := _date_candidates(day, declared=order, region=region, locale=locale)) is not None:
                 (opened if check_open else evidence).append(candidates)
-        evidence = evidence or opened
-    if not evidence:
-        return None
-    return _plausible_purchase_day(set.intersection(*evidence))
+        else:
+            evidence = evidence or opened
+    if evidence:
+        return _plausible_purchase_day(set.intersection(*evidence))
+    return "" if fallback_day and _matches_non_purchase_day(text, fallback_day) else None

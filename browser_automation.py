@@ -261,7 +261,8 @@ def _normalize_receipt_date_fields(parsed: dict, path: Path, on_status: Callable
         except (ImportError, OSError, RuntimeError, ValueError):
             on_status(f"REVIEW REQUIRED: Could not independently read the printed purchase date in {path.name}.")
         else:
-            if (printed_day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
+            printed_day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=day)
+            if printed_day is not None:
                 day = printed_day
     parsed["receipt_date"] = day or None
     parsed["transaction_date"] = day or None
@@ -611,7 +612,7 @@ def analyze_receipts_with_llm(
             f"{SELLER_PLACE_PROMPT}"
             "Copy the printed purchase or transaction date verbatim into printed_date. Include any timestamp "
             "on that line. Do not reorder digits, expand a two-digit year, translate a month name, or use "
-            "a print, stay, or expiry date. If the printed purchase date is unreadable or absent, return null. "
+            "a print, receipt-generation, stay, or expiry date. If the printed purchase date is unreadable or absent, return null. "
             "For total_amount use the final payable or paid amount in the receipt's native currency, not the "
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
             "payable_total_label if present. Currency must be the ISO code supported by the receipt; do not assume "
