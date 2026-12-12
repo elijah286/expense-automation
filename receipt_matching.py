@@ -26,6 +26,7 @@ from matching.pipeline import (
     merchant_in_receipt_header,
     merchant_name_similarity,
     receipt_match_evidence,
+    representative_receipt_copy,
 )
 from receipt_ai import ReceiptAIConfig, json_object_schema, structured_json_format
 
@@ -118,11 +119,6 @@ _MAX_CANDIDATES = 6
 _MIN_MERCHANT_SIMILARITY = 0.75
 _PHOTO_EXTENSIONS = {".jpeg", ".jpg", ".png"}
 _REREAD_EXTENSIONS = _PHOTO_EXTENSIONS | {".pdf", ".tif", ".tiff", ".webp"}
-_RECEIPT_EVIDENCE_FIELDS = (
-    "vendor", "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
-    "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
-    "card_charge_conflict", "merchant_location", "line_items",
-)
 
 
 @dataclass(frozen=True)
@@ -276,12 +272,9 @@ def distinct_matching_photos(
         if key in used:
             duplicates.update(source for source, _ in group)
         elif len(group) > 1:
-            _, first = group[0]
-            if all(
-                receipt.get(field) == first.get(field)
-                for _, receipt in group[1:] for field in _RECEIPT_EVIDENCE_FIELDS
-            ):
-                duplicates.update(source for source, _ in group[1:])
+            representative = representative_receipt_copy([receipt for _, receipt in group])
+            if representative is not None:
+                duplicates.update(source for i, (source, _) in enumerate(group) if i != representative)
     return [r for r in analyses if str(r.get("source_file") or "").strip() not in duplicates]
 
 

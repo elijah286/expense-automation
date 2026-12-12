@@ -41,12 +41,14 @@ them before treating unmatched transactions as missing receipts. Charges
 you explicitly mark as receipt missing are excluded from the receipt-gap count.
 
 **Personal impact** estimates time saved this month and all time on this
-device. The pilot uses **2 estimated minutes per assisted card transaction**,
-not measured time. A transaction counts once when you mark its report as
-submitted, if the app matched the receipt and confirmed that it filled the
-expense details in Oracle. Uploads, retries, and manually matched lines do
-not earn credit. The estimate uses newly recorded automation and local
-History; it does not send usage or savings metrics anywhere.
+device. The pilot adds **5 estimated minutes per assisted card transaction**
+and **20 estimated minutes of overhead per submitted report** with at least
+one assisted transaction. A transaction counts once when you mark its report
+as submitted, if the app matched the receipt and confirmed that it filled the
+expense details in Oracle. Uploads and manually matched lines do not earn
+credit, and resubmitting a report does not count it twice. The estimate uses
+recorded automation and local History, not measured time. It does not send
+usage or savings metrics anywhere.
 
 ## Expense types and descriptions
 
@@ -63,9 +65,11 @@ category list substitutes for your portal's options.
 
 Turn on **Generate rich descriptions** in **Settings > Receipt processing** to
 add a receipt-based phrase under 300 characters to Oracle's Justification,
-such as "Dinner with 3 entrees in Munich". The model includes a supported city
-or county when useful. This setting is off by default; when off or when the
-receipt does not support a richer phrase, the app uses the expense type label.
+such as "Dinner with 3 entrees in Munich". Generated descriptions appear in the
+**Matching** table and the selected transaction's **Match details** panel.
+The model includes a supported city or county when useful. When the setting is
+off (the default) or the receipt does not support a richer phrase, the app
+uses the expense type label.
 Both OpenAI and local Qwen support it. If an older OpenAI scan lacks the needed
 detail, rescan that receipt in **Documents** and rerun matching.
 
@@ -263,7 +267,8 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
    If **Documents** lists unavailable originals, use **Add Files** to re-import the missing receipts for your active report. Originals already preserved in **History** do not need to be re-imported.
 3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. **Auto-Match** and **Rescan selected** check locally shortlisted candidates for remaining transactions. Both Qwen and OpenAI score those candidates even when the evidence is not enough to link them. An **XX% Review** score is an estimate, not an attachment; open **Review possible receipts** to see the ranked scores and choose the right receipt manually. Missing or conflicting evidence and unresolved ties still block automatic linking. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
-   Matching recognizes Square and Toast card descriptors even when Oracle omits the asterisk. Pixel-identical photo copies with the same scan details count as one candidate; different receipts with tied evidence still need review. Files are not removed. When on-device matching finds a likely receipt with a missing date, it checks the original searchable PDF or, on macOS, uses built-in text recognition on the photo. It never uses the file creation date to make a match. Use **Possible Receipts** when the evidence is still incomplete or tied.
+   Matching recognizes Square and Toast card descriptors even when Oracle omits the asterisk. Pixel-identical photos count as one when the matching evidence agrees, even if scans describe the merchant or line items differently or report the amount before versus after an itemized tip. Scan conflicts that cannot be reconciled are not merged, and distinct receipts with tied evidence still need review. No files are removed. **Rescan selected** reports the total checked, rule-based links, transactions scored by the model, and transactions with no qualifying receipt candidates.
+   When on-device matching finds a likely receipt with a missing date, it checks the original searchable PDF or, on macOS, uses built-in text recognition on the photo. It never uses the file creation date to make a match. Use **Possible Receipts** when the evidence is still incomplete or tied.
    Local matching ranks near misses by merchant spelling and branch similarity, purchase-date proximity, the stated charge in the transaction currency, and compatible merchant locations when available. It re-checks up to six of the strongest originals per unmatched transaction without changing saved scan fields. A similar name is not proof: a link still requires corroborated merchant, date, and charge and no unresolved competition. **Possible Receipts** shows the ranked suggestions, and the match details explain what could not be verified. The Auto-Match run log distinguishes re-read originals, shortlists sent to Qwen, and links made.
    Local matching can also verify a billing descriptor split across the printed seller and outlet lines, including receipts with dates like `19 Nov '26`. It still requires a matching charge and an independently readable purchase date. A run that makes no new links reports how many existing links it kept.
    On-device scans keep separately printed card payments even when they use the receipt's currency. They use searchable PDF text or macOS photo text recognition to check printed purchase dates and explicit card payments. A numbered reprint marker after a purchase timestamp does not hide an otherwise clear date. Dates with a written month or an unambiguous numeric format can be read regardless of currency. When numbers alone are ambiguous, the app looks for a printed date format, an agreeing purchase date, or a reliable seller locale. Mexican seller RFC and address details are one such clue, not a requirement. The app never uses currency, device locale, or the transaction date to decide date order. Ambiguous or conflicting dates stay blank for review; it does not infer calendar conversions or exchange rates.

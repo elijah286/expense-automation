@@ -291,27 +291,38 @@ class DocumentImportBrowserTests(unittest.TestCase):
         service.assign_transactions_to_report(["ready"], self.report_id)
         self.addCleanup(service.assign_transactions_to_report, ["ready"], None)
 
-        previous = service.history.create({
-            "report_name": "Earlier report",
-            "report_id": "earlier",
-            "submitted_at": datetime.now(timezone.utc).isoformat(),
-            "receipts": [],
-            "expenses": [
-                {"kind": "credit_card", "id": f"completed-{i}", "match": {
-                    "auto_matched": True, "autofilled_for_report": "earlier",
-                }} for i in range(24)
-            ],
-        })
-        self.addCleanup((service.history.root / previous / "report.json").unlink)
+        now = datetime.now(timezone.utc)
+        for report_id, submitted_at, line_count in (
+            ("earlier", now, 24),
+            ("another", now, 2),
+            ("older", datetime(2025, 1, 15, 12, tzinfo=timezone.utc), 1),
+        ):
+            history_id = service.history.create({
+                "report_name": "Earlier report",
+                "report_id": report_id,
+                "submitted_at": submitted_at.isoformat(),
+                "receipts": [],
+                "expenses": [
+                    {"kind": "credit_card", "id": f"{report_id}-{i}", "match": {
+                        "auto_matched": True, "autofilled_for_report": report_id,
+                    }} for i in range(line_count)
+                ],
+            })
+            self.addCleanup((service.history.root / history_id / "report.json").unlink)
 
         self.page.goto(self.base + "/")
         expect(self.page.get_by_role("heading", name="Ready for Oracle")).to_be_visible()
         expect(self.page.get_by_text("1 of 1 ready", exact=True)).to_be_visible()
         impact = self.page.get_by_role("region", name="Personal impact")
-        expect(impact.get_by_text("48 min", exact=True)).to_be_visible()
+        expect(impact.get_by_text("2 h 50 min", exact=True)).to_be_visible()
+        expect(impact.get_by_text("3 h 15 min all time", exact=True)).to_be_visible()
         expect(impact.get_by_text("On this device", exact=True)).to_be_visible()
         impact.get_by_text("How this is estimated", exact=True).click()
-        expect(impact.get_by_text("24 assisted card lines this month", exact=False)).to_be_visible()
+        expect(impact.get_by_text(
+            "26 assisted card transactions this month at 5 minutes each, plus 2 submitted reports "
+            "at 20 minutes of overhead each.",
+            exact=False,
+        )).to_be_visible()
         self.page.get_by_role("button", name="Open Submit").click()
         expect(self.page).to_have_url(self.base + "/submit")
 

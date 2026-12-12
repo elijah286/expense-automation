@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -218,6 +219,61 @@ def _currency(value: object) -> str:
     return "CNY" if code == "RMB" else code
 
 
+def _item_payment(item: object, native_currency: str) -> tuple[float | None, str, bool]:
+    if not isinstance(item, dict):
+        return None, "", False
+    return (
+        _to_amount(item.get("amount")),
+        _currency(item.get("currency")) or native_currency,
+        _is_tip_item(item.get("description")),
+    )
+
+
+_COPY_EVIDENCE_FIELDS = (
+    "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
+    "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
+    "card_charge_conflict", "merchant_location",
+)
+
+
+def _receipt_copy_evidence(receipt: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    evidence = {field: receipt.get(field) for field in _COPY_EVIDENCE_FIELDS}
+    native = _currency(receipt.get("currency"))
+    items = receipt.get("line_items")
+    payments = Counter(_item_payment(item, native) for item in items) if isinstance(items, list) else Counter()
+    evidence.update(vendor=_merchant_tokens(receipt.get("vendor")), line_items=payments)
+
+    if (
+        not native or _currency(receipt.get("card_charged_currency")) != native
+        or receipt.get("explicit_card_charge") or receipt.get("card_charge_conflict")
+    ):
+        return evidence, False
+    total = _to_amount(receipt.get("total_amount"))
+    subtotal = _to_amount(receipt.get("subtotal"))
+    tax = _to_amount(receipt.get("tax"))
+    charge = _to_amount(receipt.get("card_charged_amount"))
+    tips = [amount for amount, currency, is_tip in payments.elements() if is_tip and currency == native]
+    if (
+        total is None or subtotal is None or tax is None or charge is None
+        or subtotal <= 0 or tax < 0 or len(tips) != 1 or (tip := tips[0]) is None or tip <= 0
+    ):
+        return evidence, False
+    before_tip = round(subtotal + tax, 6)
+    if round(before_tip + tip, 6) != total or charge not in (before_tip, total):
+        return evidence, False
+    # Copies of a finalized receipt may report either the authorization or the total with tip.
+    evidence["card_charged_amount"] = total
+    return evidence, charge == before_tip
+
+
+def representative_receipt_copy(scans: list[dict[str, Any]]) -> int | None:
+    """Choose one scan of the same pixels only if the matching evidence agrees."""
+    evidence = [_receipt_copy_evidence(scan) for scan in scans]
+    if not evidence or any(fields != evidence[0][0] for fields, _ in evidence[1:]):
+        return None
+    return next((i for i, (_, pre_tip) in enumerate(evidence) if not pre_tip), 0)
+
+
 def _txn_currency(txn: dict[str, Any]) -> str:
     t_cur = _currency(txn.get("currency"))
     if not t_cur:
@@ -260,15 +316,12 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
         all_amts: list[float] = []
         non_tip_amts: list[float] = []
         for item in items:
-            if not isinstance(item, dict):
-                continue
-            currency = _currency(item.get("currency")) or nat_cur
-            amt = _to_amount(item.get("amount"))
+            amt, currency, is_tip = _item_payment(item, nat_cur)
             if currency != t_cur or amt is None:
                 continue
             all_amts.append(amt)
             deltas.append(abs(t_amt - amt))
-            if not _is_tip_item(item.get("description")):
+            if not is_tip:
                 non_tip_amts.append(amt)
         # A subtotal can be the sum of the fare and fees, excluding a separate tip.
         if all_amts and len(all_amts) == len(items):

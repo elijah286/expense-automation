@@ -21,8 +21,8 @@ from local_qwen import LOCAL_MODEL_NAME, LocalScanCancelled
 from matching.receipt_details import suggest_receipt_details
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
-from receipt_matching import match_one_expense_line_to_receipts
-from web.activity_log import activity_log
+from receipt_matching import distinct_matching_photos, match_one_expense_line_to_receipts
+from web.activity_log import ActivityLog, activity_log
 from web.service import ExpenseService
 
 
@@ -740,6 +740,102 @@ class ReceiptMatchingTests(unittest.TestCase):
                     self.assertCountEqual(match["review_receipts"], [str(first), str(second)])
                 self.assertTrue(first.is_file() and second.is_file())
         self.build.assert_not_called()
+
+    def test_identical_photos_with_before_and_after_tip_amounts_link_once(self):
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                authorization, settled = root / "auth.png", root / "settled.png"
+                Image.new("RGB", (180, 120), "white").save(authorization)
+                settled.write_bytes(authorization.read_bytes())
+                line = {
+                    **LINE, "merchant_name": "TST *Willow Cafe Midtown",
+                    "transaction_date": "2026-03-11", "amount": "56.75",
+                }
+                scan = {
+                    **RECEIPT, "vendor": "Willow Cafe", "total_amount": 56.75,
+                    "matched_amount": 56.75, "subtotal": 48, "tax": 3,
+                    "card_charged_currency": "USD",
+                    "line_items": [{"description": "Gratuity", "amount": 5.75}],
+                }
+                scans = [
+                    {**scan, "source_file": str(authorization), "card_charged_amount": 51},
+                    {**scan, "source_file": str(settled), "card_charged_amount": 56.75},
+                ]
+                save_expense_lines_cache(root, [line])
+                save_analyses_snapshot(root, scans)
+                service = ExpenseService(root)
+                with patch("local_qwen.local_reader") as local:
+                    self._respond("review", scores={"r1": 60, "r2": 60})
+                    self._respond_locally(local, "review", scores={"r1": 60, "r2": 60})
+                    result = service.rescan_lines_for_match(["line-1"], ai=ai)
+                    local.assert_not_called()
+
+                self.assertEqual(result["deterministic_updated"], 1)
+                self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(settled))
+                self.assertEqual(load_analyses_snapshot(root), scans)
+                self.assertTrue(authorization.is_file() and settled.is_file())
+        self.build.assert_not_called()
+
+    def test_copy_agreement_ignores_formatting_but_not_charge_or_date_conflicts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first, second = Path(temp) / "first.png", Path(temp) / "second.png"
+            Image.new("RGB", (180, 120), "white").save(first)
+            second.write_bytes(first.read_bytes())
+            original = {
+                **RECEIPT, "source_file": str(first),
+                "line_items": [{"description": "Meal", "amount": 16}, {"description": "Tip", "amount": 2.5}],
+            }
+            equivalent = {
+                **original, "source_file": str(second), "vendor": "RIVER CAFE",
+                "line_items": [{"description": "Gratuity", "amount": 2.5, "currency": "USD"},
+                               {"description": "Lunch", "amount": "16.00"}],
+            }
+            line = {**LINE, "transaction_date": "2026-03-11"}
+            for change in (
+                {},
+                {"receipt_date": "2026-03-11"},
+                {"card_charged_amount": 16, "card_charged_currency": "USD", "explicit_card_charge": True},
+            ):
+                with self.subTest(change=change):
+                    scans = [original, {**equivalent, **change}]
+                    result = distinct_matching_photos(
+                        [line], scans, {}, set(), include_local_checks=True,
+                        on_warning=self.fail, cancelled=lambda: False,
+                    )
+                    self.assertEqual(result, scans if change else [original])
+
+    def test_rescan_counts_transactions_without_model_candidates_in_progress_and_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            line = {**LINE, "transaction_date": RECEIPT["receipt_date"]}
+            save_expense_lines_cache(root, [
+                line, {**line, "line_id": "review", "amount": "25.00"},
+                {**line, "line_id": "no-candidate", "merchant_name": "Another Merchant", "amount": "50.00"},
+                {**line, "line_id": "protected"},
+            ])
+            save_analyses_snapshot(root, [
+                RECEIPT, {**RECEIPT, "source_file": "/sample/other.pdf", "vendor": "Oak Pharmacy", "total_amount": 25},
+            ])
+            service = ExpenseService(root)
+            service.mark_receipt_missing("protected")
+            self._respond("review", scores={"r1": 45})
+            events = ActivityLog()
+            messages = []
+            with patch("web.activity_log.activity_log", events):
+                service.rescan_lines_for_match(
+                    ["line-1", "review", "no-candidate", "protected"], messages.append,
+                    ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"),
+                )
+
+            self.responses.create.assert_called_once()
+            self.assertEqual(events.get_state()["progress_label"], "3/3 transactions checked")
+            self.assertIn(
+                "Rescan complete: 3/3 transactions checked. 1 linked by rules; OpenAI scored 1 (0 linked); "
+                "1 had no qualifying receipt candidates. Kept 1 approved or marked receipt missing.",
+                messages,
+            )
+            self.assertEqual(load_receipt_line_matches(root)["no-candidate"]["decision"], "no_match")
 
     def test_zero_matches_keeps_qwens_review_score_and_missing_input_notice(self):
         with tempfile.TemporaryDirectory() as temp:

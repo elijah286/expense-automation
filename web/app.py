@@ -60,6 +60,7 @@ if sys.platform == "darwin" or not _prefs.get("keychain_consented"):
 
 from web.service import (
     ESTIMATED_MINUTES_PER_ASSISTED_LINE,
+    ESTIMATED_MINUTES_PER_ASSISTED_REPORT,
     DashboardImpact,
     DashboardStats,
     ExpenseReportGroup,
@@ -3318,17 +3319,22 @@ def _dashboard_impact(impact: DashboardImpact | None) -> None:
         if impact is None:
             ui.label("Time estimate unavailable. Check History or the activity log.").classes("dashboard-muted text-sm")
             return
-        minutes = ESTIMATED_MINUTES_PER_ASSISTED_LINE
         with ui.row().classes("items-baseline gap-x-2 gap-y-0"):
-            ui.label(_dashboard_duration(minutes * impact.lines_this_month)).classes("dashboard-number")
+            ui.label(_dashboard_duration(impact.minutes_this_month)).classes("dashboard-number")
             ui.label("estimated saved this month").classes("dashboard-muted text-sm")
-        ui.label(f"{_dashboard_duration(minutes * impact.lines_all_time)} all time").classes("dashboard-muted text-sm")
+        ui.label(f"{_dashboard_duration(impact.minutes_all_time)} all time").classes("dashboard-muted text-sm")
+        lines = impact.lines_this_month
+        reports = impact.reports_this_month
         with ui.element("details").classes("text-sm"):
             ui.html("How this is estimated", tag="summary").classes("dashboard-link")
             ui.label(
-                f"{impact.lines_this_month:,} assisted card lines this month at {minutes} estimated minutes per line. "
-                "A line counts once, after you mark its report as submitted, if the app matched its receipt "
-                "and filled its expense details in Oracle. This is a pilot estimate, not measured time."
+                f"{lines:,} assisted card transaction{'s' if lines != 1 else ''} this month "
+                f"at {ESTIMATED_MINUTES_PER_ASSISTED_LINE} minutes each, plus "
+                f"{reports:,} submitted report{'s' if reports != 1 else ''} "
+                f"at {ESTIMATED_MINUTES_PER_ASSISTED_REPORT} minutes of overhead each. "
+                "A transaction counts once after you mark its report as submitted, if the app matched its receipt "
+                "and filled its expense details in Oracle. Each report with an assisted transaction counts once. "
+                "This is a pilot estimate, not measured time."
             ).classes("dashboard-muted mt-1")
 
 
@@ -6015,7 +6021,7 @@ def page_matching(request: Request):
                     r = item.receipt
                     haystack = " ".join([
                         t.merchant, t.date, str(t.amount),
-                        t.expense_type or "", t.match_status,
+                        t.expense_type or "", t.rich_description, t.match_status,
                         (r.vendor or r.filename) if r else "",
                     ]).lower()
                     return _q in haystack
@@ -6029,6 +6035,7 @@ def page_matching(request: Request):
                     "match": lambda q: q.review_score / 100 if q.review_score is not None
                     else q.transaction.match_confidence,
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
+                    "description": lambda q: q.transaction.rich_description.lower(),
                     "receipt": lambda q: ((q.receipt.vendor or q.receipt.filename) if q.receipt else "").lower(),
                 }
                 fn = key_funcs.get(col)
@@ -6271,7 +6278,10 @@ def page_matching(request: Request):
             _render_all()
 
 
-        _MATCH_GRID_COLS = "28px 32px 2fr 100px 100px 110px 1fr 1.5fr 36px"
+        _MATCH_GRID_STYLE = (
+            "display:grid;grid-template-columns:28px 32px 2fr 100px 100px 110px 1fr 2fr 1.5fr 36px;"
+            "gap:0;min-width:1040px;"
+        )
 
         def _render_table():
             items = _filtered_queue()
@@ -6323,11 +6333,11 @@ def page_matching(request: Request):
 
                 sc, sa = state["sort_col"], state["sort_asc"]
                 with ui.element("div").style(
-                    f"display:grid;grid-template-columns:{_MATCH_GRID_COLS};"
-                    "gap:0;padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
+                    _MATCH_GRID_STYLE
+                    + "padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
                     "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
                     "background:var(--bg-surface);border-bottom:2px solid var(--border-default);border-radius:8px 8px 0 0;"
-                    "position:sticky;top:0;z-index:10;min-width:860px;"
+                    "position:sticky;top:0;z-index:10;"
                 ):
                     # Select-all checkbox
                     _all_lids = [it.transaction.line_id for it in items]
@@ -6352,7 +6362,7 @@ def page_matching(request: Request):
                     ui.element("div")  # status dot column
                     for col_key, col_label in [
                         ("merchant", "Merchant"), ("date", "Date"), ("amount", "Amount"),
-                        ("match", "Match"), ("type", "Type"), ("receipt", "Receipt"),
+                        ("match", "Match"), ("type", "Type"), ("description", "Description"), ("receipt", "Receipt"),
                     ]:
                         is_active = sc == col_key
                         lbl = ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}")
@@ -6377,10 +6387,10 @@ def page_matching(request: Request):
                     left_accent = f"box-shadow:inset 3px 0 0 {status_colors.get(t.match_status, 'var(--border-default)')};"
                     bg = "background:var(--bg-row-selected);" if is_active else ""
                     row_el = ui.element("div").style(
-                        f"display:grid;grid-template-columns:{_MATCH_GRID_COLS};"
-                        f"gap:0;padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
-                        f"align-items:center;font-size:0.875rem;color:var(--text-secondary);"
-                        f"cursor:pointer;transition:background 0.1s;user-select:none;min-width:860px;{bg}{left_accent}"
+                        _MATCH_GRID_STYLE
+                        + "padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
+                        "align-items:center;font-size:0.875rem;color:var(--text-secondary);"
+                        f"cursor:pointer;transition:background 0.1s;user-select:none;{bg}{left_accent}"
                     )
                     row_el.on(
                         "click",
@@ -6438,6 +6448,12 @@ def page_matching(request: Request):
                             ui.label(t.expense_type or "\u2014").classes(
                                 "text-slate-500" if t.expense_type else "text-slate-300"
                             )
+
+                        description = ui.label(t.rich_description or "\u2014").classes(
+                            "min-w-0 truncate px-1.5 text-xs"
+                        ).classes("text-slate-500" if t.rich_description else "text-slate-300")
+                        if t.rich_description:
+                            description.tooltip(t.rich_description)
 
                         with ui.element("div").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
@@ -6586,6 +6602,9 @@ def page_matching(request: Request):
                         approval_status = ui.label().classes("text-xs font-semibold").props(
                             'role=status aria-live=polite'
                         )
+                    if t.rich_description:
+                        ui.label("Suggested description").classes("mt-3 text-xs font-semibold text-slate-500")
+                        ui.label(t.rich_description).classes("text-sm text-slate-700")
 
                 with ui.element("div").classes("detail-panel-body"):
                     if t.expense_type:
@@ -6597,9 +6616,6 @@ def page_matching(request: Request):
                             )
                         else:
                             ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-sm mb-3")
-                    if t.rich_description:
-                        ui.label("Suggested description").classes("text-xs font-semibold text-slate-500")
-                        ui.label(t.rich_description).classes("text-sm text-slate-700 break-words mb-3")
 
                     # Receipt preview
                     if item.receipt:

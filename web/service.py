@@ -59,7 +59,8 @@ from persistence.report_history import ReportHistoryStore
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode
 
 APP_DIR = Path.home() / ".expense-automator"
-ESTIMATED_MINUTES_PER_ASSISTED_LINE = 2
+ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
+ESTIMATED_MINUTES_PER_ASSISTED_REPORT = 20
 
 
 def _clean_expense_type_options(options: object) -> list[str]:
@@ -103,6 +104,20 @@ class DashboardStats:
 class DashboardImpact:
     lines_this_month: int
     lines_all_time: int
+    reports_this_month: int
+    reports_all_time: int
+
+    @property
+    def minutes_this_month(self) -> int:
+        return self._estimate_minutes(self.lines_this_month, self.reports_this_month)
+
+    @property
+    def minutes_all_time(self) -> int:
+        return self._estimate_minutes(self.lines_all_time, self.reports_all_time)
+
+    @staticmethod
+    def _estimate_minutes(lines: int, reports: int) -> int:
+        return lines * ESTIMATED_MINUTES_PER_ASSISTED_LINE + reports * ESTIMATED_MINUTES_PER_ASSISTED_REPORT
 
 
 @dataclass
@@ -668,27 +683,36 @@ class ExpenseService:
         return stats
 
     def get_dashboard_impact(self) -> DashboardImpact:
-        first_credit: dict[str, datetime] = {}
+        first_line_credit: dict[str, datetime] = {}
+        first_report_credit: dict[str, datetime] = {}
         for report in self.history.list():
             if report.get("recovered"):
                 continue
+            report_id = report["report_id"]
+            assisted_lines = []
             for expense in report["expenses"]:
                 if expense["kind"] != "credit_card":
                     continue
                 match = expense["match"]
-                if match.get("auto_matched") is not True or match.get("autofilled_for_report") != report["report_id"]:
-                    continue
-                submitted_at = datetime.fromisoformat(report["submitted_at"].replace("Z", "+00:00"))
-                line_id = expense["id"]
-                first_credit[line_id] = min(submitted_at, first_credit.get(line_id, submitted_at))
+                if match.get("auto_matched") is True and match.get("autofilled_for_report") == report_id:
+                    assisted_lines.append(expense["id"])
+            if not assisted_lines:
+                continue
+            submitted_at = datetime.fromisoformat(report["submitted_at"].replace("Z", "+00:00"))
+            first_report_credit[report_id] = min(submitted_at, first_report_credit.get(report_id, submitted_at))
+            for line_id in assisted_lines:
+                first_line_credit[line_id] = min(submitted_at, first_line_credit.get(line_id, submitted_at))
 
         month = date.today().replace(day=1)
+
+        def this_month(stamp: datetime) -> bool:
+            return stamp.astimezone().date().replace(day=1) == month
+
         return DashboardImpact(
-            lines_this_month=sum(
-                stamp.astimezone().date().replace(day=1) == month
-                for stamp in first_credit.values()
-            ),
-            lines_all_time=len(first_credit),
+            lines_this_month=sum(this_month(stamp) for stamp in first_line_credit.values()),
+            lines_all_time=len(first_line_credit),
+            reports_this_month=sum(this_month(stamp) for stamp in first_report_credit.values()),
+            reports_all_time=len(first_report_credit),
         )
 
     def get_match_review_queue(self) -> list[MatchReviewItem]:
@@ -1742,6 +1766,7 @@ class ExpenseService:
         from matching.pipeline import match_transactions_to_receipts
         from receipt_matching import match_one_expense_line_to_receipts
 
+        log = on_status or (lambda message: activity_log.emit("info", message))
         lid_set = {str(x).strip() for x in line_ids if str(x).strip()}
         if not lid_set:
             return {"error": "No line IDs provided"}
@@ -1763,6 +1788,7 @@ class ExpenseService:
         ai = ai or self.get_receipt_ai_config()
         if not target_lines:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
+            log(f"No transactions needed rescanning; kept {len(selected_lines)} approved or marked receipt missing.")
             return {"deterministic_updated": 0, "llm_updated": 0}
         if not analyses:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
@@ -1777,7 +1803,8 @@ class ExpenseService:
                 taken = str((block or {}).get("best_receipt") or "").strip()
                 if taken:
                     already_taken.add(taken)
-        activity_log.emit("step", f"Rescanning {len(target_lines)} line(s)")
+        total_to_check = len(target_lines)
+        activity_log.emit("step", f"Rescanning {total_to_check} transaction(s)")
 
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
         analyses, available_analyses = self._prepare_matching_receipts(
@@ -1804,8 +1831,12 @@ class ExpenseService:
 
         llm_ids: set[str] = set()
         reviewed_ids: set[str] = set()
+        model_scored = 0
+        failed = 0
         local_rereads: dict[str, dict[str, Any]] = {}
         printed_headers: dict[str, str] = {}
+        det_updated = len(deterministic_ids)
+        activity_log.set_progress(det_updated / total_to_check, f"{det_updated}/{total_to_check} transactions checked")
         if ai.mode == "local" or ai.api_key:
             assessment_key = _receipt_assessment_key(analyses)
             still_unmatched = [
@@ -1837,11 +1868,14 @@ class ExpenseService:
                     reviewed_ids.add(lid)
                     if result.get("best_receipt"):
                         llm_ids.add(lid)
+                    if result.get("best_receipt") or result.get("review_receipt_scores"):
+                        model_scored += 1
                 except LocalScanCancelled:
                     break
                 except Exception as exc:
                     if ai.mode == "local":
                         raise
+                    failed += 1
                     exc_text = f"{exc!r}"
                     is_conn = any(
                         kw in exc_text.upper()
@@ -1861,6 +1895,8 @@ class ExpenseService:
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
+                    checked = det_updated + len(reviewed_ids)
+                    activity_log.set_progress(checked / total_to_check, f"{checked}/{total_to_check} transactions checked")
         else:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
@@ -1872,9 +1908,24 @@ class ExpenseService:
                 else:
                     matches.pop(lid, None)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
-        det_updated, llm_updated = len(deterministic_ids), len(llm_ids)
-        if not cancelled:
-            activity_log.emit("success", f"Rescan complete \u2014 det: {det_updated}, LLM: {llm_updated}")
+        checked = det_updated + len(reviewed_ids)
+        llm_updated = len(llm_ids)
+        provider = "Qwen" if ai.mode == "local" else ai.label
+        state = "complete" if checked == total_to_check else "incomplete"
+        report = (
+            f"Rescan {state}: {checked}/{total_to_check} transactions checked. "
+            f"{det_updated} linked by rules; {provider} scored {model_scored} ({llm_updated} linked); "
+            f"{len(reviewed_ids) - model_scored} had no qualifying receipt candidates."
+        )
+        if kept := len(selected_lines) - total_to_check:
+            report += f" Kept {kept} approved or marked receipt missing."
+        if failed:
+            report += f" {failed} could not be checked."
+        if on_status:
+            log(f"REVIEW REQUIRED: {report}" if failed else report)
+        else:
+            category = "info" if cancelled else "success" if checked == total_to_check else "warning"
+            activity_log.emit(category, report)
         return {"deterministic_updated": det_updated, "llm_updated": llm_updated}
 
     def run_llm_matching(self, on_status=None) -> dict[str, Any]:

@@ -112,9 +112,16 @@ if analyses and (rotation := int(sys.argv[8])):
     analyses[0]["display_rotation_quarter_turns"] = rotation
 save_analyses_snapshot(root, analyses)
 if sys.argv[6] == "linked":
-    save_expense_lines_cache(root, [{"line_id": "matched"}, {"line_id": "used"}])
+    module.svc.save_settings(generate_rich_descriptions=True)
+    save_expense_lines_cache(root, [
+        {"line_id": "matched", "merchant_name": "Cafe card charge"},
+        {"line_id": "used", "merchant_name": "Other card charge"},
+    ])
     save_receipt_line_matches(root, {
-        "matched": {"best_receipt": analyses[0]["source_file"], "confidence": 0.99},
+        "matched": {
+            "best_receipt": analyses[0]["source_file"], "confidence": 0.99,
+            "rich_description": "Dinner with 3 entrees and two sides in Munich",
+        },
     })
     save_submitted_receipts(root, {analyses[1]["source_file"]: {"line_id": "used"}})
 if sys.argv[5] == "missing" or sys.argv[7] == "mixed":
@@ -503,6 +510,36 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail.get_by_role("button", name="Narrow panel")).to_be_in_viewport(ratio=1)
             self._assert_full_width_detail_rail(page)
             expect(rail.get_by_role("button", name="Close panel")).to_be_in_viewport(ratio=1)
+
+    def test_matching_shows_rich_description_in_table_and_detail(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            page.goto("/matching")
+            description = "Dinner with 3 entrees and two sides in Munich"
+            sort = page.locator(".sortable-header").filter(has_text="Description")
+            expect(sort).to_be_in_viewport(ratio=1)
+            expect(page.get_by_text(description, exact=True)).to_be_in_viewport(ratio=1)
+            sort.click()
+            expect(sort).to_have_text("Description \u25b2")
+            sort.click()
+            expect(sort).to_have_text("Description \u25bc")
+            matched = page.get_by_text("Cafe card charge", exact=True)
+            other = page.get_by_text("Other card charge", exact=True)
+            self.assertLess(matched.bounding_box()["y"], other.bounding_box()["y"])
+
+            search = page.get_by_placeholder("Search matches…")
+            search.fill("two sides")
+            expect(page.get_by_text("1 of 2 matches")).to_be_visible()
+            matched.click()
+
+            rail = page.locator(".detail-side-drawer")
+            expect(rail.get_by_text("Suggested description", exact=True)).to_be_visible()
+            expect(rail.get_by_text(description, exact=True)).to_be_in_viewport(ratio=1)
+
+            rail.get_by_role("button", name="Close panel").click()
+            search.clear()
+            other.click()
+            expect(rail.get_by_text("Other card charge", exact=True)).to_be_visible()
+            expect(rail.get_by_text("Suggested description", exact=True)).to_have_count(0)
 
     def test_select_all_and_deselect_keep_receipt_rows_mounted(self):
         with self._documents_page() as page:

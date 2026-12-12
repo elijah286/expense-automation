@@ -302,7 +302,7 @@ class ReportHistoryTests(unittest.TestCase):
         self.assertEqual(mileage["oracle_amount"], "5.00")
         self.assertEqual(mileage["miles"], "10")
 
-    def test_estimate_credits_assisted_lines_once_when_marked_submitted(self):
+    def test_estimate_credits_assisted_lines_and_report_once_when_marked_submitted(self):
         atomic_write_json(self.svc._settings_path(), {
             "legacy_url": "https://oracle.example.test", "approver": "Manager",
             "portal_expense_types": ["Hotel"],
@@ -325,7 +325,7 @@ class ReportHistoryTests(unittest.TestCase):
         }
         with patch("browser.submitter.ReportSubmitter", return_value=submitter):
             self.svc.run_submission(self.report.id)
-        self.assertEqual(self.svc.get_dashboard_impact().lines_all_time, 0)
+        self.assertEqual(self.svc.get_dashboard_impact().minutes_all_time, 0)
 
         # Preparing a second report must not erase the first report's credit.
         self.svc._save_submission_state({"completed": True, "report_id": "another-report"})
@@ -342,8 +342,23 @@ class ReportHistoryTests(unittest.TestCase):
             january = restarted.get_dashboard_impact()
             calendar.today.return_value = date(2026, 2, 1)
             february = restarted.get_dashboard_impact()
-        self.assertEqual((january.lines_this_month, january.lines_all_time), (1, 1))
-        self.assertEqual((february.lines_this_month, february.lines_all_time), (0, 1))
+        self.assertEqual((january.minutes_this_month, january.minutes_all_time), (25, 25))
+        self.assertEqual((february.minutes_this_month, february.minutes_all_time), (0, 25))
+
+    def test_estimate_excludes_unassisted_and_recovered_reports(self):
+        for report_id, recovered in (("unassisted", False), ("recovered", True)):
+            self.svc.history.create({
+                "report_id": report_id,
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
+                "recovered": recovered,
+                "receipts": [],
+                "expenses": [{"kind": "credit_card", "id": report_id, "match": {
+                    "auto_matched": True,
+                    "autofilled_for_report": report_id if recovered else "other-report",
+                }}],
+            })
+        impact = self.svc.get_dashboard_impact()
+        self.assertEqual((impact.minutes_this_month, impact.minutes_all_time), (0, 0))
 
     def test_invalid_ids_and_corrupt_history_fail_explicitly_without_overwrite(self):
         for invalid in ("../outside", "", "not-an-id"):
