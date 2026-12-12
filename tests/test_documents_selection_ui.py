@@ -123,6 +123,13 @@ for i in range(int(sys.argv[3])):
                      "total_amount": "12.50", "currency": "USD", "confidence": 0.99})
 if analyses and (rotation := int(sys.argv[8])):
     analyses[0]["display_rotation_quarter_turns"] = rotation
+if sys.argv[10] == "translated":
+    analyses[0].update(
+        vendor='東京茶館 "本店" <西口>', vendor_english="Tokyo Tea House & West Exit Branch",
+        line_items=[{"description": "チップ", "description_english": "Tip", "amount": 2.50}],
+        purchase_facts=["緑茶 2杯"],
+        purchase_fact_translations={"緑茶 2杯": "2 cups of green tea"},
+    )
 save_analyses_snapshot(root, analyses)
 if sys.argv[6] == "linked":
     module.svc.save_settings(generate_rich_descriptions=True)
@@ -181,6 +188,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
+        include_translations=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -196,6 +204,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         "mixed" if include_unscanned else "scanned",
                         str(first_receipt_rotation),
                         "hold-matching" if hold_matching else "match",
+                        "translated" if include_translations else "untranslated",
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -240,6 +249,52 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 finally:
                     server.terminate()
                     server.wait(timeout=10)
+
+    def test_translations_toggle_independently_without_opening_the_receipt_or_editing_the_scan(self):
+        with self._documents_page(count=2, include_translations=True) as page:
+            rows = page.locator(".receipt-card")
+            row = rows.filter(has_text="receipt-000.png")
+            original = '東京茶館 "本店" <西口>'
+            english = "Tokyo Tea House & West Exit Branch"
+            rail = page.locator(".detail-side-drawer")
+            expect(row.get_by_text(english, exact=True)).to_be_visible()
+            expect(rows.filter(has_text="receipt-001.pdf").get_by_role("button", name="Show original")).to_have_count(0)
+            row.get_by_role("button", name="Show original").click()
+            expect(row.get_by_text(original, exact=True)).to_be_visible()
+            expect(rail).not_to_be_in_viewport()
+            row.get_by_role("button", name="Show English").press("Enter")
+            expect(row.get_by_text(english, exact=True)).to_be_visible()
+
+            search = page.get_by_placeholder("Search receipts…")
+            for query in ("West Exit Branch", "東京茶館"):
+                search.fill(query)
+                expect(rows).to_have_count(1)
+                expect(row).to_be_visible()
+                search.fill("")
+                expect(rows).to_have_count(2)
+
+            row.get_by_text(english, exact=True).click()
+            vendor = rail.get_by_role("textbox", name="Vendor")
+            expect(vendor).to_have_value(english)
+            vendor_field = vendor.locator("xpath=ancestor::label")
+            vendor_field.get_by_role("button", name="Show original").click()
+            expect(vendor).to_have_value(original)
+
+            item = rail.get_by_role("row").filter(has_text="Tip")
+            item.get_by_role("button", name="Show original").click()
+            expect(rail.get_by_text("チップ", exact=True)).to_be_visible()
+            fact = rail.get_by_role("listitem").filter(has_text="2 cups of green tea")
+            fact.get_by_role("button", name="Show original").click()
+            expect(rail.get_by_text("緑茶 2杯", exact=True)).to_be_visible()
+            expect(vendor).to_have_value(original)
+            expect(row.get_by_text(english, exact=True)).to_be_visible()
+            vendor_field.get_by_role("button", name="Show English").click()
+            expect(vendor).to_have_value(english)
+
+            page.reload(wait_until="domcontentloaded")
+            expect(row.get_by_text(english, exact=True)).to_be_visible()
+            row.get_by_role("button", name="Show original").click()
+            expect(row.get_by_text(original, exact=True)).to_be_visible()
 
     def test_headers_align_with_receipt_cells(self):
         with self._documents_page(count=3, include_linked=True) as page:

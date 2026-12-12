@@ -60,7 +60,7 @@ from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliase
 from matching.receipt_details import suggest_receipt_details, valid_rich_description
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode, english_translation
 
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
@@ -183,6 +183,14 @@ class ReceiptDoc:
     @property
     def scannable(self) -> bool:
         return self.available and not self.used
+
+    @property
+    def vendor_english(self) -> str:
+        return english_translation(self.vendor, self.raw_analysis.get("vendor_english"))
+
+    @property
+    def display_vendor(self) -> str:
+        return self.vendor_english or self.vendor
 
 
 @dataclass
@@ -708,7 +716,7 @@ class ExpenseService:
             docs.append(ReceiptDoc(
                 source_file=sf,
                 filename=Path(sf).name,
-                vendor=str(a.get("vendor", "")).strip(),
+                vendor=str(a.get("vendor") or "").strip(),
                 date=str(a.get("receipt_date") or "").strip(),
                 photo_taken_date=photo_taken_date(path) if available else "",
                 currency=str(a.get("currency") or "").strip(),
@@ -2407,6 +2415,8 @@ class ExpenseService:
             analyses = load_analyses_snapshot(self.app_dir)
             for a in analyses:
                 if str(a.get("source_file", "")).strip() == source_file:
+                    if "vendor" in updates and updates["vendor"] != a.get("vendor"):
+                        a.pop("vendor_english", None)
                     a.update(updates)
                     save_analyses_snapshot(self.app_dir, analyses)
                     return True

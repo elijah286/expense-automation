@@ -33,7 +33,7 @@ from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LocalScanCancelled
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig
+from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
@@ -1600,6 +1600,24 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-grid .receipt-status { padding-inline: 8px; }
 .receipt-cells > .receipt-vendor { overflow: hidden; }
 .receipt-vendor > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.receipt-translation { display: inline-flex; max-width: 100%; align-items: baseline; gap: 0.35rem; }
+.receipt-translation-value { min-width: 0; overflow-wrap: anywhere; }
+.receipt-vendor .receipt-translation-value,
+.match-receipt-cell .receipt-translation-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.receipt-translation-toggle {
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: #1d4ed8;
+    cursor: pointer;
+    font-size: 0.7rem;
+    font-weight: 500;
+    text-decoration: underline;
+    white-space: nowrap;
+}
+html.ea-dark .receipt-translation-toggle { color: #93c5fd; }
+.receipt-translation-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 .receipt-status span.receipt-status-badge {
     display: inline-flex;
     align-items: center;
@@ -4370,7 +4388,7 @@ async def page_documents(request: Request):
             if query:
                 def _matches(r: ReceiptDoc) -> bool:
                     haystack = " ".join([
-                        r.vendor, r.filename, r.display_total,
+                        r.vendor, r.vendor_english, r.filename, r.display_total,
                         r.date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
                         "unavailable" if not r.available else "used" if r.used else "",
                         receipt_scans.get(r.source_file, ""),
@@ -4387,7 +4405,7 @@ async def page_documents(request: Request):
 
             sc, sa = state["sort_col"], state["sort_asc"]
             key_funcs = {
-                "vendor": lambda r: (r.vendor or r.filename).lower(),
+                "vendor": lambda r: (r.display_vendor or r.filename).lower(),
                 "amount": lambda r: _safe_amount_float(r.total),
                 "date": lambda r: _parse_date_sort_key(r.date),
                 "added": lambda r: r.date_added,
@@ -4415,7 +4433,7 @@ async def page_documents(request: Request):
             for r in receipts:
                 path = r.source_file
                 signature = (
-                    r.filename, r.vendor, r.display_total, r.date, r.photo_taken_date, r.date_added,
+                    r.filename, r.vendor, r.vendor_english, r.display_total, r.date, r.photo_taken_date, r.date_added,
                     r.confidence, r.available, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
                     len(r.used_by_line_ids), len(r.matched_line_ids),
                     r.rescan_pending, receipt_scans.get(path),
@@ -4477,19 +4495,34 @@ async def page_documents(request: Request):
 
                 # Header with editable vendor and date
                 with ui.element("div").classes("detail-panel-header"):
+                    displayed_vendor = doc.display_vendor
                     vendor_input = ui.input(
                         label="Vendor",
-                        value=doc.vendor or "",
+                        value=displayed_vendor,
                         placeholder=doc.filename,
                     ).props("dense outlined").classes("w-full").style(
                         "font-size:0.95rem;"
                     )
 
                     def _save_vendor():
-                        return _save_field("vendor", (vendor_input.value or "").strip(), doc.vendor, "Vendor")
+                        return _save_field("vendor", (vendor_input.value or "").strip(), displayed_vendor, "Vendor")
 
                     vendor_input.on("blur", _save_vendor)
                     vendor_input.on("keydown.enter", _save_vendor)
+                    if doc.vendor_english:
+                        def _toggle_vendor():
+                            nonlocal displayed_vendor
+                            if (vendor_input.value or "").strip() != displayed_vendor:
+                                return
+                            show_original = displayed_vendor != doc.vendor
+                            displayed_vendor = doc.vendor if show_original else doc.vendor_english
+                            vendor_input.set_value(displayed_vendor)
+                            toggle.set_text("Show English" if show_original else "Show original")
+
+                        with vendor_input.add_slot("append"):
+                            toggle = ui.button("Show original").props("flat dense no-caps size=xs").classes(
+                                "receipt-translation-toggle"
+                            ).on("click.stop", _toggle_vendor)
 
                     with ui.row().classes("items-center gap-3 mt-2 w-full"):
                         if doc.total:
@@ -4625,7 +4658,7 @@ async def page_documents(request: Request):
                                         est_usd_item = item.get("estimated_usd")
                                         with ui.element("tr"):
                                             with ui.element("td"):
-                                                ui.label(desc).classes("text-xs")
+                                                _scanned_text(desc, item.get("description_english"), "text-xs")
                                             with ui.element("td").style("text-align:right"):
                                                 ui.label(
                                                     f"{item_cur} {amt}" if amt != "" else "—"
@@ -4638,6 +4671,20 @@ async def page_documents(request: Request):
                                                         )
                                                     else:
                                                         ui.label("—").classes("text-xs text-slate-300")
+
+                    facts = raw.get("purchase_facts")
+                    if isinstance(facts, list) and facts:
+                        translations = raw.get("purchase_fact_translations")
+                        translations = translations if isinstance(translations, dict) else {}
+                        with ui.element("div").classes("mt-4"):
+                            ui.label("Purchase Details").classes(
+                                "text-xs font-semibold text-slate-400 tracking-wider mb-2"
+                            )
+                            with ui.element("ul").classes("pl-4 list-disc"):
+                                for fact in facts:
+                                    if isinstance(fact, str) and fact:
+                                        with ui.element("li"):
+                                            _scanned_text(fact, translations.get(fact), "text-xs")
 
                     # Notes
                     notes = raw.get("notes") or doc.notes
@@ -4932,6 +4979,45 @@ def _receipt_scan_status_html(analyzed: bool, *, path: str = "") -> str:
     return _row_activity_html(f"receipt:{_receipt_activity_key(path)}", "Scanning", status) if path else status
 
 
+_SCANNED_TEXT_CLICK = """
+(event) => {
+    const toggle = event.target.closest("button.receipt-translation-toggle");
+    if (!toggle) {
+        emit({shiftKey: event.shiftKey});
+        return;
+    }
+    event.stopPropagation();
+    const value = toggle.previousElementSibling;
+    const alternate = toggle.dataset.alternate;
+    toggle.dataset.alternate = value.textContent;
+    value.textContent = alternate;
+    value.title = alternate;
+    toggle.textContent = toggle.textContent === "Show original" ? "Show English" : "Show original";
+}
+"""
+
+
+def _scanned_text_html(original: str, english: str) -> str:
+    if not english:
+        return escape(original)
+    translated = escape(english)
+    return (
+        '<span class="receipt-translation">'
+        f'<span class="receipt-translation-value" title="{translated}" aria-live="polite">{translated}</span>'
+        f'<button type="button" class="receipt-translation-toggle" data-alternate="{escape(original)}">'
+        'Show original</button></span>'
+    )
+
+
+def _scanned_text(original: str, english: object, classes: str) -> None:
+    if translation := english_translation(original, english):
+        ui.html(_scanned_text_html(original, translation)).classes(classes).on(
+            "click", js_handler=_SCANNED_TEXT_CLICK,
+        )
+    else:
+        ui.label(original).classes(classes)
+
+
 def _receipt_row(
     r: ReceiptDoc,
     *,
@@ -4975,7 +5061,9 @@ def _receipt_row(
                 ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
         _receipt_thumbnail(r).on("click", on_row_click, ["shiftKey"])
-        ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on("click", on_row_click, ["shiftKey"])
+        ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on(
+            "click", on_row_click, ["shiftKey"], js_handler=_SCANNED_TEXT_CLICK if r.vendor_english else None,
+        )
         ui.button(icon="close", on_click=on_remove).props(
             "flat dense round size=sm"
         ).classes("remove-doc").style("min-width:0;padding:2px")
@@ -5022,10 +5110,11 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         scanned = (scanned if r.analyzed else "") + _receipt_progress_icon(
             status, icon, active=scan_state == "scanning",
         )
+    vendor_text = _scanned_text_html(vendor, r.vendor_english)
     return (
         f'<div class="receipt-scanned">{scanned}</div>'
         '<div class="receipt-vendor">'
-        f'<div class="font-semibold text-sm {vendor_cls}">{escape(vendor)}</div>'
+        f'<div class="font-semibold text-sm {vendor_cls}">{vendor_text}</div>'
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
         f'<div class="text-sm">{amount}</div>'
         f'<div class="text-sm text-slate-600">{date_label}</div>'
@@ -5299,7 +5388,7 @@ def _open_receipt_viewer(doc: ReceiptDoc):
         with ui.row().classes("items-center justify-between w-full px-4 py-3 bg-slate-50").style(
             "flex-shrink:0;border-bottom:1px solid var(--border-default)"
         ):
-            ui.label(doc.vendor or doc.filename).classes("text-lg font-semibold text-slate-800")
+            _scanned_text(doc.vendor or doc.filename, doc.vendor_english, "text-lg font-semibold text-slate-800")
             with ui.row().classes("items-center gap-2"):
                 if doc.total:
                     ui.label(doc.display_total).classes("text-sm font-medium text-slate-600")
@@ -5397,7 +5486,7 @@ def _open_receipt_viewer(doc: ReceiptDoc):
                     f'<pre style="margin:0;padding:12px 24px;font-size:0.78rem;line-height:1.5;'
                     f'color:var(--text-body);background:var(--bg-surface);overflow-x:auto;white-space:pre-wrap;'
                     f'word-break:break-word;max-height:300px;overflow-y:auto">'
-                    f'{raw_json}</pre>'
+                    f'{escape(raw_json)}</pre>'
                 )
         elif doc.notes:
             with ui.element("div").classes("px-6 py-4 bg-slate-50 border-t").style("flex-shrink:0"):
@@ -6284,7 +6373,7 @@ def page_matching(request: Request):
                     q.transaction.approved,
                     q.transaction.match_reason,
                     (
-                        q.receipt.source_file, q.receipt.vendor, q.receipt.filename,
+                        q.receipt.source_file, q.receipt.vendor, q.receipt.vendor_english, q.receipt.filename,
                         q.receipt.analyzed, q.receipt.rotation, q.receipt.is_image,
                     ) if q.receipt else None,
                     tuple(
@@ -6381,7 +6470,7 @@ def page_matching(request: Request):
                     haystack = " ".join([
                         t.merchant, t.date, str(t.amount),
                         t.expense_type or "", t.rich_description, t.match_status.replace("_", " "),
-                        (r.vendor or r.filename) if r else "",
+                        " ".join((r.vendor, r.vendor_english, r.filename)) if r else "",
                     ]).lower()
                     return _q in haystack
                 result = [q for q in result if _item_matches(q)]
@@ -6394,7 +6483,7 @@ def page_matching(request: Request):
                     "match": lambda q: (q.transaction.match_confidence, q.transaction.match_status),
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "description": lambda q: q.transaction.rich_description.lower(),
-                    "receipt": lambda q: ((q.receipt.vendor or q.receipt.filename) if q.receipt else "").lower(),
+                    "receipt": lambda q: ((q.receipt.display_vendor or q.receipt.filename) if q.receipt else "").lower(),
                 }
                 fn = key_funcs.get(col)
                 if fn:
@@ -6770,7 +6859,9 @@ def page_matching(request: Request):
                                     approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
                                     approved_icon.set_visibility(t.approved)
                                     approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
-                                    ui.label(item.receipt.vendor or item.receipt.filename).classes("truncate")
+                                    _scanned_text(
+                                        item.receipt.vendor or item.receipt.filename, item.receipt.vendor_english, "truncate",
+                                    )
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
 
@@ -6839,7 +6930,7 @@ def page_matching(request: Request):
                         r = item.receipt
                         with ui.row().classes("items-center gap-2 mb-3"):
                             ui.icon("description").classes("text-sm text-slate-400")
-                            ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700")
+                            _scanned_text(r.vendor or r.filename, r.vendor_english, "text-sm font-semibold text-slate-700")
                             ui.html(_receipt_scan_status_html(r.analyzed, path=r.source_file))
                         if r.total:
                             with ui.row().classes("items-center gap-2 mb-2"):
@@ -7089,7 +7180,7 @@ def _open_manual_pick_dialog(
                             ):
                                 ui.icon("picture_as_pdf").classes("text-3xl text-slate-400")
                         with ui.row().classes("items-center gap-2 mt-2"):
-                            ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700")
+                            _scanned_text(r.vendor or r.filename, r.vendor_english, "text-sm font-semibold text-slate-700")
                             if r.analyzed:
                                 ui.html(_receipt_scan_status_html(True))
                         with ui.row().classes("items-center gap-2"):

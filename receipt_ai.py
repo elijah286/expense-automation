@@ -1,4 +1,4 @@
-"""Shared OpenAI configuration and structured output format for receipt AI."""
+"""Shared configuration, translation guidance, and structured output for receipt AI."""
 
 from __future__ import annotations
 
@@ -11,6 +11,22 @@ if TYPE_CHECKING:
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
 ReceiptMode = Literal["openai", "local"]
+
+SCAN_TRANSLATION_INSTRUCTIONS = (
+    "Keep the original wording as printed, even when it is not English. "
+    "Translate non-English text faithfully into English in its companion field. "
+    "Use a known English name or transliterate names; do not guess a different merchant or omit branch details. "
+    "Do not change numbers or currency codes. Use null when the original is missing, already in English, "
+    "or cannot be reliably translated."
+)
+
+
+def english_translation(original: object, english: object) -> str:
+    if isinstance(original, str) and original.strip() and isinstance(english, str):
+        translated = english.strip()
+        if translated.casefold().split() != original.casefold().split():
+            return translated
+    return ""
 
 
 @dataclass(frozen=True)

@@ -90,6 +90,48 @@ class ReceiptScanLibraryTests(unittest.TestCase):
 
 
 class OpenAIReceiptTests(unittest.TestCase):
+    def test_scan_saves_english_text_alongside_original_matching_evidence(self):
+        client = Mock()
+        client.responses.create.return_value.output_text = json.dumps({
+            "vendor": "東京茶館",
+            "vendor_english": "Tokyo Tea House",
+            "receipt_date": "2026-03-19",
+            "total_amount": 1250,
+            "currency": "JPY",
+            "line_items": [
+                {"amount": 250, "description": "チップ", "description_english": "Tip"},
+                {"amount": 1000, "description": "Tea", "description_english": "Tea"},
+            ],
+            "purchase_facts": [
+                {"original": "", "english": "Without evidence"},
+                {"original": "  緑茶 2杯 ", "english": "2 cups of green tea"},
+                {"original": "Tokyo", "english": None},
+            ],
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ):
+            service = ExpenseService(Path(temp))
+            source = service.import_uploaded_content("tea.jpg", b"synthetic-image")
+            ai = ReceiptAIConfig("fixture", "synthetic-api-key")
+            self.assertEqual(service.analyze_receipts(ai=ai), {"analyzed": 1})
+
+            reopened = ExpenseService(Path(temp))
+            receipt, = load_analyses_snapshot(reopened.app_dir)
+            self.assertEqual(receipt["vendor"], "東京茶館")
+            self.assertEqual(receipt["line_items"], [
+                {"amount": 250, "currency": "JPY", "description": "チップ", "description_english": "Tip"},
+                {"amount": 1000, "currency": "JPY", "description": "Tea"},
+            ])
+            self.assertEqual(receipt["purchase_facts"], ["緑茶 2杯", "Tokyo"])
+            self.assertEqual(receipt["purchase_fact_translations"], {"緑茶 2杯": "2 cups of green tea"})
+            self.assertEqual(reopened.get_receipt_by_path(source).display_vendor, "Tokyo Tea House")
+
+            self.assertTrue(reopened.update_receipt_fields(source, {"vendor": "Corrected merchant"}))
+            doc = reopened.get_receipt_by_path(source)
+            self.assertEqual(doc.display_vendor, "Corrected merchant")
+            self.assertFalse(doc.vendor_english)
+
     def test_scan_reads_photo_date_locally_and_keeps_printed_seller_place(self):
         client = Mock()
         client.responses.create.return_value.output_text = json.dumps({

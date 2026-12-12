@@ -39,6 +39,19 @@ _RECEIPT = {
 
 
 class LocalReceiptTests(unittest.TestCase):
+    def test_translation_follows_the_original_vendor_across_scan_pages(self):
+        cover = {**_RECEIPT, "vendor": None, "vendor_english": "Unverified seller"}
+        printed = {**_RECEIPT, "vendor": "東京茶館", "vendor_english": "Tokyo Tea House"}
+        receipt = _merge_pages([cover, printed])
+        self.assertEqual(receipt["vendor"], "東京茶館")
+        self.assertEqual(receipt["vendor_english"], "Tokyo Tea House")
+        self.assertEqual(receipt["total_amount"], 18.50)
+
+        conflicting = {**printed, "vendor": "京都茶館", "vendor_english": "Kyoto Tea House"}
+        receipt = _merge_pages([printed, conflicting])
+        self.assertFalse(receipt["vendor"])
+        self.assertNotIn("vendor_english", receipt)
+
     def test_deskewed_payment_columns_are_read_as_label_and_value_pairs(self):
         labels = ("Subtotal", "Tax", "Dine In Total", "Tip", "Total")
         amounts = ("28.30", "1.90", "30.20", "5.75", "35.95")

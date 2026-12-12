@@ -22,6 +22,7 @@ from matching.payments import (
 from matching.receipt_dates import (
     has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date, territory_locales,
 )
+from receipt_ai import english_translation
 from receipt_previews import PDF_RENDERER
 
 
@@ -355,6 +356,14 @@ def _merge_pages(pages: list[dict]) -> dict:
         result["currency_symbol"] = "$"
     if len(currencies) > 1:
         result["currency_conflict"] = True
+    if vendor := result["vendor"]:
+        translations = {
+            translation for page in pages
+            if _text(page.get("vendor")).casefold() == vendor.casefold()
+            and (translation := english_translation(vendor, page.get("vendor_english")))
+        }
+        if english := _only(translations):
+            result["vendor_english"] = english
     for field in ("subtotal", "tax", "tip_amount", "pre_tip_amount"):
         if (value := _only({amount for page in pages if (amount := _amount(page.get(field))) is not None})) is not None:
             result[field] = value

@@ -316,6 +316,11 @@ spinner for transactions being evaluated and shows which transactions are
 waiting for receipt scans. Its green scan check beside a linked receipt is
 independent of whether the match has been accepted.
 
+Scans show English translations of non-English vendor names and extracted
+purchase text when available. Click **Show original** next to a translation to
+see the scanned wording, or **Show English** to switch back. Amounts, currencies,
+and matching evidence are unchanged. Use **Rescan** on older receipts to add translations.
+
 Pinch or use Ctrl/Command + scroll to zoom an image or PDF preview in the
 Documents right rail. Drag or scroll with two fingers to pan the zoomed receipt.
 Double-click or choose **Fit receipt** to reset. Use the expand button if you
