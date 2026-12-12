@@ -270,7 +270,7 @@ def _record_ai_match(
     else:
         match["receipt_assessment"] = assessment_key
         if paths:
-            match["review_receipts"] = paths
+            match["review_receipts"] = list(dict.fromkeys([*paths, *match.get("review_receipts", [])]))
     matches[line_id] = match
 
 
@@ -280,6 +280,17 @@ def _approved_receipt_paths(approved: dict[str, dict[str, Any]]) -> set[str]:
 
 def _unreserved_receipts(analyses: list[dict[str, Any]], reserved: set[str]) -> list[dict[str, Any]]:
     return [receipt for receipt in analyses if str(receipt.get("source_file") or "").strip() not in reserved]
+
+
+def _local_fallback_receipts(
+    analyses: list[dict[str, Any]], matches: dict[str, dict[str, Any]], line_id: str,
+) -> list[dict[str, Any]]:
+    taken = {
+        path for lid, match in matches.items()
+        if lid != line_id and _float_safe(match.get("confidence")) >= 0.60
+        and (path := str(match.get("best_receipt") or "").strip())
+    }
+    return _unreserved_receipts(analyses, taken)
 
 
 class ExpenseService:
@@ -1442,6 +1453,7 @@ class ExpenseService:
         from receipt_matching import match_one_expense_line_to_receipts
 
         llm_ids: set[str] = set()
+        local_rereads: dict[str, dict[str, Any]] = {}
         model_requests = 0
 
         def _on_model_request(message: str) -> None:
@@ -1471,10 +1483,14 @@ class ExpenseService:
                     app_dir=self.app_dir,
                     cancel_check=activity_log.is_cancel_requested,
                     line=line,
-                    analyses=available_analyses,
+                    analyses=(
+                        _local_fallback_receipts(available_analyses, matches, lid)
+                        if ai.mode == "local" else available_analyses
+                    ),
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=_on_model_request,
+                    local_rereads=local_rereads,
                 )
                 if ai.mode == "local" and activity_log.is_cancel_requested():
                     break
@@ -1533,6 +1549,15 @@ class ExpenseService:
             "total": len(lines),
         }
         if not activity_log.is_cancel_requested():
+            if ai.mode == "local":
+                message = (
+                    f"Qwen re-read {len(local_rereads)} original receipt(s), checked "
+                    f"{model_requests - len(local_rereads)} shortlist(s), and linked {llm_updated} transaction(s)."
+                )
+                if on_status:
+                    on_status(message)
+                else:
+                    activity_log.emit("info", message)
             if det_updated or llm_updated:
                 activity_log.emit(
                     "success",
@@ -1637,6 +1662,7 @@ class ExpenseService:
 
         llm_ids: set[str] = set()
         reviewed_ids: set[str] = set()
+        local_rereads: dict[str, dict[str, Any]] = {}
         if ai.mode == "local" or ai.api_key:
             assessment_key = _receipt_assessment_key(analyses)
             still_unmatched = [
@@ -1655,8 +1681,13 @@ class ExpenseService:
                 try:
                     result = match_one_expense_line_to_receipts(
                         ai=ai, app_dir=self.app_dir, cancel_check=activity_log.is_cancel_requested,
-                        line=line, analyses=available_analyses, transactions=lines, merchant_aliases=aliases,
-                        on_status=lambda msg: activity_log.emit("llm", msg),
+                        line=line, transactions=lines, merchant_aliases=aliases,
+                        analyses=(
+                            _local_fallback_receipts(available_analyses, matches, lid)
+                            if ai.mode == "local" else available_analyses
+                        ),
+                        on_status=on_status or (lambda msg: activity_log.emit("llm", msg)),
+                        local_rereads=local_rereads,
                     )
                     if ai.mode == "local" and activity_log.is_cancel_requested():
                         break

@@ -62,7 +62,7 @@ _RUNTIMES = {
                             "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef"),
 }
 _FIELDS = ("vendor", "receipt_date", "total_amount", "currency", "card_charged_amount", "card_charged_currency")
-_SCHEMA = {
+RECEIPT_SCAN_SCHEMA = {
     "type": "object",
     "properties": {
         key: {"type": ["number" if key.endswith("_amount") else "string", "null"]} for key in _FIELDS
@@ -282,7 +282,7 @@ def install_local_qwen(
 
 def _read_image(
     folder: Path, picture: Path | None, cancelled: Callable[[], bool], *,
-    prompt: str = _PROMPT, schema: dict = _SCHEMA,
+    prompt: str = _PROMPT, schema: dict = RECEIPT_SCAN_SCHEMA,
 ) -> dict:
     exe = _exe(folder)
     accelerated = _platform_key() == ("Darwin", "arm64")
@@ -357,7 +357,7 @@ def _read_image(
 
 
 def local_reader(
-    app_dir: Path, *, prompt: str = _PROMPT, schema: dict = _SCHEMA,
+    app_dir: Path, *, prompt: str = _PROMPT, schema: dict = RECEIPT_SCAN_SCHEMA,
 ) -> Callable[[Path | None, Callable[[], bool]], dict]:
     folder = _pack_dir(app_dir)
     if not local_qwen_installed(app_dir):

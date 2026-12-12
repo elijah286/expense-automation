@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image, ImageDraw, PngImagePlugin
 
 from expense_lines_cache import (
+    load_analyses_snapshot,
     load_receipt_line_matches,
     save_analyses_snapshot,
     save_approved_matches,
@@ -155,6 +156,86 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 1))
                 saved = load_receipt_line_matches(root)
                 self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])
+        self.build.assert_not_called()
+
+    def test_qwen_rereads_the_original_before_rejecting_a_partial_candidate(self):
+        for targeted, missing in ((False, "vendor"), (True, "receipt_date")):
+            with self.subTest(targeted=targeted, missing=missing), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "receipt.png"
+                Image.new("RGB", (180, 120), "white").save(path)
+                extracted = {
+                    **RECEIPT, "source_file": str(path), missing: "Incorrect seller" if missing == "vendor" else "",
+                }
+                fresh = {
+                    "vendor": RECEIPT["vendor"], "receipt_date": RECEIPT["receipt_date"],
+                    "total_amount": 18.50, "currency": "USD",
+                    "card_charged_amount": None, "card_charged_currency": None,
+                }
+                svc = ExpenseService(root)
+                save_expense_lines_cache(root, [LINE])
+                save_analyses_snapshot(root, [extracted])
+                messages = []
+                with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
+                    vision.return_value.return_value = fresh
+                    text.return_value.return_value = {
+                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                    }
+                    result = (
+                        svc.rescan_lines_for_match(["line-1"], messages.append, ai=LOCAL_AI) if targeted
+                        else svc.run_full_matching_pipeline(messages.append, ai=LOCAL_AI)
+                    )
+                    vision.return_value.assert_called_once()
+                    self.assertIsInstance(vision.return_value.call_args.args[0], Path)
+                    self.assertNotIn(LINE["merchant_name"], vision.call_args.kwargs["prompt"])
+                    text.return_value.assert_called_once()
+                    self.assertIsNone(text.return_value.call_args.args[0])
+                self.assertEqual((result["deterministic_updated"], result["llm_updated"]), (0, 1))
+                self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(path))
+                self.assertEqual(load_analyses_snapshot(root), [extracted])
+                self.assertIn("Qwen: re-reading a possible receipt on this device.", messages)
+        self.build.assert_not_called()
+
+    def test_qwen_reread_preserves_a_conflict_and_keeps_the_candidate_for_review(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.png"
+            Image.new("RGB", (180, 120), "white").save(path)
+            stale = {**RECEIPT, "source_file": str(path), "vendor": "Incorrect seller"}
+            other = {**LINE, "line_id": "line-2", "merchant_name": "Maple Restaurant"}
+            save_expense_lines_cache(root, [LINE, other])
+            save_analyses_snapshot(root, [stale])
+            fresh = {
+                "vendor": RECEIPT["vendor"], "receipt_date": "2026-03-11",
+                "total_amount": 18.50, "currency": "USD",
+            }
+            with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
+                vision.return_value.return_value = fresh
+                result = ExpenseService(root).run_full_matching_pipeline(ai=LOCAL_AI)
+                vision.return_value.assert_called_once()
+                text.assert_not_called()
+            self.assertEqual((result["deterministic_updated"], result["llm_updated"]), (0, 0))
+            for match in load_receipt_line_matches(root).values():
+                self.assertIsNone(match["best_receipt"])
+                self.assertEqual(match["review_receipts"], [str(path)])
+        self.build.assert_not_called()
+
+    def test_qwen_reread_does_not_guess_a_missing_date_or_use_the_wrong_currency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.png"
+            Image.new("RGB", (180, 120), "white").save(path)
+            stale = {**RECEIPT, "source_file": str(path), "receipt_date": ""}
+            for fresh_fields in ({"receipt_date": "03/10/26"}, {"currency": "EUR"}):
+                with self.subTest(fresh_fields=fresh_fields), patch("local_receipts.local_reader") as vision, patch(
+                    "local_qwen.local_reader",
+                ) as text:
+                    vision.return_value.return_value = {**RECEIPT, **fresh_fields}
+                    result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
+                    vision.return_value.assert_called_once()
+                    text.assert_not_called()
+                    self.assertIsNone(result["best_receipt"])
+                    self.assertEqual(result["review_receipts"], [str(path)])
         self.build.assert_not_called()
 
     def test_matching_counts_only_pixel_identical_copies_once(self):

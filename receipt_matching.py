@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlparse
 from PIL import Image, ImageOps
 
 from browser_automation import build_openai_client, openai_tls_troubleshooting_hint
+from expense_match_normalize import parse_to_iso_date
 from matching.pipeline import (
     DEFAULT_AMOUNT_TOLERANCE,
     ReceiptMatchEvidence,
@@ -105,6 +106,7 @@ REVIEW_CONFIDENCE_THRESHOLD = 0.70
 _AI_DATE_WINDOW_DAYS = 7
 _MAX_CANDIDATES = 6
 _PHOTO_EXTENSIONS = {".jpeg", ".jpg", ".png"}
+_REREAD_EXTENSIONS = _PHOTO_EXTENSIONS | {".pdf", ".tif", ".tiff", ".webp"}
 _RECEIPT_EVIDENCE_FIELDS = (
     "vendor", "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
     "subtotal", "card_charged_amount", "card_charged_currency", "line_items",
@@ -126,6 +128,10 @@ class _Candidate:
         )
 
     @property
+    def can_reread(self) -> bool:
+        return _can_reread_evidence(self.evidence) and Path(self.path).suffix.lower() in _REREAD_EXTENSIONS
+
+    @property
     def rank(self) -> tuple[bool, bool, int, float]:
         e = self.evidence
         return (
@@ -134,6 +140,13 @@ class _Candidate:
             e.date_gap if e.date_gap is not None else 10**6,
             e.amount_delta if e.amount_delta is not None else float("inf"),
         )
+
+
+def _can_reread_evidence(evidence: ReceiptMatchEvidence) -> bool:
+    return evidence.exact_amount and (
+        evidence.merchant_matches if evidence.date_gap is None else
+        not evidence.merchant_matches and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
+    )
 
 
 def _photo_key(path: Path) -> tuple[tuple[int, int], bytes]:
@@ -161,7 +174,7 @@ def distinct_matching_photos(
             continue
         for line in lines:
             evidence = receipt_match_evidence(line, receipt, merchant_aliases)
-            if (
+            if _can_reread_evidence(evidence) or (
                 evidence.merchant_matches
                 and evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
                 and evidence.amount_delta is not None and evidence.amount_delta <= DEFAULT_AMOUNT_TOLERANCE
@@ -226,7 +239,27 @@ def _shortlist(
             delta is None and evidence.merchant_matches and nearby_date
         ):
             candidates.append(_Candidate(path, analysis, evidence))
-    return sorted(candidates, key=lambda candidate: candidate.rank)[:_MAX_CANDIDATES]
+    return sorted(candidates, key=lambda candidate: candidate.rank)
+
+
+def _reread_candidate(
+    candidate: _Candidate, line: dict[str, Any], app_dir: Path,
+    merchant_aliases: Mapping[str, str] | None, cache: dict[str, dict[str, Any]],
+    cancel_check: Callable[[], bool], log: Callable[[str], None],
+) -> _Candidate:
+    from local_receipts import reread_receipt_for_matching
+
+    if candidate.path not in cache:
+        log("Qwen: re-reading a possible receipt on this device.")
+        cache[candidate.path] = reread_receipt_for_matching(Path(candidate.path), app_dir, cancel_check)
+    reread = cache[candidate.path]
+    if candidate.evidence.date_gap is not None:
+        saved_date = candidate.analysis.get("receipt_date") or candidate.analysis.get("transaction_date")
+        if parse_to_iso_date(str(saved_date)) != reread.get("receipt_date"):
+            return candidate
+    evidence = receipt_match_evidence(line, reread, merchant_aliases)
+    verified = _Candidate(candidate.path, reread, evidence)
+    return verified if verified.can_link else candidate
 
 
 def _candidate_details(candidate: _Candidate) -> dict[str, Any]:
@@ -305,6 +338,7 @@ def match_one_expense_line_to_receipts(
     on_status: Callable[[str], None] | None = None,
     app_dir: Path | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    local_rereads: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Match one transaction without turning uncertainty into a receipt link."""
     log = on_status or (lambda _s: None)
@@ -314,7 +348,29 @@ def match_one_expense_line_to_receipts(
     shortlist = _shortlist(line, analyses, merchant_aliases)
     if not shortlist:
         return _no_link("No receipt had corroborating amount, merchant, and date evidence.")
+
+    cancelled = cancel_check or (lambda: False)
+    checked: list[str] = []
+    line_date = str(line.get("transaction_date") or line.get("date") or "")
+    if ai.mode == "local" and not shortlist[0].can_link and parse_to_iso_date(line_date):
+        reread = [c for c in shortlist if c.can_reread and Path(c.path).is_file()]
+        if len(reread) > _MAX_CANDIDATES:
+            return _no_link("Too many receipts share the same charge evidence; choose a receipt manually.", review=True)
+        if reread:
+            if app_dir is None:
+                raise ValueError("Qwen receipt matching requires an application data directory.")
+            cache = local_rereads if local_rereads is not None else {}
+            checked = [c.path for c in reread]
+            verified = {
+                c.path: _reread_candidate(c, line, app_dir, merchant_aliases, cache, cancelled, log) for c in reread
+            }
+            shortlist = sorted((verified.get(c.path, c) for c in shortlist), key=lambda c: c.rank)
     if not shortlist[0].can_link:
+        if checked:
+            return {
+                **_no_link("Qwen re-read the originals but could not verify the merchant, date, and charge.", review=True),
+                "review_receipts": checked,
+            }
         return _no_link(
             "Candidate receipts lack a matching merchant, nearby date, or stated charge in the same currency.",
             review=True,
@@ -332,7 +388,7 @@ def match_one_expense_line_to_receipts(
         if _Candidate(best.path, best.analysis, evidence).rank <= best.rank:
             return _no_link("Another transaction is at least as plausible for this receipt.", review=True)
 
-    candidates = {f"r{i}": candidate for i, candidate in enumerate(shortlist, start=1)}
+    candidates = {f"r{i}": candidate for i, candidate in enumerate(shortlist[:_MAX_CANDIDATES], start=1)}
     details = {
         "transaction": {key: line.get(key) for key in ("merchant_name", "transaction_date", "amount", "currency")},
         "receipts": {key: _candidate_details(candidate) for key, candidate in candidates.items()},
@@ -364,7 +420,7 @@ def match_one_expense_line_to_receipts(
             raise ValueError(f"{LOCAL_MODEL_NAME} requires an application data directory.")
         log(f"Qwen: matching line {lid} against {len(candidates)} receipt candidate(s) on this device.")
         read = local_reader(app_dir, prompt=prompt, schema=json_object_schema(properties))
-        decision = read(None, cancel_check or (lambda: False))
+        decision = read(None, cancelled)
         return _validate_match_decision(decision, candidates, "Qwen")
 
     from openai import APIError
