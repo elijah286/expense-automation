@@ -151,7 +151,10 @@ def reconcile_scraped_transactions(
         key = credit_transaction_key(row)
         # A row position cannot distinguish two otherwise identical charges.
         old = old_rows[key][0] if old_counts[key] == new_counts[key] == 1 else {}
-        active.append({**old, **row, "line_id": old.get("line_id") or uuid4().hex})
+        reconciled = {**old, **row, "line_id": old.get("line_id") or uuid4().hex}
+        if "merchant_location" not in row:
+            reconciled.pop("merchant_location", None)
+        active.append(reconciled)
 
     save_expense_lines_cache(app_dir, active, oracle_scope=oracle_scope)
     prune_receipt_sidecars_after_step2_scrape(app_dir, active)

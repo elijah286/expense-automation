@@ -21,6 +21,7 @@ from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
 from local_receipts import _merge_pages, _purchase_date_from_text, analyze_receipts_locally, recover_purchase_date
+from matching.pipeline import receipt_match_evidence
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
@@ -131,6 +132,40 @@ class LocalReceiptTests(unittest.TestCase):
                     self.assertEqual(receipt["receipt_date"], expected_date)
                     self.assertEqual(receipt["total_amount"], primary["total_amount"])
                     factory.return_value.assert_called_once()
+
+    def test_printed_facts_recover_a_separate_card_payment_without_guessing_dates_or_fx(self):
+        extraction = {
+            **_RECEIPT, "receipt_date": "2026-04-03", "total_amount": 63.50,
+            "merchant_city": "Riverton", "merchant_region": "UT",
+        }
+        cases = (
+            ("2026/03/19", "Paid by card USD 38.50", "2026-03-19", (38.50, "USD")),
+            ("03/04/26", "Card charged EUR 28,75", "", (28.75, "EUR")),
+            ("2026.03.19", "Estimated card charge USD 38.50", "2026-03-19", (None, None)),
+            ("2026-03-19", "Paid by card USD 38.50\nCard charge USD 25.00", "2026-03-19", (None, None)),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for i, (day, label, expected_day, charge) in enumerate(cases):
+                path = root / f"receipt-{i}.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((55, 55), f"SAMPLE CAFE\nRiverton, UT\nPurchase date: {day}\n{label}")
+                    pdf.save(path)
+                with self.subTest(label=label, day=day), patch("local_receipts.local_reader") as model:
+                    model.return_value.return_value = extraction
+                    receipt, = analyze_receipts_locally(
+                        [str(path)], root, on_status=lambda _: None, cancel_check=lambda: False,
+                    )
+                    self.assertEqual(receipt["receipt_date"], expected_day)
+                    self.assertEqual(receipt["total_amount"], 63.50)
+                    self.assertEqual((receipt.get("card_charged_amount"), receipt.get("card_charged_currency")), charge)
+                    self.assertEqual(receipt["merchant_location"], {"city": "Riverton", "region": "UT"})
+                    if "\nCard charge" in label:
+                        evidence = receipt_match_evidence({
+                            "merchant_name": "Sample Cafe", "transaction_date": expected_day,
+                            "amount": "63.50", "currency": "USD",
+                        }, receipt)
+                        self.assertIsNone(evidence.amount_delta, "The overall total cannot resolve a conflicting payment")
 
     def test_multi_image_jpeg_uses_its_visible_primary_frame(self):
         with tempfile.TemporaryDirectory() as temp:

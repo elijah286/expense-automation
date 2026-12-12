@@ -86,6 +86,16 @@ class TransactionReconciliationTests(unittest.TestCase):
             new["line_id"], "p0:r1",
         ])
 
+    def test_refresh_drops_stale_merchant_location_without_changing_the_transaction_id(self):
+        self.before[1]["merchant_location"] = {"city": "Riverton", "region": "UT"}
+        save_expense_lines_cache(self.root, self.before, oracle_scope=SCOPE)
+
+        self.refresh([charge("Kept charge", 6)])
+
+        refreshed, = load_expense_lines_cache(self.root)[0]
+        self.assertEqual(refreshed["line_id"], "p0:r1")
+        self.assertNotIn("merchant_location", refreshed)
+
     def test_confirmed_empty_clears_only_the_active_transaction_data(self):
         save_analyses_snapshot(self.root, [{"source_file": str(self.receipt), "vendor": "Example"}])
         self.service.assign_receipts_to_report([str(self.receipt)], self.report.id)
@@ -216,6 +226,30 @@ class OracleTransactionTableTests(unittest.TestCase):
         self.show_charge("")
         self.scraper._scrape_credit_card_transactions()
         self.assertEqual([row["merchant_name"] for row in self.scraper._scraped_expense_lines], ["Cafe"])
+
+    def test_import_reads_only_explicit_merchant_location_columns(self):
+        self.page.set_content("""
+            <div><span>Logged In As:</span><span>Synthetic Employee</span></div>
+            <h1>Step 2 of 6</h1><h2>Credit Card Transactions</h2>
+            <table><thead><tr>
+                <th>Select</th><th>Merchant City</th><th>Merchant</th><th>Date</th>
+                <th>Currency</th><th>Amount</th><th>Merchant State/Province</th>
+                <th>Merchant Latitude</th><th>Merchant Longitude</th><th>Cardholder Country</th>
+            </tr></thead><tbody><tr>
+                <td><input type="checkbox"></td><td>Riverton</td><td>Market Cafe</td>
+                <td>2026-10-12</td><td>USD</td><td>9.50</td><td>UT</td>
+                <td>40.5</td><td>-110.5</td><td>CA</td>
+            </tr></tbody></table>
+            <button>Save</button><button>Next</button>
+        """)
+
+        self.scraper._scrape_credit_card_transactions()
+
+        row, = self.scraper._scraped_expense_lines
+        self.assertEqual(row["merchant_name"], "Market Cafe")
+        self.assertEqual(row["merchant_location"], {
+            "city": "Riverton", "region": "UT", "latitude": "40.5", "longitude": "-110.5",
+        })
 
     def test_scope_uses_visible_signed_in_account_and_configured_responsibility(self):
         self.show_table()

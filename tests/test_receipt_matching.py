@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from PIL import Image, ImageDraw, PngImagePlugin
+from PIL import ExifTags, Image, ImageDraw, PngImagePlugin
+from PIL.TiffImagePlugin import IFDRational
 
 from expense_lines_cache import (
     load_analyses_snapshot,
@@ -67,6 +68,7 @@ class ReceiptMatchingTests(unittest.TestCase):
         dcc = {
             **RECEIPT, "currency": "EUR", "total_amount": 15, "card_charged_amount": 18.50,
             "card_charged_currency": "USD", "estimated_usd_total": 9999, "notes": "private text",
+            "merchant_location": {"city": "Riverton", "region": "UT", "latitude": "40.5", "longitude": "-110.5"},
         }
         unrelated = {**RECEIPT, "vendor": "Unrelated Hotel", "total_amount": 880, "source_file": "/sample/other.pdf"}
         invalid = [{**unrelated, "source_file": f"/sample/{i}.pdf"} for i in range(10)]
@@ -76,6 +78,8 @@ class ReceiptMatchingTests(unittest.TestCase):
         self.assertNotIn("/sample", request["input"])
         self.assertNotIn("private text", request["input"])
         self.assertNotIn("9999", request["input"])
+        self.assertNotIn("Riverton", request["input"])
+        self.assertNotIn("110.5", request["input"])
         self.assertNotIn("Unrelated Hotel", request["input"])
         fmt = request["text"]["format"]
         self.assertTrue(fmt["strict"])
@@ -236,6 +240,112 @@ class ReceiptMatchingTests(unittest.TestCase):
                     text.assert_not_called()
                     self.assertIsNone(result["best_receipt"])
                     self.assertEqual(result["review_receipts"], [str(path)])
+        self.build.assert_not_called()
+
+    def test_qwen_repairs_a_split_tender_without_linking_the_overall_total(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "split-tender.pdf"
+            with pymupdf.open() as pdf:
+                pdf.new_page().insert_text(
+                    (55, 55), "River Cafe\nPurchase date: 2026/03/10\nTOTAL USD 52.00\nPaid by card USD 18.50",
+                )
+                pdf.save(path)
+            stale = {**RECEIPT, "source_file": str(path), "total_amount": 52.00}
+            save_analyses_snapshot(root, [stale])
+            line = {**LINE, "transaction_date": "2026-03-10"}
+            save_expense_lines_cache(root, [line])
+            service = ExpenseService(root)
+            with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
+                vision.return_value.return_value = stale
+                text.return_value.return_value = {
+                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                }
+                outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
+                self.assertEqual((outcome["deterministic_updated"], outcome["llm_updated"]), (0, 1))
+                self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(path))
+                self.assertEqual(load_analyses_snapshot(root), [stale])
+
+                repaired = {
+                    **stale, "card_charged_amount": 18.50, "card_charged_currency": "USD",
+                    "explicit_card_charge": True,
+                }
+                wrong = match_one_expense_line_to_receipts(
+                    ai=LOCAL_AI, line={**line, "amount": "52.00"}, analyses=[repaired], app_dir=root,
+                )
+                self.assertIsNone(wrong["best_receipt"])
+        self.build.assert_not_called()
+
+    def test_printed_seller_location_breaks_a_core_evidence_tie_only_on_device(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidates = []
+            for i, header in enumerate(("River Cafe\nWestfield, UT\nBill to\nRiverton, UT", "River Cafe\nRiverton, UT")):
+                path = root / f"receipt-{i}.pdf"
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((55, 55), header)
+                    pdf.save(path)
+                candidates.append({**RECEIPT, "source_file": str(path), "vendor": "River Cafe"})
+            line = {**LINE, "merchant_location": {"city": "Riverton", "region": "UT"}}
+            with patch("local_qwen.local_reader") as model:
+                model.return_value.return_value = {
+                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                }
+                found = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root)
+                self.assertEqual(found["best_receipt"], candidates[1]["source_file"])
+                self.assertLess(found["confidence"], 0.85)
+                self.assertIn("location", found["reason"])
+                self.assertNotIn("Riverton", model.call_args.kwargs["prompt"])
+                model.reset_mock()
+                still_tied = match_one_expense_line_to_receipts(
+                    ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root,
+                    transactions=[line, {**line, "line_id": "line-2"}],
+                )
+                self.assertIsNone(still_tied["best_receipt"])
+                self.assertIn("Another transaction", still_tied["reason"])
+                model.assert_not_called()
+            cloud = match_one_expense_line_to_receipts(
+                ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"), line=line, analyses=candidates,
+            )
+            self.assertIsNone(cloud["best_receipt"])
+        self.build.assert_not_called()
+
+    def test_photo_location_requires_same_day_capture_and_corroborating_charge(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidates = []
+            for i, capture in enumerate(("2026:03:11 12:00:00", "2026:03:10 12:00:00")):
+                exif = Image.Exif()
+                exif[ExifTags.Base.DateTimeOriginal] = capture
+                exif[ExifTags.IFD.GPSInfo] = {
+                    1: "N", 2: (IFDRational(40), IFDRational(30), IFDRational(0)),
+                    3: "W", 4: (IFDRational(110), IFDRational(30), IFDRational(0)),
+                }
+                path = root / f"photo-{i}.jpeg"
+                Image.new("RGB", (180, 120), "white").save(path, exif=exif)
+                candidates.append({**RECEIPT, "source_file": str(path)})
+            line = {**LINE, "merchant_location": {"latitude": 40.5, "longitude": -110.5}}
+            with patch("local_qwen.local_reader") as model, patch(
+                "local_receipts.reread_receipt_for_matching", return_value={},
+            ):
+                model.return_value.return_value = {
+                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
+                }
+                found = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root)
+                self.assertEqual(found["best_receipt"], candidates[1]["source_file"])
+                prompt = model.call_args.kwargs["prompt"]
+                self.assertNotIn("110.5", prompt)
+                self.assertNotIn("40.5", prompt)
+                model.reset_mock()
+                not_enough = match_one_expense_line_to_receipts(
+                    ai=LOCAL_AI, line={**line, "amount": "42.00"}, analyses=candidates, app_dir=root,
+                )
+                self.assertIsNone(not_enough["best_receipt"])
+                model.assert_not_called()
         self.build.assert_not_called()
 
     def test_local_matching_recovers_seller_and_date_from_printed_header(self):

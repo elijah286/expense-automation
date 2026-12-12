@@ -207,11 +207,17 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
     """Compare only stated amounts in the transaction's currency, not FX estimates."""
     t_amt = _to_amount(txn.get("amount"))
     t_cur = _txn_currency(txn)
-    if t_amt is None or not t_cur:
+    if t_amt is None or not t_cur or receipt.get("card_charge_conflict") is True:
         return None
     deltas: list[float] = []
 
     nat_cur = _currency(receipt.get("currency"))
+    cc_amt = _to_amount(receipt.get("card_charged_amount"))
+    cc_cur = _currency(receipt.get("card_charged_currency"))
+    if receipt.get("explicit_card_charge") is True and cc_amt is not None and cc_cur == nat_cur == t_cur:
+        # A split tender's overall total is not the amount charged to this card.
+        return round(abs(t_amt - cc_amt), 6)
+
     if nat_cur == t_cur:
         for key in ("matched_amount", "total_amount", "subtotal"):
             a = _to_amount(receipt.get(key))
@@ -239,8 +245,6 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
             if non_tip_amts and len(non_tip_amts) != len(all_amts):
                 deltas.append(abs(t_amt - sum(non_tip_amts)))
 
-    cc_amt = _to_amount(receipt.get("card_charged_amount"))
-    cc_cur = _currency(receipt.get("card_charged_currency"))
     if cc_amt is not None and cc_cur == t_cur:
         deltas.append(abs(t_amt - cc_amt))
 

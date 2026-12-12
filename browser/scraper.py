@@ -45,6 +45,7 @@ from browser.reliability import (
 )
 from browser.runtime import BrowserWindow, ensure_chromium_executable
 from browser_automation import normalize_currency_code
+from matching.location import merchant_location
 
 APP_DIR = Path.home() / ".expense-automator"
 CHROMIUM_USER_DATA = APP_DIR / "chromium-profile"
@@ -1521,8 +1522,16 @@ class TransactionScraper:
     if (!headerRow || !isVisible(table)) continue;
     const headerCells = Array.from(headerRow.cells);
     const ht = headerCells.map((c) => norm(c.textContent || ''));
+    const locationCols = {
+      city: ht.findIndex(t => /^(?:merchant|vendor) city$/.test(t)),
+      region: ht.findIndex(t => /^(?:merchant|vendor) (?:state(?:\s*\/\s*province)?|province|region)$/.test(t)),
+      country: ht.findIndex(t => /^(?:merchant|vendor) country$/.test(t)),
+      latitude: ht.findIndex(t => /^(?:merchant|vendor) latitude$/.test(t)),
+      longitude: ht.findIndex(t => /^(?:merchant|vendor) longitude$/.test(t)),
+    };
     const mi = ht.findIndex((t) =>
-      t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier'));
+      !/^(?:merchant|vendor) (?:city|state|province|region|country|latitude|longitude|location|address|postal|zip)\b/.test(t)
+      && (t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier')));
     const di = ht.findIndex((t) =>
       /\bdate\b/.test(t) || t.includes('trans date') || t.includes('transaction date')
       || t.includes('posting date') || t.includes('post date'));
@@ -1534,10 +1543,10 @@ class TransactionScraper:
     if (mi < 0 || di < 0 || ai < 0) continue;
     let score = ci >= 0 ? 1 : 0;
     if (table.querySelector('input[type="checkbox"]')) score += 1;
-    if (score > bestScore) { bestScore = score; best = { table, headerRow, mi, di, ci, ai }; }
+    if (score > bestScore) { bestScore = score; best = { table, headerRow, mi, di, ci, ai, locationCols }; }
   }
   if (!best) return creditEmpty ? { ok: true, empty: true, rows: [] } : { ok: false };
-  const { table, headerRow, mi, di, ci, ai } = best;
+  const { table, headerRow, mi, di, ci, ai, locationCols } = best;
   const tableRect = table.getBoundingClientRect();
   const visibleArea = Math.round(tableRect.width * tableRect.height);
   let pageRange = null;
@@ -1580,7 +1589,11 @@ class TransactionScraper:
     const field = (idx) => clean(tr.cells[idx]?.innerText);
     const merchant = field(mi), dateStr = field(di), cur = field(ci), amt = field(ai);
     if (!merchant || !dateStr || !amt || (ci >= 0 && !cur)) { unreadableRows++; return; }
-    rows.push({ row_index: rowIndex, merchant_name: merchant, transaction_date: dateStr, currency: cur, amount: amt });
+    const location = Object.fromEntries(Object.entries(locationCols).map(([key, idx]) => [key, field(idx)]));
+    rows.push({
+      row_index: rowIndex, merchant_name: merchant, transaction_date: dateStr,
+      currency: cur, amount: amt, merchant_location: location,
+    });
   });
   return { ok: true, visibleArea, pageRange, rows, empty, hasPager, unreadableRows };
 }
@@ -1986,7 +1999,7 @@ class TransactionScraper:
 
     @staticmethod
     def _scraped_credit_row(raw: dict, page_idx: int) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "merchant_name": raw["merchant_name"],
             "transaction_date": raw["transaction_date"],
             "currency": normalize_currency_code(raw["currency"]),
@@ -1994,6 +2007,9 @@ class TransactionScraper:
             "page_index": page_idx,
             "row_index": int(raw["row_index"]),
         }
+        if location := merchant_location(raw.get("merchant_location")):
+            row["merchant_location"] = location
+        return row
 
     # ------------------------------------------------------------------
     # Complete Step 2 scrape (paginated)

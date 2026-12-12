@@ -1296,7 +1296,7 @@ class ExpenseService:
             lines, available, merchant_aliases, reserved,
             on_warning=lambda message: activity_log.emit("warning", message),
             cancelled=activity_log.is_cancel_requested,
-            include_printed_headers=ai.mode == "local",
+            include_local_checks=ai.mode == "local",
         )
 
     def run_matching_pipeline(self, on_status=None) -> dict[str, Any]:
