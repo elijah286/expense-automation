@@ -7,6 +7,7 @@ import threading
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +26,7 @@ from local_receipts import (
     recover_purchase_date, reread_receipt_for_matching,
 )
 from matching.pipeline import receipt_match_evidence
-from matching.receipt_dates import printed_purchase_date
+from matching.receipt_dates import printed_purchase_date, read_printed_date
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
@@ -297,6 +298,27 @@ class LocalReceiptTests(unittest.TestCase):
         for text, expected in examples:
             with self.subTest(text=text):
                 self.assertEqual(printed_purchase_date(text, allow_timestamp=True) or "", expected)
+
+    def test_clock_can_rule_out_future_dates_without_overriding_the_printed_format(self):
+        with patch("matching.receipt_dates.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2025, 4, 20, tzinfo=timezone.utc)
+            self.assertEqual(read_printed_date("05/04/25"), "2025-04-05")
+            us = "Country: US\nPurchase date: 05/04/25"
+            self.assertEqual(printed_purchase_date(us, allow_timestamp=False), "")
+            self.assertEqual(printed_purchase_date(us.replace("US", "GB"), allow_timestamp=False), "2025-04-05")
+
+            clock.now.return_value = datetime(2025, 5, 3, 23, 30, tzinfo=timezone.utc)
+            self.assertEqual(printed_purchase_date(us, allow_timestamp=False), "2025-05-04")
+            self.assertEqual(read_printed_date("05/04/25"), "")
+            self.assertEqual(read_printed_date("2018-04-05"), "2018-04-05")
+
+    def test_two_plausible_past_years_are_not_resolved_by_recency(self):
+        text = "Country: JP\nPurchase date: 17/01/25"
+        with patch("matching.receipt_dates.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2024, 6, 1, tzinfo=timezone.utc)
+            self.assertEqual(printed_purchase_date(text, allow_timestamp=False), "2017-01-25")
+            clock.now.return_value = datetime(2026, 6, 1, tzinfo=timezone.utc)
+            self.assertEqual(printed_purchase_date(text, allow_timestamp=False), "")
 
     def test_written_month_or_repeat_date_can_resolve_otherwise_ambiguous_dates(self):
         examples = (

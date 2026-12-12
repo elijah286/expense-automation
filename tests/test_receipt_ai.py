@@ -95,7 +95,7 @@ class OpenAIReceiptTests(unittest.TestCase):
         client.responses.create.return_value.output_text = json.dumps({
             "vendor": "東京茶館",
             "vendor_english": "Tokyo Tea House",
-            "receipt_date": "2026-03-19",
+            "printed_date": "2026-03-19",
             "total_amount": 1250,
             "currency": "JPY",
             "line_items": [
@@ -135,7 +135,7 @@ class OpenAIReceiptTests(unittest.TestCase):
     def test_scan_reads_photo_date_locally_and_keeps_printed_seller_place(self):
         client = Mock()
         client.responses.create.return_value.output_text = json.dumps({
-            "vendor": "Sample Shop", "receipt_date": None, "total_amount": 3.99, "currency": "USD",
+            "vendor": "Sample Shop", "printed_date": None, "total_amount": 3.99, "currency": "USD",
             "merchant_city": "Riverton", "merchant_venue": "Riverton Airport Terminal 2",
             "photo_taken_date": "2020-01-01", "merchant_location": {"latitude": "40.1234"},
         })
@@ -152,6 +152,35 @@ class OpenAIReceiptTests(unittest.TestCase):
         self.assertEqual(receipt["photo_taken_date"], "2026-04-21")
         self.assertEqual(receipt["merchant_location"], {"city": "Riverton", "venue": "Riverton Airport Terminal 2"})
 
+    def test_scan_uses_printed_date_and_seller_locale_instead_of_model_date(self):
+        cases = (
+            ("Riverton, UT 84065\nTrans Time: 09/10/26 16:02:13", "09/10/26", "2009-10-26", "2026-09-10"),
+            ("RIVERTON UT 84065\n10/06/26 09:50:49", "10/06/26", "2010-06-26", "2026-10-06"),
+            ("Country: GB\nPurchase date: 09/10/26", "09/10/26", "2009-10-26", "2026-10-09"),
+            ("Trans Time: 09/10/26 16:02:13", "09/10/26", "2009-10-26", None),
+            ("", "19.03.26", "2019-03-26", "2026-03-19"),
+            ("", None, "2009-10-26", None),
+        )
+        client = Mock()
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ), patch("local_receipts.supports_purchase_date_recovery", return_value=True):
+            image = Path(temp) / "receipt.jpg"
+            exif = Image.Exif()
+            exif[ExifTags.Base.DateTimeOriginal] = "2026:09:10 17:15:00"
+            Image.new("RGB", (100, 150), "white").save(image, exif=exif)
+            for text, literal, model_date, expected in cases:
+                with self.subTest(text=text, literal=literal), patch("local_receipts.read_receipt_text", return_value=text):
+                    client.responses.create.return_value.output_text = json.dumps({
+                        "vendor": "Sample Shop", "printed_date": literal, "receipt_date": model_date,
+                        "total_amount": 12, "currency": "USD",
+                    })
+                    receipt, = analyze_receipts_with_llm([str(image)], "gpt-4.1-mini", "test-key")
+                    self.assertEqual(receipt["printed_date"], literal)
+                    self.assertEqual((receipt["receipt_date"], receipt["transaction_date"]), (expected, expected))
+                    if expected is None:
+                        self.assertEqual(receipt["photo_taken_date"], "2026-09-10")
+
     def test_scans_images_and_pdfs_with_openai_and_cleans_up_upload(self):
         client = Mock()
         client.files.create.return_value.id = "synthetic-pdf-id"
@@ -161,7 +190,7 @@ class OpenAIReceiptTests(unittest.TestCase):
         processing_at_read = []
         messages = []
         receipts = iter((
-            {"vendor": "River Cafe", "receipt_date": "2026-03-19", "total_amount": 18.5, "currency": "EUR"},
+            {"vendor": "River Cafe", "printed_date": "2026-03-19", "total_amount": 18.5, "currency": "EUR"},
             {"vendor": None, "total_amount": 0},
         ))
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timezone
 from functools import lru_cache
 
 from babel import Locale, UnknownLocaleError, localedata
@@ -91,7 +91,7 @@ _MEXICAN_RFC = re.compile(
 )
 _MEXICAN_ADDRESS = re.compile(r"\b(?:m[eé]xico|c\.?[ \t]*p\.?[ \t]*:?[ \t]*\d{5})\b", re.IGNORECASE)
 _US_SELLER_ADDRESS = re.compile(
-    r"^[^\d,]+,[ \t]+(?:AK|AL|AR|AZ|CA|CO|CT|DC|DE|FL|GA|HI|IA|ID|IL|IN|KS|KY|LA|"
+    r"^[^\d,]+,?[ \t]+(?:AK|AL|AR|AZ|CA|CO|CT|DC|DE|FL|GA|HI|IA|ID|IL|IN|KS|KY|LA|"
     r"MA|MD|ME|MI|MN|MO|MS|MT|NC|ND|NE|NH|NJ|NM|NV|NY|OH|OK|OR|PA|RI|SC|SD|TN|TX|"
     r"UT|VA|VT|WA|WI|WV|WY)[ \t]+(?:\d{5}(?:-\d{4})?|(?:\+1[ \t]+)?\([2-9]\d{2}\)[ \t]*[2-9]\d{2}-\d{4})$"
 )
@@ -294,10 +294,19 @@ def _date_candidates(value: str, *, declared: str = "", region: str = "", locale
     return _named_date(value, locale)
 
 
+def _plausible_purchase_day(dates: set[date]) -> str:
+    if not dates:
+        return ""
+    today = datetime.now(timezone.utc).date()
+    # A receipt can be a calendar day ahead of UTC, but not farther into the future.
+    plausible = {day for day in dates if (day - today).days <= 1}
+    return next(iter(plausible)).isoformat() if len(plausible) == 1 else ""
+
+
 def read_printed_date(value: object) -> str:
-    """Normalize a single date when its own text is sufficient."""
+    """Normalize a date when its printed text yields one plausible purchase day."""
     dates = _date_candidates(_normalized(value.strip()[:160])) if isinstance(value, str) else None
-    return next(iter(dates)).isoformat() if dates and len(dates) == 1 else ""
+    return _plausible_purchase_day(dates) if dates else ""
 
 
 def has_possible_printed_date(text: str) -> bool:
@@ -352,5 +361,4 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
         evidence = evidence or opened
     if not evidence:
         return None
-    dates = set.intersection(*evidence)
-    return next(iter(dates)).isoformat() if len(dates) == 1 else ""
+    return _plausible_purchase_day(set.intersection(*evidence))

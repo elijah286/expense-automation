@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date
 import base64
 import json
 import mimetypes
@@ -17,6 +16,7 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT, photo_taken_date, scanned_merchant_place
 from matching.payments import is_explicit_card_label, normalize_card_payments
+from matching.receipt_dates import printed_purchase_date, read_printed_date
 from matching.receipt_details import purchase_facts
 from receipt_ai import (
     CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, SCAN_TRANSLATION_INSTRUCTIONS,
@@ -251,13 +251,20 @@ def resolve_receipt_paths(
     return [str(path) for path in exported_files]
 
 
-def _normalize_receipt_date_fields(parsed: dict) -> None:
-    try:
-        receipt_date = date.fromisoformat(str(parsed.get("receipt_date") or "")).isoformat()
-    except ValueError:
-        receipt_date = None
-    parsed["receipt_date"] = receipt_date
-    parsed["transaction_date"] = receipt_date
+def _normalize_receipt_date_fields(parsed: dict, path: Path, on_status: Callable[[str], None]) -> None:
+    from local_receipts import read_receipt_text, supports_purchase_date_recovery
+
+    day = read_printed_date(parsed.get("printed_date"))
+    if supports_purchase_date_recovery(path):
+        try:
+            text = read_receipt_text(path)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            on_status(f"REVIEW REQUIRED: Could not independently read the printed purchase date in {path.name}.")
+        else:
+            if (printed_day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
+                day = printed_day
+    parsed["receipt_date"] = day or None
+    parsed["transaction_date"] = day or None
 
 
 def normalize_currency_code(val: object | None) -> str:
@@ -535,7 +542,6 @@ _RECEIPT_SCAN_FORMAT = structured_json_format("receipt_scan", {
     "vendor": {"type": ["string", "null"]},
     "vendor_english": {"type": ["string", "null"]},
     **{f"merchant_{field}": {"type": ["string", "null"]} for field in PLACE_FIELDS},
-    "receipt_date": {"type": ["string", "null"]},
     "printed_date": {"type": ["string", "null"]},
     "currency": {"type": ["string", "null"]},
     "subtotal": {"type": ["number", "null"]},
@@ -603,10 +609,9 @@ def analyze_receipts_with_llm(
             "Copy the seller and printed branch into vendor, not the customer, card network, or payment processor. "
             "Use vendor_english for the English version. "
             f"{SELLER_PLACE_PROMPT}"
-            "Copy the printed purchase/transaction date into printed_date and normalize it into receipt_date "
-            "(YYYY-MM-DD), not the print date, stay dates, or document metadata. "
-            "Use the receipt language and locale to disambiguate dates: a European DD.MM.YY date like 19.03.26 "
-            "is 2026-03-19. When the date is ambiguous or unreadable, leave receipt_date null. "
+            "Copy the printed purchase or transaction date verbatim into printed_date. Include any timestamp "
+            "on that line. Do not reorder digits, expand a two-digit year, translate a month name, or use "
+            "a print, stay, or expiry date. If the printed purchase date is unreadable or absent, return null. "
             "For total_amount use the final payable or paid amount in the receipt's native currency, not the "
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
             "payable_total_label if present. Currency must be the ISO code supported by the receipt; do not assume "
@@ -637,7 +642,7 @@ def analyze_receipts_with_llm(
             raise RuntimeError(f"OpenAI did not return valid receipt JSON for {path_obj.name}.") from None
         if not isinstance(parsed, dict) or not parsed:
             raise RuntimeError(f"OpenAI did not return receipt fields for {path_obj.name}.")
-        _normalize_receipt_date_fields(parsed)
+        _normalize_receipt_date_fields(parsed, path_obj, on_status or print)
         _normalize_receipt_currency_root(parsed)
         _normalize_receipt_line_items(parsed)
         _normalize_receipt_card_charge(parsed)
