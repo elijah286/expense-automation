@@ -4367,7 +4367,7 @@ async def page_documents(request: Request):
             if query:
                 def _matches(r: ReceiptDoc) -> bool:
                     haystack = " ".join([
-                        r.vendor, r.filename, f"{r.currency} {r.total}" if r.total else "",
+                        r.vendor, r.filename, r.display_total,
                         r.date or r.photo_taken_date, r.date_added, "not reviewed" if not r.analyzed else "",
                         "unavailable" if not r.available else "used" if r.used else "",
                         receipt_scans.get(r.source_file, ""),
@@ -4411,7 +4411,7 @@ async def page_documents(request: Request):
             for r in receipts:
                 path = r.source_file
                 signature = (
-                    r.filename, r.vendor, r.total, r.currency, r.date, r.photo_taken_date, r.date_added,
+                    r.filename, r.vendor, r.display_total, r.date, r.photo_taken_date, r.date_added,
                     r.confidence, r.available, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
                     len(r.used_by_line_ids), len(r.matched_line_ids),
                     r.rescan_pending, receipt_scans.get(path),
@@ -4489,7 +4489,7 @@ async def page_documents(request: Request):
 
                     with ui.row().classes("items-center gap-3 mt-2 w-full"):
                         if doc.total:
-                            ui.label(f"{doc.currency} {doc.total}").classes(
+                            ui.label(doc.display_total).classes(
                                 "text-xl font-bold text-slate-900"
                             )
                         date_input = ui.input(
@@ -4574,13 +4574,13 @@ async def page_documents(request: Request):
                                     _detail_row("Store location", city)
                                 if venue := place.get("venue"):
                                     _detail_row("Venue", venue)
-                                _detail_row("Currency", currency or "—")
+                                _detail_row("Currency", currency or ("Unconfirmed ($)" if doc.currency_symbol else "—"))
                                 if subtotal is not None and str(subtotal).strip():
                                     _detail_row("Subtotal", f"{currency} {subtotal}")
                                 if tax is not None and str(tax).strip():
                                     _detail_row("Tax", f"{currency} {tax}")
                                 if doc.total:
-                                    _detail_row("Total", f"{currency} {doc.total}")
+                                    _detail_row("Total", doc.display_total)
 
                                 is_foreign = currency and currency.upper() != "USD"
 
@@ -4977,7 +4977,7 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
     vendor = r.vendor or ("Unknown vendor" if r.analyzed or not r.available else "Not yet reviewed")
     vendor_cls = "text-slate-800" if r.analyzed else "text-slate-400 italic"
     amount = (
-        f'<span class="font-semibold text-slate-800 tabular-nums">{escape(f"{r.currency} {r.total}")}</span>'
+        f'<span class="font-semibold text-slate-800 tabular-nums">{escape(r.display_total)}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
     date_label = escape(r.date) or "&mdash;"
@@ -5290,7 +5290,7 @@ def _open_receipt_viewer(doc: ReceiptDoc):
             ui.label(doc.vendor or doc.filename).classes("text-lg font-semibold text-slate-800")
             with ui.row().classes("items-center gap-2"):
                 if doc.total:
-                    ui.label(f"{doc.currency} {doc.total}").classes("text-sm font-medium text-slate-600")
+                    ui.label(doc.display_total).classes("text-sm font-medium text-slate-600")
                 if doc.date:
                     ui.label(doc.date).classes("text-sm text-slate-500")
                 ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm")
@@ -6831,7 +6831,7 @@ def page_matching(request: Request):
                             ui.html(_receipt_scan_status_html(r.analyzed, path=r.source_file))
                         if r.total:
                             with ui.row().classes("items-center gap-2 mb-2"):
-                                ui.label(f"Receipt: {r.currency} {r.total}").classes("text-xs text-slate-500")
+                                ui.label(f"Receipt: {r.display_total}").classes("text-xs text-slate-500")
                                 if r.date:
                                     ui.label(f"· {r.date}").classes("text-xs text-slate-400")
 
@@ -7082,7 +7082,7 @@ def _open_manual_pick_dialog(
                                 ui.html(_receipt_scan_status_html(True))
                         with ui.row().classes("items-center gap-2"):
                             if r.total:
-                                ui.label(f"{r.currency} {r.total}").classes("text-xs text-slate-500")
+                                ui.label(r.display_total).classes("text-xs text-slate-500")
                             if r.date:
                                 ui.label(r.date).classes("text-xs text-slate-400")
     dlg.open()

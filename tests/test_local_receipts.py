@@ -69,6 +69,55 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertEqual(printed_purchase_date(header.replace("Riverton, UT 84065", ""), allow_timestamp=True), "")
         self.assertIsNone(printed_purchase_date(header + "\nPrint date: 03/08/2026", allow_timestamp=True))
 
+    def test_purchase_timestamp_survives_pos_labels_and_address_columns(self):
+        cases = (
+            ("Riverton, UT (801) 555-0100\n02/07/2026 10:34 AM", "2026-02-07"),
+            ("100 Main St Feb 7,2026\nRiverton, UT 84065-1234 5:20PM", "2026-02-07"),
+            ("Riverton, UT 84065\nTrans Time : 02/07/26 16:02:13", "2026-02-07"),
+            ("Riverton, UT 84065\nTable 6 Check: 19\nOpen : 02/07/2025 08:05 AM", "2025-02-07"),
+            ("Riverton, UT 84065\nCheck: 19\nOpen: 02/07/2026 11:57 PM\nTrans Time: 02/08/26 00:02:13",
+             "2026-02-08"),
+            ("Riverton, UT 84065\nOpen : 02/07/2025 08:05 AM", None),
+            ("Riverton, UT 84065\nPrint Time : 02/07/26 16:02:13", None),
+            ("Riverton, UT\n02/07/2026 10:34 AM", ""),
+        )
+        for header, expected in cases:
+            with self.subTest(header=header):
+                self.assertEqual(printed_purchase_date(header, allow_timestamp=True), expected)
+
+    def test_local_scan_keeps_dollars_and_confirms_currency_from_printed_seller_location(self):
+        cases = (
+            ("Riverton, UT 84065\nTotal $18.50", "$", "USD"),
+            ("Toronto, ON M5V 2T6\nTotal $18.50", "$", "CAD"),
+            ("Country: Australia\nTotal $18.50", None, "AUD"),
+            ("Country: Mexico\nTotal $18.50", "$", "MXN"),
+            ("Country: Panama\nTotal $18.50", "$", ""),
+            ("Locale: en-US\nBill to:\nRiverton, UT 84065\nTotal $18.50", "$", ""),
+            ("Country: Canada\nRiverton, UT 84065\nTotal $18.50", "$", ""),
+            ("Riverton, UT 84065\nTotal CAD 18.50", "$", "CAD"),
+            ("Riverton, UT 84065\nTotal $18.50", "CAD", "CAD"),
+            ("", "$", ""),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.jpg"
+            Image.new("RGB", (100, 150), "white").save(path)
+            for text, scanned_currency, expected_currency in cases:
+                parsed = {**_RECEIPT, "currency": scanned_currency, "merchant_country": "US"}
+                with self.subTest(text=text, scanned_currency=scanned_currency), patch(
+                    "local_receipts.local_reader", return_value=lambda *_: parsed,
+                ), patch("local_receipts.supports_purchase_date_recovery", return_value=True), patch(
+                    "local_receipts.read_receipt_text", return_value=text,
+                ):
+                    receipt, = analyze_receipts_locally(
+                        [str(path)], root, on_status=lambda _: None, cancel_check=lambda: False,
+                    )
+                    self.assertEqual(receipt["currency"], expected_currency)
+                    self.assertEqual(receipt["currency_symbol"], "$")
+                    self.assertEqual(receipt["total_amount"], 18.50)
+                    txn = {"amount": "18.50", "currency": "USD"}
+                    self.assertEqual(receipt_match_evidence(txn, receipt).exact_amount, expected_currency == "USD")
+
     def test_scan_keeps_the_original_camera_date_separate_from_printed_date(self):
         header = "SAMPLE CAFE\nRiverton International Airport\nRiverton, UT\nTotal: USD 18.50"
         result = {

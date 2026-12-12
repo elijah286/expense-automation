@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal
 
+from babel.numbers import get_currency_symbol, get_territory_currencies
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
@@ -18,7 +19,9 @@ from matching.location import PLACE_FIELDS, photo_taken_date, scanned_merchant_p
 from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
-from matching.receipt_dates import has_possible_printed_date, printed_purchase_date, read_printed_date
+from matching.receipt_dates import (
+    has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date, territory_locales,
+)
 from receipt_previews import PDF_RENDERER
 
 
@@ -35,7 +38,7 @@ _PRINTED_CARD_CHARGE = re.compile(
 )
 _PRINTED_TOTAL = re.compile(
     rf"^[ \t]*(?:final (?:card )?total|grand total|total(?: (?:paid|pagado|a pagar))?)[ \t]*:?[ \t]*"
-    rf"(?:([A-Z]{{3}})[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}))[ \t]*$",
+    rf"(?:([A-Z]{{3}}|\$)[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}|\$))[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _TIPPED_AMOUNT = re.compile(
@@ -270,6 +273,16 @@ def _currency(value: object) -> str:
     return text if re.fullmatch(r"[A-Z]{3}", text) else ""
 
 
+def _confirm_dollar_currency(text: str) -> str:
+    territory = printed_seller_territory(text)
+    currencies = get_territory_currencies(territory) if territory else []
+    if len(currencies) == 1:
+        code = currencies[0]
+        if any(get_currency_symbol(code, locale) == "$" for locale in territory_locales(territory)):
+            return code
+    return ""
+
+
 def _amount(value: object) -> float | None:
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not -10**12 < value < 10**12:
         return None
@@ -319,7 +332,7 @@ def _merge_pages(pages: list[dict]) -> dict:
     merchants = {vendor.casefold(): vendor for page in pages if (vendor := _text(page.get("vendor")))}
     dates = {day for page in pages if (day := read_printed_date(page.get("receipt_date")))}
     totals = {
-        (amount, _currency(page.get("currency")))
+        (amount, _currency(page.get("currency")) or ("$" if _text(page.get("currency")) == "$" else ""))
         for page in pages if (amount := _amount(page.get("total_amount"))) is not None
     }
     charge_pairs = {
@@ -329,7 +342,8 @@ def _merge_pages(pages: list[dict]) -> dict:
         and is_explicit_card_label(page.get("card_charge_label"))
     }
     total = _only({amount for amount, _ in totals})
-    currency = _only({cur for _, cur in totals if cur}) if total is not None else None
+    currencies = {cur for _, cur in totals if cur and cur != "$"}
+    currency = _only(currencies) if total is not None else None
     result = {
         "vendor": _only(set(merchants.values())) or "",
         "receipt_date": _only(dates) or "",
@@ -337,6 +351,10 @@ def _merge_pages(pages: list[dict]) -> dict:
         "matched_amount": total,
         "currency": currency or "",
     }
+    if total is not None and (total, "$") in totals:
+        result["currency_symbol"] = "$"
+    if len(currencies) > 1:
+        result["currency_conflict"] = True
     for field in ("subtotal", "tax", "tip_amount", "pre_tip_amount"):
         if (value := _only({amount for page in pages if (amount := _amount(page.get(field))) is not None})) is not None:
             result[field] = value
@@ -380,9 +398,19 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
     if not result["receipt_date"] and "photo_taken_date" not in result:
         if capture_day := photo_taken_date(path, on_status):
             result["photo_taken_date"] = capture_day
-    if final := _only(_printed_amounts(text, _PRINTED_TOTAL)):
+    printed_totals = _printed_amounts(text, _PRINTED_TOTAL)
+    stated_totals = {(amount, unit) for amount, unit in printed_totals if unit != "$"}
+    if final := _only(stated_totals):
         if result.get("total_amount") in (None, final[0]) and result.get("currency") in ("", final[1]):
             result.update(total_amount=final[0], matched_amount=final[0], currency=final[1], printed_total_verified=True)
+    if (result.get("total_amount"), "$") in printed_totals:
+        result["currency_symbol"] = "$"
+    if (
+        result.get("currency_symbol") == "$" and not result.get("currency")
+        and not stated_totals and not result.get("currency_conflict")
+        and (currency := _confirm_dollar_currency(text))
+    ):
+        result["currency"] = currency
     if charges := _printed_amounts(text, _PRINTED_CARD_CHARGE):
         result.pop("card_charged_amount", None)
         result.pop("card_charged_currency", None)

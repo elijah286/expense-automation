@@ -167,6 +167,16 @@ class ReceiptDoc:
     date_added: str = ""
     raw_analysis: dict = field(default_factory=dict)
 
+    @property
+    def currency_symbol(self) -> str:
+        return "$" if self.raw_analysis.get("currency_symbol") == "$" else ""
+
+    @property
+    def display_total(self) -> str:
+        if not self.total:
+            return ""
+        return f"{self.currency} {self.total}" if self.currency else f"{self.currency_symbol}{self.total}"
+
 
 @dataclass
 class MatchReviewItem:
@@ -242,14 +252,21 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
         "currency": str(parsed.get("currency") or "").strip(),
     }
     missing = [label for label, value in fields.items() if not value]
+    dollar_unconfirmed = not fields["currency"] and parsed.get("currency_symbol") == "$"
     if fields["total"] and fields["currency"]:
         fields["total"] += f" {fields['currency']}"
         del fields["currency"]
+    elif fields["total"] and dollar_unconfirmed:
+        fields["total"] = f"${fields['total']}"
     details = [f"{label.capitalize()}: {value}" for label, value in fields.items() if value]
     if not fields["purchase date"] and (capture_day := parsed.get("photo_taken_date")):
         details.append(f"Photo taken: {capture_day} (not purchase date)")
     if missing:
-        details.append(f"Not found: {', '.join(missing)}")
+        not_found = [label for label in missing if label != "currency" or not dollar_unconfirmed]
+        if not_found:
+            details.append(f"Not found: {', '.join(not_found)}")
+        if dollar_unconfirmed:
+            details.append("Currency unconfirmed ($)")
     filename = " ".join(Path(parsed["source_file"]).name.split())
     prefix = "REVIEW REQUIRED: " if missing else ""
     return f"{prefix}Scanned {filename}: {'; '.join(details)}", bool(missing)

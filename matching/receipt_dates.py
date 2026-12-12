@@ -54,6 +54,9 @@ _PURCHASE_LABEL = re.compile(
 )
 _CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:[ \t]*(?:[AP]M|Z|[+-]\d{2}:?\d{2}))?"
 _TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:\s+|T){_CLOCK}", re.IGNORECASE)
+_SALE_TIME_LABEL = re.compile(r"^(?:trans(?:action)?|sale)[ \t]+time[ \t]*:[ \t]*", re.IGNORECASE)
+_OPEN_TIME_LABEL = re.compile(r"^open(?:ed)?[ \t]*:[ \t]*", re.IGNORECASE)
+_CHECK_NUMBER = re.compile(r"\b(?:chk|check)[ \t:#]+\d+\b", re.IGNORECASE)
 _NON_PURCHASE_DATE = re.compile(
     r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
     r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
@@ -63,7 +66,9 @@ _NON_PURCHASE_DATE = re.compile(
 )
 _NUMBERED_REPRINT = re.compile(r"reprint\s*[:#]?\s*\d{1,3}", re.IGNORECASE)
 _NUMERIC = re.compile(r"(\d{1,4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,4})\.?")
-_HEADER_DAY = re.compile(r"(?:^|[ \t])(\d{1,4}[./-]\d{1,2}[./-]\d{2,4})$")
+_HEADER_DAY = re.compile(
+    r"(?:^|[ \t])(\d{1,4}[./-]\d{1,2}[./-]\d{2,4}|[^\W\d_]+\.?[ \t]+\d{1,2},[ \t]*\d{4})$"
+)
 _HEADER_CLOCK = re.compile(rf"(?:^|[ \t]){_CLOCK}$", re.IGNORECASE)
 _EAST_ASIAN_NUMERIC = re.compile(r"(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]?")
 _BUYER_HEADER = re.compile(
@@ -85,10 +90,13 @@ _MEXICAN_RFC = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _MEXICAN_ADDRESS = re.compile(r"\b(?:m[eé]xico|c\.?[ \t]*p\.?[ \t]*:?[ \t]*\d{5})\b", re.IGNORECASE)
-_US_CITY_ZIP = re.compile(
+_US_SELLER_ADDRESS = re.compile(
     r"^[^\d,]+,[ \t]+(?:AK|AL|AR|AZ|CA|CO|CT|DC|DE|FL|GA|HI|IA|ID|IL|IN|KS|KY|LA|"
     r"MA|MD|ME|MI|MN|MO|MS|MT|NC|ND|NE|NH|NJ|NM|NV|NY|OH|OK|OR|PA|RI|SC|SD|TN|TX|"
-    r"UT|VA|VT|WA|WI|WV|WY)[ \t]+\d{5}(?:-\d{4})?$"
+    r"UT|VA|VT|WA|WI|WV|WY)[ \t]+(?:\d{5}(?:-\d{4})?|(?:\+1[ \t]+)?\([2-9]\d{2}\)[ \t]*[2-9]\d{2}-\d{4})$"
+)
+_CANADIAN_SELLER_ADDRESS = re.compile(
+    r"^[^\d,]+,[ \t]+(?:AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)[ \t]+[A-Z]\d[A-Z][ \t]+\d[A-Z]\d$"
 )
 _ORDERS = {"dmy", "mdy", "ymd"}
 
@@ -122,7 +130,7 @@ def _locale_order(locale: Locale) -> str:
 
 
 @lru_cache(maxsize=256)
-def _territory_locales(code: str) -> tuple[Locale, ...]:
+def territory_locales(code: str) -> tuple[Locale, ...]:
     languages = get_global("territory_languages").get(code, {})
     national = {
         language for language, info in languages.items()
@@ -155,7 +163,7 @@ def _country_codes(name: str) -> set[str]:
     return _territory_names().get(name.casefold(), set())
 
 
-def _header_hints(text: str) -> tuple[set[str], str, Locale | None]:
+def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
     rows = []
     for row in text.splitlines()[:16]:
         row = row.strip()
@@ -174,23 +182,34 @@ def _header_hints(text: str) -> tuple[set[str], str, Locale | None]:
                 locales.add(locale)
         elif match := _SELLER_COUNTRY.fullmatch(row):
             territory_codes.update(_country_codes(match[1]))
+        else:
+            # OCR can put the timestamp from a second column on the address line.
+            address = _HEADER_CLOCK.sub("", row).strip()
+            if _US_SELLER_ADDRESS.fullmatch(address):
+                territory_codes.add("US")
+            elif _CANADIAN_SELLER_ADDRESS.fullmatch(address):
+                territory_codes.add("CA")
     header = "\n".join(rows)
     if _MEXICAN_RFC.search(header) and _MEXICAN_ADDRESS.search(header):
         territory_codes.add("MX")
-    if any(_US_CITY_ZIP.fullmatch(row) for row in rows):
-        territory_codes.add("US")
     locale = next(iter(locales)) if len(locales) == 1 else None
     if len(territory_codes) > 1 or len(locales) > 1 or (
         locale and territory_codes and locale.territory not in territory_codes
     ):
-        return declarations, "", None
+        return declarations, "", None, ""
+    territory = next(iter(territory_codes), "")
     if locale:
-        return declarations, _locale_order(locale), locale
-    national = _territory_locales(next(iter(territory_codes))) if territory_codes else ()
+        return declarations, _locale_order(locale), locale, territory
+    national = territory_locales(territory) if territory else ()
     orders = {_locale_order(candidate) for candidate in national}
     order = next(iter(orders)) if len(orders) == 1 else ""
     locale = national[0] if len(national) == 1 else None
-    return declarations, order, locale
+    return declarations, order, locale, territory
+
+
+def printed_seller_territory(text: str) -> str:
+    """Read an agreeing printed seller country or address, not the POS display locale."""
+    return _header_hints(_normalized(text))[3]
 
 
 def _month_key(text: str) -> str:
@@ -292,7 +311,7 @@ def has_possible_printed_date(text: str) -> bool:
 def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
     """None means no printed evidence; an empty date means ambiguous or conflicting evidence."""
     text = _normalized(text)
-    declared, region, locale = _header_hints(text)
+    declared, region, locale, _ = _header_hints(text)
     evidence: list[set[date]] = []
     labels = list(_PURCHASE_LABEL.finditer(text))
     declared.update(order for match in labels if match["format"] and (order := _order(match["format"])))
@@ -308,6 +327,8 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
             )
     elif allow_timestamp:
         rows = text.splitlines()
+        check_number = any(_CHECK_NUMBER.search(row) for row in rows[:16])
+        opened: list[set[date]] = []
         for i, row in enumerate(rows):
             if _NON_PURCHASE_DATE.search(row):
                 # A numbered copy mark after the sale time does not identify another date.
@@ -315,7 +336,11 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
                     continue
                 return None
             day = ""
-            if stamp := _TIMESTAMP.fullmatch(row.strip()):
+            value = _SALE_TIME_LABEL.sub("", row.strip())
+            check_open = check_number and i < 16 and bool(_OPEN_TIME_LABEL.match(value))
+            if check_open:
+                value = _OPEN_TIME_LABEL.sub("", value)
+            if stamp := _TIMESTAMP.fullmatch(value):
                 day = stamp["day"]
             elif (
                 i < min(16, len(rows) - 1) and (header_day := _HEADER_DAY.search(row.strip()))
@@ -323,7 +348,8 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
             ):
                 day = header_day[1]
             if day and (candidates := _date_candidates(day, declared=order, region=region, locale=locale)) is not None:
-                evidence.append(candidates)
+                (opened if check_open else evidence).append(candidates)
+        evidence = evidence or opened
     if not evidence:
         return None
     dates = set.intersection(*evidence)

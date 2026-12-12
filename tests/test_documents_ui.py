@@ -117,6 +117,16 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Photo: 2026-03-20", cells)
         self.assertIn('aria-label="Scanning"', cells)
 
+    def test_receipt_without_confirmed_currency_shows_the_scanned_symbol(self):
+        path = str(self.data_dir / "store.jpg")
+        save_analyses_snapshot(self.data_dir, [{
+            "source_file": path, "total_amount": 18.50, "currency_symbol": "$",
+        }])
+        receipt, = self.service.get_receipts()
+        cells = documents._receipt_cells_html(receipt, scan_state=None)
+        self.assertIn("$18.5", cells)
+        self.assertNotIn("USD", cells)
+
     async def test_total_follows_search_and_report_scope(self):
         report = self.service.create_expense_report_group("Travel")
         self.service.assign_transactions_to_report(["hotel", "cafe", "unlinked"], report.id)
