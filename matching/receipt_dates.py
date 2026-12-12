@@ -160,7 +160,7 @@ def _territory_names() -> dict[str, set[str]]:
     return result
 
 
-def _country_codes(name: str) -> set[str]:
+def country_codes(name: str) -> set[str]:
     if name.upper() in get_global("territory_languages"):
         return {name.upper()}
     return _territory_names().get(name.casefold(), set())
@@ -168,17 +168,20 @@ def _country_codes(name: str) -> set[str]:
 
 def seller_header_rows(text: str) -> list[str]:
     rows = []
-    for row in text.splitlines()[:16]:
+    for row in text.splitlines()[:64]:
         row = row.strip()
         if _BUYER_HEADER.match(row):
             break
-        rows.append(row)
+        if row:
+            rows.append(row)
+            if len(rows) == 16:
+                break
     return rows
 
 
-def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
+def _header_hints(text: str, seller_territory: str = "") -> tuple[set[str], str, Locale | None, str]:
     rows = seller_header_rows(text)
-    territory_codes = set()
+    territory_codes = {seller_territory} if seller_territory else set()
     declarations = set()
     locales = set()
     for row in rows:
@@ -189,7 +192,7 @@ def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
             if locale := _locale(match[1]):
                 locales.add(locale)
         elif match := _SELLER_COUNTRY.fullmatch(row):
-            territory_codes.update(_country_codes(match[1]))
+            territory_codes.update(country_codes(match[1]))
         else:
             # OCR can put the timestamp from a second column on the address line.
             address = _HEADER_CLOCK.sub("", row).strip()
@@ -213,6 +216,12 @@ def _header_hints(text: str) -> tuple[set[str], str, Locale | None, str]:
     order = next(iter(orders)) if len(orders) == 1 else ""
     locale = national[0] if len(national) == 1 else None
     return declarations, order, locale, territory
+
+
+def has_explicit_locale(text: str) -> bool:
+    return any(_SELLER_COUNTRY.fullmatch(row) or _LOCALE.fullmatch(row) or _FORMAT_LINE.fullmatch(row)
+               or _US_SELLER_ADDRESS.fullmatch(row) or _CANADIAN_SELLER_ADDRESS.fullmatch(row)
+               for row in seller_header_rows(text))
 
 
 def printed_seller_territory(text: str) -> str:
@@ -289,7 +298,7 @@ def _weekdays() -> dict[str, set[int]]:
 
 
 def _date_candidates(value: str, *, declared: str = "", region: str = "", locale: Locale | None = None) -> set[date] | None:
-    value = value.strip()
+    value = re.sub(r"[ \t]+hora[.:]?[ \t]*", " ", value.strip(), flags=re.IGNORECASE)
     if match := _TIMESTAMP.fullmatch(value):
         value = match["day"]
     # Try the entire date first. Some month abbreviations are weekdays in other languages.
@@ -341,15 +350,18 @@ def read_printed_date(value: object) -> str:
     return _plausible_purchase_day(dates) if dates else ""
 
 
-def date_from_literal(value: object, text: str) -> str:
+def date_from_literal(value: object, text: str, *, seller_territory: str = "") -> str:
     """Revisit an ambiguous transcription only if the original contains it and supplies the locale."""
     if not isinstance(value, str) or not value.strip() or not text:
         return ""
     literal = _normalized(value.strip()[:160])
     text = _normalized(text)
-    if literal.casefold() not in text.casefold() or _NON_PURCHASE_DATE.search(text):
+    # OCR often splits a timestamp between columns or adds a check number.
+    if stamp := _TIMESTAMP.fullmatch(literal):
+        literal = stamp["day"]
+    if not re.search(r"(?<!\d)" + re.escape(literal) + r"(?!\d)", text, re.I) or _NON_PURCHASE_DATE.search(text):
         return ""
-    declared, region, locale, _ = _header_hints(text)
+    declared, region, locale, _ = _header_hints(text, seller_territory)
     if len(declared) > 1 or not (declared or region or locale):
         return ""
     dates = _date_candidates(literal, declared=next(iter(declared), ""), region=region, locale=locale)
@@ -359,6 +371,11 @@ def date_from_literal(value: object, text: str) -> str:
 def has_possible_printed_date(text: str) -> bool:
     """Detect date-shaped text without deciding whether it is the purchase date."""
     text = _normalized(text)
+    # OCR can flatten a sideways receipt into a single long line.
+    if re.search(r"(?<!\d)\d{1,2}[ \t]*[^\W\d_]{3,12}\.?[ '\t]+\d{2,4}\s+\d{1,2}:\d{2}\b", text):
+        return True
+    if any(_date_candidates(literal) for literal in re.findall(r"(?<!\w)\d{1,2}[^\W\d_]{3}\d{2,4}\b", text)):
+        return True
     return bool(_NUMERIC.search(text) or _EAST_ASIAN_NUMERIC.search(text)) or any(
         _date_candidates(row) for row in text.splitlines()
     )
@@ -376,16 +393,30 @@ def _matches_non_purchase_day(text: str, day: str) -> bool:
     return False
 
 
-def printed_purchase_date(text: str, *, allow_timestamp: bool, fallback_day: str = "") -> str | None:
+def printed_purchase_date(
+    text: str, *, allow_timestamp: bool, fallback_day: str = "", seller_territory: str = "",
+) -> str | None:
     """None means no usable evidence; an empty string blocks the model's fallback date."""
     text = _normalized(text)
-    declared, region, locale, _ = _header_hints(text)
+    declared, region, locale, _ = _header_hints(text, seller_territory)
     evidence: list[set[date]] = []
     labels = list(_PURCHASE_LABEL.finditer(text))
     declared.update(order for match in labels if match["format"] and (order := _order(match["format"])))
     if len(declared) > 1:
         region = ""
     order = next(iter(declared)) if len(declared) == 1 else ""
+    # A garage ticket often lists entry first. Prefer the labeled payment or
+    # exit to a generic timestamp. Accept a clipped label only on a parking slip.
+    if not labels and allow_timestamp and re.search(r"(?im)^\s*exit\b", text) and re.search(
+        r"(?im)^\s*(?:e?ntry|entered)\b", text,
+    ):
+        paid = re.findall(
+            rf"^[ \t]*(?:trans(?:action)?|rans|[^\W\d_]{{1,2}}ns|exit|paid)(?: time)?[ \t]*:[ \t]*"
+            rf"(\d{{1,4}}[./-]\d{{1,2}}[./-]\d{{2,4}}[ \t]+{_CLOCK})[ \t]*$", text, re.I | re.M,
+        )
+        if paid:
+            candidates = [_date_candidates(s, declared=order, region=region, locale=locale) or set() for s in paid]
+            return _plausible_purchase_day(set.intersection(*candidates))
     if labels:
         for match in labels:
             language = _LABEL_LANGUAGE.get(match["label"].casefold())

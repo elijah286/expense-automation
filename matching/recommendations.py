@@ -1,0 +1,139 @@
+"""Rank unresolved receipts without treating a review score as permission to attach."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from matching.money import parse_amount
+from matching.payments import payment_is_reserved, receipt_reservations
+from matching.pipeline import (
+    DEFAULT_DATE_WINDOW_DAYS, _possible_split_groups, _to_date, _txn_currency,
+    merchant_name_similarity, receipt_match_evidence,
+)
+from matching.receipt_place import compatible_symbol
+
+
+def rank_suggestions(
+    lines: list[dict], scans: list[dict], matches: dict[str, dict[str, Any]],
+    approved: dict[str, dict], aliases: dict[str, str],
+) -> None:
+    """Combine both providers' shortlists with local evidence after payment allocation."""
+    from local_receipts import photo_taken_date
+
+    reservations = receipt_reservations(scans, approved, matches)
+    camera_days = {}
+    # A split is evidence for one particular receipt and set of lines.
+    # The model may have returned other tipped receipts for the same line.
+    splits = _possible_split_groups(lines, scans, aliases, reservations, DEFAULT_DATE_WINDOW_DAYS) if any(
+        m.get("possible_split") for m in matches.values()
+    ) else {}
+    for index, line in enumerate(lines):
+        lid = str(line.get("line_id") or "").strip()
+        match = matches.get(lid)
+        if not match or match.get("best_receipt") or match.get("decision") not in ("review", "no_match"):
+            continue
+        existing = set(match.get("review_receipts") or ())
+        model = match.get("review_receipt_scores") or {}
+        scores = {}
+        reasons = {}
+        unit = _txn_currency(line)
+        charge = parse_amount(line.get("amount"), unit)
+        day = _to_date(line.get("transaction_date") or line.get("date"))
+        for scan in scans:
+            path = scan.get("source_file")
+            if not path or lid in scan.get("_rejected_lines", ()):
+                continue
+            e = receipt_match_evidence(line, scan, aliases)
+            if payment_is_reserved(reservations, path, e.receipt_payment):
+                continue
+            delta, gap, photo = e.amount_delta, e.date_gap, e.photo_days_after
+            stated = scan.get("card_charged_amount") if scan.get("explicit_card_charge") else scan.get("total_amount")
+            paid = parse_amount(stated, str(scan.get("currency") or ""))
+            if charge and paid and not e.separate_payments and (charge < 0) != (paid < 0):
+                continue
+            # A bare number is useful for retrieval only. Never manufacture a
+            # settlement currency, overwrite the printed date or reverse a refund.
+            unknown = (
+                delta is None and unit and charge is not None and charge > 0
+                and not scan.get("currency") and compatible_symbol(scan.get("currency_symbol"), unit)
+                and not any(scan.get(k) for k in (
+                    "currency_unrecognized", "currency_conflict", "total_amount_conflict", "card_charge_conflict",
+                    "incomplete_pages", "card_payments", "card_charged_amount", "explicit_card_charge",
+                ))
+            )
+            if unknown and (total := parse_amount(scan.get("total_amount"), unit)) is not None and total > 0:
+                delta = round(abs(total - charge), 6)
+            near = gap is not None and gap <= 3
+            if path not in existing and not (delta is not None and delta <= .05):
+                continue
+            # A year can be badly transcribed. Require the same printed
+            # month and day plus the actual camera day to surface this case.
+            if (day and gap and gap > 300 and delta == 0 and not scan.get("date_edited")
+                    and scan.get("date_source") == "transcription"
+                    and (printed := _to_date(scan.get("receipt_date")))
+                    and (printed.month, printed.day) == (day.month, day.day)):
+                if path not in camera_days:
+                    camera_days[path] = _to_date(photo_taken_date(Path(path)))
+                if camera_days[path] == day:
+                    photo = 0
+            similar = merchant_name_similarity(str(line.get("merchant_name") or ""), str(scan.get("vendor") or ""))
+            seller = e.merchant_matches or similar >= .75
+            if path not in existing and not (
+                (near and (seller or delta == 0)) or (photo == 0 and (seller or delta == 0))
+            ):
+                continue
+
+            # A model may have scored only seller names. A zero in that task
+            # must not erase independent agreement on a payment and date.
+            score = 0
+            hints = []
+            split = match.get("possible_split") and path in splits.get(index, ())
+            if split:
+                # Both card lines independently reconcile to the receipt total.
+                score += 60
+                hints.append("possible split payment")
+            elif unknown and delta is not None and delta <= .05:
+                score += 29 if delta == 0 else 20
+                hints.append("same number, check currency" if delta == 0 else "close total, check currency")
+            elif e.exact_amount:
+                score += 40 if scan.get("currency_inferred") else 45
+                hints.append("exact amount, verify currency" if scan.get("currency_inferred") else "exact charge")
+            elif delta is not None and delta <= .50:
+                score += 25 if delta <= .05 else 14
+                hints.append("close total")
+            if near:
+                score += 25 - 4 * gap
+                hints.append("same day" if gap == 0 else f"{gap} day{'s' if gap != 1 else ''} apart")
+            elif photo is not None:
+                score += 10 - 2 * photo
+                hints.append("photo timing only" if gap is None else "photo date agrees, printed date differs")
+            elif gap is not None and gap <= 7:
+                score += 8
+                hints.append(f"{gap} days apart")
+            if seller:
+                score += 25 if e.merchant_matches else round(20 * similar)
+                hints.append("seller agrees" if e.merchant_matches else "similar seller")
+            if delta is not None and delta > .50 and not split:
+                hints.append("different total")
+            if delta is None and not split:
+                hints.append("verify charge and currency")
+            if not seller:
+                hints.append("check seller")
+            if gap is None and photo is None:
+                hints.append("date unconfirmed")
+            if path in model:
+                score += round(model[path] / 10)
+            # Rank the evidence, even for a model tie. Leave approval eligibility
+            # and the confidence of actual links entirely separate.
+            scores[path] = min(84 if split else 100, score)
+            reasons[path] = " · ".join(hints) or "Check the original"
+        order = sorted(scores, key=lambda p: (-scores[p], -model.get(p, 0), p))[:6]
+        match["review_receipts"] = order
+        match["suggestion_scores"] = {p: scores[p] for p in order}
+        match["suggestion_reasons"] = {p: reasons[p] for p in order}
+        if existing and not order:
+            match.update(decision="no_match", reason="No eligible receipt remains for this charge.")
+        if order and order[0] not in existing:
+            match.update(decision="review", reason="Check the suggested receipt against the original before linking.")
+        if len(order) > 1 and scores[order[0]] - scores[order[1]] < 5 and not match.get("possible_split"):
+            match.update(decision="review", reason="The leading scores are close. Compare the originals before linking.")

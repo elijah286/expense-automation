@@ -5,17 +5,19 @@ from __future__ import annotations
 import re
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from babel.core import get_global
-from babel.numbers import get_currency_symbol, get_territory_currencies
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
+from local_qwen import (
+    LOCAL_MODEL_NAME, LOCAL_WARNING_PREFIX, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalResourceError,
+    LocalScanCancelled, local_reader, local_resource_message, retry_notice,
+)
 from matching.location import PLACE_FIELDS, merchant_place, photo_taken_date, scanned_merchant_place
 from matching.money import parse_amount
 from matching.payments import (
@@ -23,10 +25,11 @@ from matching.payments import (
 )
 from matching.receipt_dates import (
     date_from_literal,
-    has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date,
-    seller_header_rows, territory_locales,
+    has_explicit_locale, has_possible_printed_date, printed_purchase_date, printed_seller_territory, read_printed_date,
+    seller_header_rows,
 )
 from matching.receipt_details import purchase_facts
+from matching.receipt_place import contextual_currency, literal_currency, seller_context
 from receipt_ai import english_translation, purchased_items, receipt_scan_conflicts
 from receipt_previews import PDF_RENDERER
 
@@ -50,7 +53,7 @@ _PRINTED_TOTAL = re.compile(
     rf"^[ \t]*(?:final (?:card )?total|grand total|amount paid|total(?: (?:paid|pagado|a pagar|ttc))?|"
     rf"gesamt(?:betrag)?|totale|montant payé|importe pagado|valor pago|合計|总计|الإجمالي)"
     rf"[ \t]*:?[ \t]*(?:\n[ \t]*)?"
-    rf"(?:([A-Z]{{3}}|\$)[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}|\$))[ \t]*$",
+    rf"(?:([A-Z]{{3}}|[$€₹])[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}|[$€₹]))[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _TIPPED_AMOUNT = re.compile(
@@ -175,6 +178,41 @@ def _recover_printed_payments(result: dict, text: str, totals: set[float]) -> No
         result["card_payments"] = rows
 
 
+_FOLIO_CURRENCY = re.compile(
+    r"\b(?:total (?:charges|credits|cargos|abonos)|balance|saldo)[ \t]*\(([A-Z]{3})\)", re.I,
+)
+_FOLIO_PAYMENT = re.compile(
+    rf"^[ \t]*\d{{1,4}}[./-]\d{{1,2}}[./-]\d{{2,4}}\.?[ \t]+(?:\d+_)?"
+    rf"(?:master[ ]?card|visa|amex)[ \t]+(?:[*x-]*\d{{4}}[ \t]+)?[$€]?({_PRINTED_MONEY})[ \t]*$",
+    re.I | re.M,
+)
+
+
+def _equal_payment_hint(result: dict, text: str) -> None:
+    """Two identical payment rows may explain a folio total, but cannot identify a card line."""
+    if not text or result.get("card_payments") or result.get("explicit_card_charge") or receipt_scan_conflicts(result):
+        return
+    units = {_currency(unit) for unit in _FOLIO_CURRENCY.findall(text)}
+    if len(units) != 1 or not (code := _only(units)) or result.get("currency") not in (code, "", None):
+        return
+    amounts = [parse_amount(value, code) for value in _FOLIO_PAYMENT.findall(text)]
+    if not amounts:
+        # OCR can merge adjacent folio rows into one line. Require two
+        # card labels on that line and two identical monetary values.
+        joined = [row for row in text.splitlines() if len(re.findall(
+            r"(?:master[ ]?card|visa|amex)\b", row, re.I,
+        )) == 2]
+        if len(joined) == 1:
+            values = re.findall(r"(?<![\d.,])\d+(?:[.,]\d{3})*[.,]\d{2}(?![\d.,])", joined[0])
+            counts = Counter(parse_amount(v, code) for v in values)
+            repeated = [v for v, count in counts.items() if count == 2 and v and v > 0]
+            if len(repeated) == 1:
+                amounts = repeated * 2
+    if (len(amounts) == 2 and amounts[0] and amounts[0] == amounts[1] and amounts[0] > 0
+            and round(2 * amounts[0], 6) == result.get("total_amount")):
+        result["equal_payment_hint"] = {"currency": code, "amount": amounts[0]}
+
+
 def _verified_tipped_total(receipt: dict, text: str) -> dict:
     currency = _currency(receipt.get("currency"))
     if not currency or receipt.get("card_payments") or receipt.get("card_charge_conflict"):
@@ -188,6 +226,27 @@ def _verified_tipped_total(receipt: dict, text: str) -> dict:
                 label = "tip"
             codes = {code.upper() for code in (match["prefix"], match["suffix"]) if code and code != "$"}
             rows.append((i, label, amount, codes))
+    # A skewed photo can put the amounts one row below their labels. Require
+    # four transcribed amounts, exact arithmetic, and all four in printed order.
+    if [label for _, label, _, _ in rows] == ["subtotal", "tip", "total"]:
+        subtotal, tax, tip, final = (_amount(receipt.get(key)) for key in (
+            "subtotal", "tax", "tip_amount", "total_amount",
+        ))
+        block = text.splitlines()[rows[0][0]:rows[-1][0] + 2]
+        if (
+            None not in (subtotal, tax, tip, final) and subtotal > 0 and tax >= 0 and tip > 0
+            and round(subtotal + tax + tip, 6) == final and round(subtotal + tax, 6) != final
+            and not receipt.get("explicit_card_charge") and not receipt.get("card_charged_amount")
+            and not receipt.get("total_amount_conflict") and not receipt.get("currency_conflict")
+            and _amount(receipt.get("pre_tip_amount")) in (None, tip, round(subtotal + tax, 6))
+            and len(block) == 5 and block[1].strip().casefold().rstrip(":") == "tax"
+            and not any(codes - {currency} for _, _, _, codes in rows)
+            and [r[2] for r in rows] == [subtotal, tax, tip]
+            and re.fullmatch(rf"\s*\$?{_PRINTED_MONEY}\s*", block[-1])
+            and parse_amount(block[-1], currency) == final
+        ):
+            return {"pre_tip_amount": round(subtotal + tax, 6), "total_amount": final, "matched_amount": final,
+                    "printed_total_verified": True, "total_reconciled": True}
     if [label for _, label, _, _ in rows] != ["subtotal", "tax", "total", "tip", "total"]:
         return {}
     if rows[-1][0] - rows[0][0] > 9 or any(codes - {currency} for _, _, _, codes in rows):
@@ -366,19 +425,7 @@ def recover_purchase_date(path: Path) -> str:
 
 
 def _currency(value: object) -> str:
-    code = _text(value).upper()
-    if code == "RMB":
-        return "CNY"
-    return code if code in get_global("all_currencies") else ""
-
-
-def _confirm_dollar_currency(territory: str) -> str:
-    currencies = get_territory_currencies(territory) if territory else []
-    if len(currencies) == 1:
-        code = currencies[0]
-        if any(get_currency_symbol(code, locale) == "$" for locale in territory_locales(territory)):
-            return code
-    return ""
+    return literal_currency(value)
 
 
 def _amount(value: object) -> float | None:
@@ -402,9 +449,17 @@ def _original_total_amounts(result: dict, text: str, territory: str) -> set[floa
         currency = ""
         result["currency_conflict"] = True
     if any(unit == "$" for _, unit in totals):
-        result["currency_symbol"] = "$"
-    if not currency and not result.get("currency_conflict") and result.get("currency_symbol") == "$":
-        currency = _confirm_dollar_currency(territory)
+        if not currency and result.get("currency_symbol") not in (None, "", "$"):
+            result["currency_conflict"] = True
+        else:
+            result["currency_symbol"] = "$"
+    if (not currency and not result.get("currency_conflict") and not result.get("currency_unrecognized") and not codes
+            and not result.get("incomplete_pages") and (totals or _amount(result.get("total_amount")) is not None)):
+        symbol = result.get("currency_symbol") or ""
+        if symbol or (territory and result.get("vendor") and result.get("merchant_location")):
+            currency = contextual_currency(symbol, territory, text)
+            if currency:
+                result["currency_inferred"] = True
     result["currency"] = currency
     # A separately stated foreign total must not be compared with the native total.
     if codes:
@@ -433,6 +488,9 @@ def _scan_notes(result: dict) -> str:
         ("total_amount", "total"), ("currency", "currency"),
     ) if result.get(key) in (None, "") and label not in conflicts]
     missing.extend(f"conflicting {label}" for label in conflicts)
+    if result.get("items_incomplete"):
+        missing.append("items after a shorter scan")
+
     return (
         f"On-device Qwen scan: verify {', '.join(missing)} manually." if missing else
         "Scanned on this device with Qwen. Review the extracted fields before submitting."
@@ -470,8 +528,11 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
 def _merge_pages(pages: list[dict]) -> dict:
     merchants = {vendor.casefold(): vendor for page in pages if (vendor := _text(page.get("vendor")))}
     dates = {day for page in pages if (day := read_printed_date(page.get("receipt_date")))}
+    ambiguous_symbols = {"$", "¥", "￥", "£"}
     totals = {
-        (amount, _currency(page.get("currency")) or ("$" if _text(page.get("currency")) == "$" else ""))
+        (amount, _currency(page.get("currency")) or (
+            _text(page.get("currency")) if _text(page.get("currency")) in ambiguous_symbols else ""
+        ))
         for page in pages if (amount := _amount(page.get("total_amount"))) is not None
     }
     charge_pairs = {
@@ -481,7 +542,7 @@ def _merge_pages(pages: list[dict]) -> dict:
         and is_explicit_card_label(page.get("card_charge_label"))
     }
     total = _only({amount for amount, _ in totals})
-    currencies = {cur for _, cur in totals if cur and cur != "$"}
+    currencies = {cur for _, cur in totals if cur and cur not in ambiguous_symbols}
     currency = _only(currencies) if total is not None else None
     result = {
         "vendor": _only(set(merchants.values())) or "",
@@ -490,16 +551,23 @@ def _merge_pages(pages: list[dict]) -> dict:
         "matched_amount": total,
         "currency": currency or "",
     }
+    if any((unit := _text(page.get("currency"))) and unit not in ambiguous_symbols and not _currency(unit)
+           for page in pages):
+        result["currency_unrecognized"] = True
+    if any(page.get("items_incomplete") for page in pages):
+        result["items_incomplete"] = True
+        result["local_retry"] = "context" if any(page.get("local_retry") == "context" for page in pages) else "incomplete"
     if len(merchants) > 1:
         result["vendor_conflict"] = True
     printed = {_text(page.get("receipt_date")) for page in pages} - {""}
     if len(printed) == 1:
         result["printed_date"] = printed.pop()
     result["purchased_items"] = [item for page in pages for item in purchased_items(page.get("purchased_items"))][:100]
-    if total is not None and (total, "$") in totals:
-        result["currency_symbol"] = "$"
-    if len(currencies) > 1:
-        result["currency_conflict"] = True
+    symbols = {cur for _, cur in totals if cur in ambiguous_symbols}
+    if total is not None and len(symbols) == 1:
+        result["currency_symbol"] = next(iter(symbols))
+    if len(currencies) > 1 or len(symbols) > 1:
+        result.update(currency="", currency_conflict=True)
     if total is None and totals:
         result["total_amount_conflict"] = True
     if vendor := result["vendor"]:
@@ -552,6 +620,9 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
         place = merchant_place(result.get("merchant_location"))
         if not place.get("country"):
             result["merchant_location"] = {**place, "country": territory}
+    context = seller_context(seller_header_rows(text), result.get("merchant_location")) if text else ""
+    if not territory and context and not has_explicit_locale(text):
+        territory = context
     if not result.get("vendor"):
         sellers = {
             _text(label[1]) for row in seller_header_rows(text)
@@ -559,17 +630,29 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
         }
         if seller := _only(sellers):
             result["vendor"] = seller
-    day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"])
+    # A city or airport clue may break a numeric-date tie only when the
+    # same literal was read on the original. Never let it override conflicting dates.
+    supported = date_from_literal(result.get("printed_date"), text, seller_territory=territory)
+    day = printed_purchase_date(
+        text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"],
+        seller_territory=territory if supported else "",
+    )
     if day is not None:
         result["receipt_date"] = day
         result["date_source"] = "original" if day else "ambiguous"
-    elif not result["receipt_date"] and (day := date_from_literal(result.get("printed_date"), text)):
-        result.update(receipt_date=day, date_source="seller_locale")
+    elif not result["receipt_date"] and supported:
+        result.update(receipt_date=supported, date_source="seller_locale")
     elif result["receipt_date"] and text.strip() and not has_possible_printed_date(text):
         # A model can supply a calendar date even when readable receipt text contains no date.
         if capture_day := photo_taken_date(path, on_status):
-            on_status(f"REVIEW REQUIRED: No printed purchase date was verified in {path.name}. Kept the photo taken date separately.")
-            result.update(receipt_date="", photo_taken_date=capture_day)
+            if capture_day == result["receipt_date"] == read_printed_date(result.get("printed_date")):
+                # Retain an independently readable date if OCR missed the line.
+                # The camera timestamp never supplies or disambiguates a date.
+                result["date_source"] = "transcription_unverified"
+                on_status(f"REVIEW REQUIRED: Check the transcribed date on {path.name}.")
+            else:
+                on_status(f"REVIEW REQUIRED: No printed purchase date was verified in {path.name}. Kept the photo taken date separately.")
+                result.update(receipt_date="", photo_taken_date=capture_day)
     if result["receipt_date"]:
         result.setdefault("date_source", "transcription")
     if not result["receipt_date"] and "photo_taken_date" not in result:
@@ -609,6 +692,7 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
         result.pop("total_amount_conflict", None)
     else:
         _record_original_total(result, totals)
+    _equal_payment_hint(result, text)
     return result
 
 
@@ -664,6 +748,8 @@ def reread_receipt_for_matching(
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
         pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
     result = _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
+    if on_status and result.get("items_incomplete"):
+        on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(result.get('local_retry'))}")
     result["notes"] = _scan_notes(result)
     return result
 
@@ -694,14 +780,22 @@ def analyze_receipts_locally(
                 pages = _read_pages(path, picture, reader, cancel_check)
             except LocalScanCancelled:
                 break
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError, MemoryError) as exc:
+                if reason := local_resource_message(exc):
+                    raise LocalResourceError(
+                        f"Local scanning stopped at {path.name}. {reason} "
+                        "Previously saved scans are retained. Retry the unfinished receipts in Documents."
+                    ) from exc
                 if len(receipt_paths) == 1:
                     raise
-                on_status(f"REVIEW REQUIRED: Could not scan {path.name} ({type(exc).__name__}).")
+                reason = str(exc) if isinstance(exc, RuntimeError) else "Check that the file opens and retry."
+                on_status(f"{LOCAL_WARNING_PREFIX}Could not scan {path.name}. {reason}")
                 continue
             if cancel_check():
                 break
             parsed = verify_scanned_receipt(path, _merge_pages(pages), on_status)
+            if parsed.get("items_incomplete"):
+                on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(parsed.get('local_retry'))}")
             if cancel_check():
                 break
             parsed.update(source_file=source, analysis_source="local", analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))

@@ -192,6 +192,35 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(load_approved_matches(self.data_dir), {})
 
+    async def test_unattached_suggestion_shows_score_and_reason_and_refreshes(self):
+        path = str(self.receipt_path)
+        suggestion = {
+            "best_receipt": None, "confidence": 0.0, "decision": "review",
+            "review_receipts": [path], "review_receipt_scores": {path: 100},
+            "suggestion_scores": {path: 58}, "suggestion_reasons": {path: "close total"},
+        }
+        save_receipt_line_matches(self.data_dir, {"one": suggestion})
+        self.timers.reset_mock()
+        self.build_page(b"line=one&filter=all")
+
+        def labels():
+            return [el.text for el in self.client.elements.values() if isinstance(el, ui.label)]
+
+        self.assertIn("Suggested 58/100", labels())
+        self.assertIn("close total", labels())
+        self.assertNotIn("No receipt matched", labels())
+        self.assertNotIn("100%", labels())
+        suggestion["suggestion_scores"][path] = 73
+        save_receipt_line_matches(self.data_dir, {"one": suggestion})
+        self.poll()
+        await asyncio.sleep(0)
+        self.assertIn("73/100", labels())
+        self.click(self.button("Choose receipt"))
+        await asyncio.sleep(0)
+        self.assertGreaterEqual(labels().count("Suggested 73/100"), 2)
+        self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
+        self.assertEqual(self.service.approve_all_high_confidence(), 0)
+
     async def test_linked_receipt_indicator_updates_when_scan_data_is_cleared(self):
         def receipt_status():
             return next(

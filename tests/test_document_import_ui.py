@@ -43,6 +43,37 @@ module.svc.get_receipt_ai_config = lambda: ReceiptAIConfig('fixture', '', mode='
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
 module._ensure_update_check = lambda: None
+
+# Simulate a full disk even when the failing task tries to log its own error.
+original_write_text = Path.write_text
+def write_text(path, *args, **kwargs):
+    if path.parent.name == "automation-logs" and "simulated-full-drive" in path.name:
+        import errno
+        raise OSError(errno.ENOSPC, "simulated log failure")
+    return original_write_text(path, *args, **kwargs)
+Path.write_text = write_text
+
+@module.ui.page("/test-local-limits")
+def test_local_limits():
+    import threading
+    from local_qwen import LOCAL_WARNING_PREFIX, retry_notice
+
+    def simulate(condition):
+        def run(on_status):
+            if condition == "disk":
+                import errno
+                raise OSError(errno.ENOSPC, "simulated full disk")
+            if condition == "partial":
+                on_status(LOCAL_WARNING_PREFIX + "Retried sample.jpg. " + retry_notice("context"))
+                return {"analyzed": 1}
+            raise MemoryError()
+        title = "simulated-full-drive" if condition == "disk" else "Local test"
+        module._run_background(title, run, "", cancel_event=threading.Event())
+
+    module.ui.button("Test memory failure", on_click=lambda: simulate("memory"))
+    module.ui.button("Test disk failure", on_click=lambda: simulate("disk"))
+    module.ui.button("Test shorter scan", on_click=lambda: simulate("partial"))
+
 report = module.svc.create_expense_report_group('Travel')
 image = (root / 'fixture.png').read_bytes()
 paths = [module.svc.import_uploaded_content(f'old-{i:02}.png', image) for i in range(24)]
@@ -113,6 +144,23 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.page.route("**/*", lambda route: route.continue_()
                         if route.request.url.startswith(self.base + "/") else route.abort())
+
+    def test_local_resource_error_and_partial_recovery_stay_visible(self):
+        self.page.goto(self.base + "/test-local-limits")
+        for button, cause, action in (
+            ("Test memory failure", "enough memory for Qwen", "Close other memory-intensive apps"),
+            ("Test disk failure", "disk or storage quota", "Free space"),
+            ("Test shorter scan", "sample.jpg", "Verify the payment fields and items"),
+        ):
+            self.page.get_by_role("button", name=button).click()
+            dialog = self.page.get_by_role("dialog")
+            expect(dialog).to_contain_text(cause)
+            expect(dialog).to_contain_text(action)
+            expect(dialog).to_contain_text("No receipts were sent to OpenAI")
+            self.page.keyboard.press("Escape")
+            expect(dialog).to_be_visible()
+            dialog.get_by_role("button", name="Close").click()
+            expect(dialog).not_to_be_visible()
 
     def _drop_files(self, *names, selector=".page-container"):
         transfer = self.page.evaluate_handle(

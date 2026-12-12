@@ -190,6 +190,9 @@ def approved_merchant_aliases(
             seen.setdefault(merchant, set()).add(vendor)
 
     for report in history:
+        # Recovered records can bind old approvals to reused line IDs.
+        if report.get("recovered"):
+            continue
         archived_vendors = {
             receipt["source_file"]: _merchant_key(_merchant_tokens(analysis.get("vendor")))
             for receipt in report.get("receipts", [])
@@ -243,7 +246,7 @@ def _item_payment(item: object, native_currency: str) -> tuple[float | None, str
 _COPY_EVIDENCE_FIELDS = (
     "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
     "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
-    "card_charge_conflict", "merchant_location", "photo_taken_date",
+    "card_charge_conflict", "merchant_location", "photo_taken_date", "currency_inferred", "total_reconciled",
 )
 
 
@@ -381,6 +384,7 @@ class ReceiptMatchEvidence:
     separate_payments: bool = False
     receipt_payment: str = ""
     photo_days_after: int | None = None
+    needs_confirmation: bool = False
 
     @property
     def exact_amount(self) -> bool:
@@ -446,6 +450,8 @@ def receipt_match_evidence(
         separate_payments=bool(payments),
         receipt_payment=payment_key,
         photo_days_after=photo_days_after,
+        needs_confirmation=bool(receipt.get("currency_inferred") or receipt.get("total_reconciled")
+                                or receipt.get("date_source") == "transcription_unverified"),
     )
 
 
@@ -468,17 +474,48 @@ def amounts_indistinguishable(first: dict[str, Any], second: dict[str, Any]) -> 
     return amount is not None and other is not None and round(abs(amount - other), 6) <= 0.05
 
 
-def _possible_tip_groups(
+def _possible_equal_payments(
+    transactions: list[dict], scan: dict, window: int,
+) -> list[int]:
+    hint = scan.get("equal_payment_hint")
+    if not isinstance(hint, dict):
+        return []
+    unit = _currency(hint.get("currency"))
+    amount = _to_amount(hint.get("amount"), unit)
+    if not unit or not amount or amount <= 0 or round(2 * amount, 6) != _to_amount(scan.get("total_amount"), unit):
+        return []
+    if _currency(scan.get("currency")) not in ("", unit):
+        return []
+    members = []
+    for i, txn in enumerate(transactions):
+        if txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit:
+            continue
+        evidence = receipt_match_evidence(txn, scan)
+        if _to_amount(txn.get("amount"), unit) == amount and (
+            (evidence.date_gap is not None and evidence.date_gap <= window) or evidence.photo_days_after is not None
+        ):
+            members.append(i)
+    if len(members) != 2:
+        return []
+    merchants = {_merchant_key(_merchant_tokens(transactions[i].get("merchant_name"))) for i in members}
+    return members if len(merchants) == 1 and "" not in merchants else []
+
+
+def _possible_split_groups(
     transactions: list[dict], receipts: list[dict], aliases: Mapping[str, str] | None,
     reservations: Mapping[str, Set[str]] | None, window: int,
 ) -> dict[int, list[str]]:
-    """A reconciled base and tip justify review only, never two inferred settlements."""
+    """A possible split justifies review only, never inferred settlement identities."""
     groups: dict[int, list[str]] = {}
     for scan in receipts:
         path = str(scan.get("source_file") or scan.get("receipt_id") or "").strip()
         if not path or (reservations and path in reservations) or any(scan.get(k) for k in (
             "card_payments", "explicit_card_charge", "card_charge_conflict", "total_amount_conflict", "currency_conflict",
         )):
+            continue
+        if scan.get("equal_payment_hint") and not scan.get("incomplete_pages"):
+            for idx in _possible_equal_payments(transactions, scan, window):
+                groups.setdefault(idx, []).append(path)
             continue
         code = _currency(scan.get("currency"))
         tip = _to_amount(scan.get("tip_amount"), code)
@@ -518,6 +555,7 @@ def match_transactions_to_receipts(
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
     candidates: Scores = {}
+    confirmation: dict[str, str] = {}
     txn_ids: list[str] = []
     review_paths: dict[int, list[str]] = {}
 
@@ -556,8 +594,18 @@ def match_transactions_to_receipts(
                 continue
             date_score = 1.0 - gap / max(date_window_days, 1)
             score = 0.70 + 0.30 * date_score
-            if evidence.merchant_variant:
-                score = min(score, 0.79)
+            # Apply the uncertainty penalty before assignment so that a
+            # confirmed charge beats an inferred one on the same day.
+            if evidence.merchant_variant or evidence.needs_confirmation:
+                score = 0.66 + 0.18 * date_score
+                if evidence.merchant_variant and evidence.needs_confirmation:
+                    score -= 0.02
+            if evidence.needs_confirmation:
+                confirmation[r_key] = (
+                    "Check the currency inferred from the seller location." if receipt.get("currency_inferred") else
+                    "Check the transcribed purchase date against the original." if receipt.get("date_source") == "transcription_unverified" else
+                    "Check the tipped total recovered from the printed amounts."
+                )
             entry = (score, not evidence.merchant_variant)
             key = (r_key, payment)
             line_candidates[key] = max(entry, line_candidates.get(key, entry))
@@ -567,8 +615,9 @@ def match_transactions_to_receipts(
         if line_candidates:
             candidates[ti] = line_candidates
 
-    groups = _possible_tip_groups(transactions, receipts, merchant_aliases, reservations, date_window_days)
+    groups = _possible_split_groups(transactions, receipts, merchant_aliases, reservations, date_window_days)
     assigned = assign_payments(candidates)
+    equal_payments = {r.get("source_file") or r.get("receipt_id") for r in receipts if r.get("equal_payment_hint")}
     ambiguous = candidates.keys() - assigned.keys()
 
     # Phase 3: build output for every transaction.
@@ -586,6 +635,8 @@ def match_transactions_to_receipts(
                     "confidence_level": "low",
                     **({"possible_split": True} if ti in groups else {}),
                     "reasoning": (
+                        "Two equal payments reconcile to this total. Verify both charges manually."
+                        if equal_payments.intersection(groups.get(ti, ())) else
                         "Two card lines add up to this receipt’s base and tip. Verify separate payments." if ti in groups else
                         "Competing receipts or transactions have comparable evidence; choose a receipt manually."
                         if ti in ambiguous else
@@ -615,6 +666,7 @@ def match_transactions_to_receipts(
                 "confidence_level": _confidence_level(conf),
                 **({"receipt_payment": payment} if payment else {}),
                 "reasoning": (
+                    confirmation[r_key] if r_key in confirmation else
                     "Other card lines helped resolve competing receipts. Check the assignment before accepting." if joint else
                     "Matched a separately stated card payment by amount, date proximity, and merchant." if payment else
                     "Matched by amount, currency, date proximity, and merchant." if exact_merchant else

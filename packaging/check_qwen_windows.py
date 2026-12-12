@@ -18,11 +18,10 @@ def _verify_qwen_setup(page: Page) -> None:
     install = page.get_by_role("button", name="Install local Qwen", exact=False)
     progress = page.get_by_role("region", name="Background activity").filter(has_text="Qwen setup")
     success = page.get_by_text("Local Qwen installed. Test scan:", exact=False)
-    failures = page.locator("#terminal-content").get_by_text("Qwen setup failed:", exact=False)
+    failure = page.get_by_role("dialog").filter(has_text="Qwen setup")
     deadline = time.monotonic() + 720
 
     for attempt in range(2):
-        failure = failures.nth(failures.count())
         outcome = success.or_(failure)
         install.click(timeout=60000)
         expect(warning.get_by_text("Setup may download", exact=False)).to_be_visible()
@@ -33,6 +32,10 @@ def _verify_qwen_setup(page: Page) -> None:
             expect(success).to_be_visible()
             return
         message = failure.inner_text()
+        # Acknowledge the same persistent diagnostic a desktop user sees.
+        # Only the documented transient download error warrants a retry.
+        failure.get_by_role("button", name="Close", exact=True).click()
+        expect(failure).to_have_count(0)
         if attempt or "Could not download Qwen. Check your connection and try again." not in message:
             raise RuntimeError(message)
         print(f"{message} Retrying Qwen setup once.", flush=True)

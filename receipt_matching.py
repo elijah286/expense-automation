@@ -234,7 +234,7 @@ def distinct_matching_photos(
     lines: list[dict[str, Any]], analyses: list[dict[str, Any]],
     merchant_aliases: Mapping[str, str], reserved: set[str], *,
     on_warning: Callable[[str], None], cancelled: Callable[[], bool], include_local_checks: bool = False,
-    partially_reserved: Set[str] = frozenset(),
+    partially_reserved: Set[str] = frozenset(), reread_keys: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Keep equivalent photo copies together, including any reserved payments."""
     photos: list[tuple[str, dict[str, Any]]] = []
@@ -249,7 +249,9 @@ def distinct_matching_photos(
             continue
         for line in lines:
             evidence = receipt_match_evidence(line, receipt, merchant_aliases)
-            if _can_reread_evidence(evidence) or (
+            if (not receipt.get("currency") and receipt.get("total_amount") is not None) or (
+                _can_reread_evidence(evidence)
+            ) or (
                 include_local_checks and _can_reread(evidence, _seller_similarity(line, receipt, evidence))
             ) or (
                 evidence.merchant_matches
@@ -298,6 +300,11 @@ def distinct_matching_photos(
                 duplicates.update(source for i, (source, _) in enumerate(group) if i != preferred)
             elif any(r.get("card_payments") for _, r in group):
                 conflicts.update(source for source, _ in group)
+            elif include_local_checks and reread_keys is not None:
+                # Keep conflicting analyses separate. Share only pixel-derived
+                # OCR and region reads for this pass, never the match decision.
+                cache_key = f"pixels:{key[0]}:{key[1].hex()}"
+                reread_keys.update((source, cache_key) for source, _ in group)
     return [
         {**r, "card_charge_conflict": True} if source in conflicts else r
         for r in analyses if (source := str(r.get("source_file") or "").strip()) not in duplicates
@@ -357,10 +364,12 @@ def _rank_shortlist(candidates: list[_Candidate], *, local: bool) -> list[_Candi
     ))
 
 
-def _local_receipt_text(path: Path, cache: dict[str, str], log: Callable[[str], None]) -> str:
+def _local_receipt_text(
+    path: Path, cache: dict[str, str], log: Callable[[str], None], *, visual_key: str = "",
+) -> str:
     from local_receipts import read_receipt_text
 
-    key = str(path)
+    key = visual_key or str(path)
     if key not in cache:
         try:
             cache[key] = read_receipt_text(path)
@@ -404,7 +413,8 @@ def _reread_candidate(
     if cancel_check():
         raise LocalScanCancelled()
     path = Path(candidate.path)
-    text = _local_receipt_text(path, printed_headers, log)
+    visual_key = candidate.analysis.get("_visual_cache_key") or candidate.path
+    text = _local_receipt_text(path, printed_headers, log, visual_key=visual_key)
     similar = candidate.seller_similarity >= _MIN_MERCHANT_SIMILARITY
     if text and _can_verify_header(candidate.evidence, similar_merchant=similar):
         if verified := _verify_printed_header(candidate, line, merchant_aliases, text):
@@ -414,7 +424,7 @@ def _reread_candidate(
         return candidate
 
     region = "payment" if recover_charge else "header"
-    key = (candidate.path, region)
+    key = (visual_key, region)
     if key not in cache:
         log("Qwen: re-reading a possible receipt on this device.")
         cache[key] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text, region=region, on_status=log)
@@ -434,7 +444,7 @@ def _reread_candidate(
         ):
             return candidate
         payment_fields = (
-            "currency", "total_amount", "matched_amount", "subtotal", "tax", "tip_amount", "pre_tip_amount",
+            "currency", "currency_inferred", "total_reconciled", "total_amount", "matched_amount", "subtotal", "tax", "tip_amount", "pre_tip_amount",
             "card_charged_amount", "card_charged_currency", "explicit_card_charge", "card_payments", "line_items",
         )
         analysis = {key: value for key, value in candidate.analysis.items() if key not in payment_fields}
@@ -515,7 +525,13 @@ def _linked_result(
     selected: _Candidate, score: int, translated_merchant_name: object, *, location_tiebreak: bool,
 ) -> dict[str, Any]:
     gap = selected.evidence.date_gap
-    if location_tiebreak:
+    if selected.analysis.get("currency_inferred"):
+        reason = "Check the currency inferred from the seller location before accepting."
+    elif selected.analysis.get("date_source") == "transcription_unverified":
+        reason = "Check the transcribed purchase date against the original."
+    elif selected.analysis.get("total_reconciled"):
+        reason = "Check the tipped total recovered from the printed amounts."
+    elif location_tiebreak:
         reason = "Merchant location helped distinguish this receipt. Review the match before accepting."
     elif selected.evidence.receipt_payment:
         reason = "Matched a separately stated card payment by merchant, date, and amount."
@@ -526,7 +542,7 @@ def _linked_result(
     else:
         reason = "Matched by merchant, date, and stated charge."
     confidence_cap = 0.90 if gap is not None and gap <= 2 and not (
-        location_tiebreak or selected.evidence.merchant_variant
+        location_tiebreak or selected.evidence.merchant_variant or selected.evidence.needs_confirmation
     ) else 0.75
     return {
         "best_receipt": selected.path,
@@ -608,6 +624,21 @@ def match_one_expense_line_to_receipts(
     headers = printed_headers if printed_headers is not None else {}
     line_date = str(line.get("transaction_date") or line.get("date") or "")
     link_blocker = ""
+    if ai.mode == "openai" and not shortlist[0].can_link and parse_to_iso_date(line_date):
+        # Verify an outlet split across two printed header lines before asking
+        # for a name-only comparison. Keep the OCR text on this device.
+        checked = []
+        for candidate in shortlist[:_MAX_CANDIDATES]:
+            e = candidate.evidence
+            path = Path(candidate.path)
+            if (not cancelled() and e.date_gap is not None and _can_verify_header(e)
+                    and path.suffix.lower() in _REREAD_EXTENSIONS and path.is_file()
+                    and not candidate.analysis.get("date_edited")):
+                text = _local_receipt_text(path, headers, log)
+                if text:
+                    candidate = _verify_printed_header(candidate, line, merchant_aliases, text) or candidate
+            checked.append(candidate)
+        shortlist = _rank_shortlist(checked + shortlist[_MAX_CANDIDATES:], local=False)
     if ai.mode == "local" and not shortlist[0].can_link and parse_to_iso_date(line_date):
         reread = [c for c in shortlist if c.can_reread and Path(c.path).is_file()]
         if reread:
@@ -789,7 +820,11 @@ def match_one_expense_line_to_receipts(
         return {
             "best_receipt": candidate.path, "decision": "match", "confidence": 0.74,
             **({"receipt_payment": candidate.evidence.receipt_payment} if candidate.evidence.receipt_payment else {}),
-            "reason": f"Exact payment, nearby purchase date and shared brand “{support}”. Check the billing name.",
+            "reason": (
+                f"Shared brand “{support}”. Check the billing name and inferred currency."
+                if candidate.analysis.get("currency_inferred") else
+                f"Exact payment, nearby purchase date and shared brand “{support}”. Check the billing name."
+            ),
         }
     if ai.mode == "local":
         from local_qwen import LOCAL_MODEL_NAME, local_reader

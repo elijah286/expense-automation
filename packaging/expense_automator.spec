@@ -31,6 +31,7 @@ binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = []
 
 for pkg in (
+    "airportsdata",
     "playwright",
     "nicegui",
     "webview",
@@ -56,6 +57,8 @@ for pkg in (
         binaries += b
         hiddenimports += h
     except Exception:
+        if pkg == "airportsdata":
+            raise
         pass
 
 # Playwright Chromium is *not* bundled inside PyInstaller (nested .app bundles break codesign).
@@ -75,6 +78,9 @@ a = Analysis(
     win_private_assemblies=False,
     noarchive=False,
 )
+
+if not any(name.replace("\\", "/") == "airportsdata/airports.csv" for name, _, _ in a.datas):
+    raise SystemExit("Missing offline airport data. Install requirements.txt before building.")
 
 if not any(name == "httpx" for name, _, _ in a.pure):
     raise SystemExit("Missing httpx in the desktop bundle. Install requirements.txt before building.")

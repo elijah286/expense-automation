@@ -24,6 +24,8 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the offline receipt OCR data
 
 python -m unittest discover -s tests -p "test_receipt_reliability.py"
 if ($LASTEXITCODE -ne 0) { throw "Receipt verification failed on Windows" }
+python -m unittest discover -s tests -p "test_receipt_second_pass.py"
+if ($LASTEXITCODE -ne 0) { throw "Receipt evidence and local resource checks failed on Windows" }
 python -m unittest discover -s tests -p "test_receipt_audit.py"
 if ($LASTEXITCODE -ne 0) { throw "Receipt matching failed on Windows" }
 

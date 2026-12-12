@@ -16,6 +16,7 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT, scanned_merchant_place
 from matching.payments import is_explicit_card_label
+from matching.receipt_place import literal_currency
 from matching.receipt_dates import read_printed_date
 from matching.receipt_details import purchase_facts
 from receipt_ai import (
@@ -270,11 +271,24 @@ def normalize_currency_code(val: object | None) -> str:
 
 
 def _normalize_receipt_currency_root(parsed: dict) -> None:
-    if parsed.get("currency") == "$":
-        parsed["currency_symbol"] = "$"
+    raw = str(parsed.get("currency") or "").strip()
+    if raw in {"$", "¥", "￥", "£"}:
+        parsed["currency_symbol"] = raw
     else:
         parsed.pop("currency_symbol", None)
-    parsed["currency"] = normalize_currency_code(parsed.get("currency"))
+    code = literal_currency(raw)
+    if raw and not code and not parsed.get("currency_symbol"):
+        # Preserve a single code with surrounding punctuation, never pick
+        # the first of two currencies on a conversion slip.
+        codes = {c for token in re.findall(r"(?<![A-Z])[A-Z]{3}(?![A-Z])", raw.upper())
+                 if (c := literal_currency(token))}
+        if len(codes) == 1:
+            code = codes.pop()
+        elif len(codes) > 1:
+            parsed["currency_conflict"] = True
+        else:
+            parsed["currency_unrecognized"] = True
+    parsed["currency"] = code
 
 
 def _normalize_receipt_card_charge(parsed: dict) -> None:
@@ -603,11 +617,14 @@ def analyze_receipts_with_llm(
             f"{SELLER_PLACE_PROMPT}"
             "Copy the printed purchase or transaction date verbatim into printed_date. Include any timestamp "
             "on that line. Do not reorder digits, expand a two-digit year, translate a month name, or use "
-            "a print, receipt-generation, stay, or expiry date. If the printed purchase date is unreadable or absent, return null. "
+            "a print, receipt-generation, stay, or expiry date. For parking or lodging, prefer the actual "
+            "payment or checkout charge timestamp to an entry or arrival date. If the printed purchase date "
+            "is unreadable or absent, return null. "
             "For total_amount use the final payable or paid amount in the receipt's native currency, not the "
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
-            "payable_total_label if present. Copy the stated ISO currency code, or \"$\" if the total shows only "
-            "the dollar symbol. Do not assume that an ambiguous currency symbol denotes USD. "
+            "payable_total_label if present. Copy the printed ISO code associated with this total, including "
+            "a currency in the payment column header. If only a symbol is printed, copy that symbol literally "
+            "in currency. Do not guess a country or treat an ambiguous dollar symbol as USD. "
             "Only use card_charged_amount and card_charged_currency for a separately printed actual card charge, "
             "such as an explicit dynamic currency conversion. Copy its label into card_charge_label. "
             "A displayed exchange rate or a conversion offered but not charged does not count. "

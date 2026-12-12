@@ -58,8 +58,10 @@ from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
 from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence
 from matching.receipt_details import suggest_receipt_details, valid_rich_description
+from matching.recommendations import rank_suggestions
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
+from local_qwen import LocalResourceError, local_resource_message
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
 
 APP_DIR = Path.home() / ".expense-automator"
@@ -146,6 +148,8 @@ class TransactionRow:
     report_name: str = ""
     review_receipts: tuple[str, ...] = ()
     review_receipt_scores: dict[str, int] = field(default_factory=dict)
+    suggestion_scores: dict[str, int] = field(default_factory=dict)
+    suggestion_reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -291,10 +295,19 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
             details.append(f"Not found: {', '.join(not_found)}")
         if dollar_unconfirmed:
             details.append("Currency unconfirmed ($)")
+    if parsed.get("items_incomplete"):
+        details.append("Shorter on-device scan, check purchased items")
+    if parsed.get("currency_inferred"):
+        details.append("Confirm currency inferred from seller location")
+    if parsed.get("date_source") == "transcription_unverified":
+        details.append("Confirm the transcribed purchase date")
+    if parsed.get("total_reconciled"):
+        details.append("Confirm tipped total recovered from printed amounts")
     if conflicts:
         details.append(f"Conflicting evidence: {', '.join(conflicts)}")
     filename = " ".join(Path(parsed["source_file"]).name.split())
-    requires_review = bool(missing or conflicts)
+    requires_review = bool(missing or conflicts or parsed.get("currency_inferred") or parsed.get("total_reconciled")
+                           or parsed.get("date_source") == "transcription_unverified" or parsed.get("items_incomplete"))
     prefix = "REVIEW REQUIRED: " if requires_review else ""
     return f"{prefix}Scanned {filename}: {'; '.join(details)}", requires_review
 
@@ -338,7 +351,8 @@ def _record_receipt_review(
     current = matches.get(line_id, {})
     if _receipt_file_exists(current.get("best_receipt")) or current.get("reason") == "Rejected by user.":
         return
-    current.pop("review_receipt_scores", None)
+    for key in ("review_receipt_scores", "suggestion_scores", "suggestion_reasons"):
+        current.pop(key, None)
     paths = row.get("review_receipts")
     if paths:
         matches[line_id] = {
@@ -367,6 +381,8 @@ def _scan_identity(receipt: dict) -> str:
         "currency", "card_charged_amount", "card_charged_currency", "card_payments", "merchant_location",
         "card_charge_conflict", "currency_conflict", "total_amount_conflict", "incomplete_pages", "vendor_from_header",
     )
+    # Preserve existing rejection identities for unaltered scans.
+    fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint") if receipt.get(k))
     return _receipt_assessment_key([{key: receipt.get(key) for key in fields}])
 
 
@@ -432,11 +448,12 @@ def _exclude_receipt_paths(
             continue
         changed = True
         match.pop("receipt_assessment", None)
-        scores = match.pop("review_receipt_scores", None)
+        for key in ("review_receipt_scores", "suggestion_scores", "suggestion_reasons"):
+            scores = match.pop(key, None)
+            if active_paths and isinstance(scores, dict):
+                match[key] = {path: scores[path] for path in active_paths if path in scores}
         if active_paths:
             match["review_receipts"] = active_paths
-            if isinstance(scores, dict):
-                match["review_receipt_scores"] = {path: scores[path] for path in active_paths if path in scores}
         else:
             match.pop("review_receipts")
     return changed
@@ -564,6 +581,8 @@ class ExpenseService:
                 if type(score := raw_scores.get(p)) is int and 0 <= score <= 100
             } if isinstance(raw_scores, dict) and not best else {}
 
+            suggestions = m.get("suggestion_scores")
+            hints = m.get("suggestion_reasons")
             rows.append(TransactionRow(
                 line_id=lid,
                 merchant=merchant,
@@ -585,6 +604,10 @@ class ExpenseService:
                 report_name=rname,
                 review_receipts=candidates,
                 review_receipt_scores=scores,
+                suggestion_scores={p: s for p in candidates if type(s := suggestions.get(p)) is int and 0 <= s <= 100}
+                if isinstance(suggestions, dict) and not best else {},
+                suggestion_reasons={p: s for p in candidates if isinstance(s := hints.get(p), str)}
+                if isinstance(hints, dict) and not best else {},
             ))
         return rows
 
@@ -1548,13 +1571,19 @@ class ExpenseService:
         if repaired is not analyses:
             analyses = repaired
             available = [r for r in analyses if str(r.get("source_file") or "").strip() not in reserved]
+        reread_keys: dict[str, str] = {}
         distinct = distinct_matching_photos(
             lines, available, merchant_aliases, reserved,
             on_warning=lambda message: activity_log.emit("warning", message),
             cancelled=activity_log.is_cancel_requested,
             include_local_checks=ai.mode == "local",
-            partially_reserved=reservations.keys() - reserved,
+            partially_reserved=reservations.keys() - reserved, reread_keys=reread_keys,
         )
+        if reread_keys:
+            distinct = [
+                {**row, "_visual_cache_key": key} if (key := reread_keys.get(row["source_file"])) else row
+                for row in distinct
+            ]
         rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
         if rejected:
             checked = []
@@ -1611,6 +1640,7 @@ class ExpenseService:
             existing_matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]), row)
             updated_ids.add(tid)
 
+        rank_suggestions(targets, available, existing_matches, approved, aliases)
         self._save_matches_with_details(lines, analyses, existing_matches, ai)
         log(f"Updated {len(updated_ids)} matches")
         return {"updated": len(updated_ids), "total": len(lines)}
@@ -1631,6 +1661,14 @@ class ExpenseService:
                 if lid in protected:
                     if lid in previous:
                         matches[lid] = previous[lid]
+                elif row.get("review_receipts") and not path:
+                    def stale(source: str) -> bool:
+                        return bool(source and (
+                            current.get(source) != original.get(source)
+                            or (lid in rejected and source in by_path
+                                and _pair_identity(lines.get(lid, {}), by_path[source]) in rejected[lid])
+                        ))
+                    _exclude_receipt_paths({lid: row}, stale, reason="")
                 elif row.get("auto_matched") and path and (
                     current.get(path) != original.get(path)
                     or (lid in rejected and path in by_path
@@ -1679,6 +1717,7 @@ class ExpenseService:
 
         by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
         updates: dict[str, tuple[dict, dict[str, str]]] = {}
+        resource_failure = ""
         for i, (line, match, path) in enumerate(pending, start=1):
             if activity_log.is_cancel_requested():
                 break
@@ -1706,7 +1745,11 @@ class ExpenseService:
                 break
             except OpenAIError:
                 activity_log.emit("warning", "OpenAI could not suggest expense details; review the match manually.")
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+                if ai.mode == "local" and (resource_failure := local_resource_message(exc)):
+                    break
+                if isinstance(exc, MemoryError):
+                    raise
                 activity_log.emit("warning", f"Could not suggest expense details: {exc}")
             finally:
                 activity_log.mark_item_done(lid)
@@ -1720,6 +1763,11 @@ class ExpenseService:
                         changed = True
                 if changed:
                     save_receipt_line_matches(self.app_dir, current)
+        if resource_failure:
+            raise LocalResourceError(
+                f"Matches were saved, but Qwen stopped suggesting expense details. {resource_failure} "
+                "Review missing categories and descriptions before submitting."
+            )
 
     def run_full_matching_pipeline(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
         """Match by rule first, then use the selected model for remaining items."""
@@ -1806,6 +1854,8 @@ class ExpenseService:
             existing_matches[tid] = _automatic_match(rid, conf, str(row["reasoning"]), row)
             deterministic_ids.add(tid)
 
+        if ai.mode == "openai" and not ai.api_key:
+            rank_suggestions(targets, available_analyses, existing_matches, approved, aliases)
         self._save_matching_results(existing_matches, analyses)
         det_updated = len(deterministic_ids)
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
@@ -1936,6 +1986,8 @@ class ExpenseService:
                 activity_log.mark_item_done(lid)
             activity_log.set_progress((i + 1) / total_to_check, f"{i + 1}/{total_to_check} checked")
 
+        if not activity_log.is_cancel_requested():
+            rank_suggestions(unmatched, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(lines, analyses, matches, ai)
         llm_updated = len(llm_ids)
         summary = {
@@ -2145,6 +2197,8 @@ class ExpenseService:
                     matches[lid] = previous[lid]
                 else:
                     matches.pop(lid, None)
+        if not cancelled:
+            rank_suggestions(target_lines, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
         checked = det_updated + len(reviewed_ids)
         llm_updated = len(llm_ids)
@@ -2238,6 +2292,8 @@ class ExpenseService:
                         "from VPN and try again, or check your API key in Settings."
                     ) from exc
 
+        if not activity_log.is_cancel_requested():
+            rank_suggestions(unmatched, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(lines, analyses, matches, ai)
         return {"updated": len(updated_ids), "attempted": len(unmatched)}
 
@@ -2356,8 +2412,9 @@ class ExpenseService:
             )
             return {"analyzed": saved, **input_notice}
         except Exception as exc:
-            activity_log.emit("error", f"Receipt analysis failed: {exc}")
-            return {"error": str(exc), **input_notice}
+            reason = (local_resource_message(exc) or str(exc)) if ai.mode == "local" else str(exc)
+            activity_log.emit("error", f"Receipt analysis failed: {reason}")
+            return {"error": reason, **input_notice}
 
     @staticmethod
     def _receipt_import_destination(import_dir: Path, filename: str, unavailable: Callable[[str], bool]) -> Path:
@@ -2491,7 +2548,7 @@ class ExpenseService:
         try:
             self._scan_receipt_files(valid, ai, log, on_each=_save_rescan, on_receipt_status=on_receipt_status)
         except Exception as exc:
-            error = str(exc)
+            error = (local_resource_message(exc) or str(exc)) if ai.mode == "local" else str(exc)
 
         with self._state_lock:
             inactive = inactive_receipt_filter(self.app_dir)
@@ -2550,6 +2607,10 @@ class ExpenseService:
                             return False
                         updates = {**updates, "receipt_date": day, "transaction_date": day, "date_edited": True,
                                    "date_source": "edited"}
+                    if "currency" in updates and updates["currency"] != a.get("currency"):
+                        a.pop("currency_inferred", None)
+                    if "total_amount" in updates and updates["total_amount"] != a.get("total_amount"):
+                        a.pop("total_reconciled", None)
                     a.update(updates)
                     self._forget_unapproved_suggestions(source_file)
                     save_analyses_snapshot(self.app_dir, analyses)

@@ -30,7 +30,7 @@ from PIL import Image
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
-from local_qwen import LocalScanCancelled
+from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_message, retry_notice
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation, receipt_scan_conflicts
@@ -202,6 +202,19 @@ class _ActivityStatus(Protocol):
     def __call__(self, message: str, receipt_path: str | None = None, /) -> None: ...
 
 
+def _show_local_issue(title: str, messages: list[str]) -> None:
+    """Keep local diagnostics visible until acknowledged, including after a partial batch."""
+    with ui.dialog().props("persistent") as dialog, ui.card().classes("w-full max-w-lg gap-3 p-6"):
+        ui.label(title).classes("text-lg font-bold")
+        with ui.column().classes("w-full max-h-72 overflow-auto gap-2"):
+            for message in dict.fromkeys(messages):
+                ui.label(message).classes("text-sm break-words")
+        ui.label("No receipts were sent to OpenAI.").classes("text-sm font-semibold")
+        ui.button("Close", on_click=dialog.close).props("no-caps autofocus")
+    dialog.on("hide", dialog.delete, args=[])
+    dialog.open()
+
+
 async def _run_local_model(
     task_name: str, action: str, fn: Callable[[_ActivityStatus, Callable[[], bool]], Any], *,
     details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
@@ -351,7 +364,13 @@ def _run_background(
     task = {"running": True, "oracle": oracle, "local_model": cancel_event is not None,
             "status": status_lines, "last_activity": started_at, "browser_window": browser_window}
     log_dir = user_data_dir() / "automation-logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if cancel_event is None or not (reason := local_resource_message(exc)):
+            raise
+        _show_local_issue(f"{task_name} could not start", [reason])
+        return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "-", task_name.strip()).strip("-") or "task"
     log_path = log_dir / f"{stamp}-{safe_task}.log"
@@ -368,9 +387,22 @@ def _run_background(
             lines.append(f"Result: {result}")
         lines.append("")
         lines.extend(status_lines)
-        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            # A full disk must not prevent the actual scan error reaching the UI.
+            issue = "Could not save the run log. " + (local_resource_message(exc) if cancel_event else "")
+            activity_log.emit("warning", issue)
+            if cancel_event and final_state == "complete":
+                _call_on_ui(_show_local_issue, "Local run log unavailable", [issue])
+        else:
+            activity_log.emit("info", f"Saved run log: {log_path}")
+
+    local_warnings: list[str] = []
 
     def _on_status(msg: str, receipt_path: str | None = None) -> None:
+        if cancel_event is not None and msg.startswith(LOCAL_WARNING_PREFIX):
+            local_warnings.append(msg.removeprefix("REVIEW REQUIRED: "))
         status_lines.append(msg)
         activity_log.emit(
             "warning" if "[CREDENTIALS_REJECTED]" in msg or msg.startswith("REVIEW REQUIRED:") else "info",
@@ -425,7 +457,6 @@ def _run_background(
                 status_lines.append("Stopped by user")
                 activity_log.emit("info", f"{task_name} stopped by user")
                 _write_run_log("stopped", result)
-                activity_log.emit("info", f"Saved run log: {log_path}")
                 if cancel_event is not None:
                     _call_on_ui(ui.notify, "Local model stopped.", type="info")
             else:
@@ -435,25 +466,27 @@ def _run_background(
                     if (cancel_event is not None or receipt_job) and result.get("error"):
                         raise RuntimeError(result["error"])
                 status_lines.append(f"Done: {result}")
-                activity_log.emit("success", f"{task_name} complete")
-                _write_run_log("complete", result)
-                activity_log.emit("info", f"Saved run log: {log_path}")
+                if local_warnings:
+                    activity_log.emit("warning", f"{task_name} finished with local model warnings")
+                    _call_on_ui(_show_local_issue, "Check the local scan results", local_warnings)
+                else:
+                    activity_log.emit("success", f"{task_name} complete")
+                _write_run_log("needs review" if local_warnings else "complete", result)
                 if on_done and not activity_log.is_cancel_requested():
                     _call_on_ui(on_done, result)
         except (OracleOperationCancelled, LocalScanCancelled):
             status_lines.append("Stopped by user")
             activity_log.emit("info", f"{task_name} cancelled")
             _write_run_log("stopped")
-            activity_log.emit("info", f"Saved run log: {log_path}")
             if cancel_event is not None:
                 _call_on_ui(ui.notify, "Local model stopped.", type="info")
         except Exception as exc:
-            status_lines.append(f"Error: {exc}")
-            activity_log.emit("error", f"{task_name} failed: {exc}")
+            message = (local_resource_message(exc) or str(exc)) if cancel_event is not None else str(exc)
+            status_lines.append(f"Error: {message}")
+            activity_log.emit("error", f"{task_name} failed: {message}")
             _write_run_log("failed")
-            activity_log.emit("info", f"Saved run log: {log_path}")
             if cancel_event is not None:
-                _call_on_ui(ui.notify, str(exc), type="negative", timeout=8000)
+                _call_on_ui(_show_local_issue, f"{task_name} stopped", [message, *local_warnings])
             elif receipt_job:
                 if _is_llm_connection_error(exc):
                     _call_on_ui(_open_llm_connection_dialog, str(exc))
@@ -4572,6 +4605,8 @@ async def page_documents(request: Request):
                         ui.label(f"Transcribed date: {literal[:160]}").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "seller_locale":
                         ui.label("Date order from the printed seller location or format").classes("text-xs text-slate-500")
+                    if raw.get("date_source") == "transcription_unverified":
+                        ui.label("Verify the transcribed date against the receipt").classes("text-xs text-slate-500")
                     if doc.photo_taken_date:
                         ui.label(f"Photo taken: {doc.photo_taken_date}").classes("text-xs text-slate-500")
 
@@ -4656,7 +4691,14 @@ async def page_documents(request: Request):
                                     _detail_row("Store location", city)
                                 if venue := place.get("venue"):
                                     _detail_row("Venue", venue)
-                                _detail_row("Currency", currency or ("Unconfirmed ($)" if doc.currency_symbol else "—"))
+                                unit = currency or ("Unconfirmed ($)" if doc.currency_symbol else "—")
+                                if doc.raw_analysis.get("currency_inferred"):
+                                    unit += " (inferred from seller location, please verify)"
+                                _detail_row("Currency", unit)
+                                if doc.raw_analysis.get("items_incomplete"):
+                                    _detail_row("Items", retry_notice(doc.raw_analysis.get("local_retry", "")))
+                                if doc.raw_analysis.get("total_reconciled"):
+                                    _detail_row("Total check", "Verify the tipped total against the original")
                                 if subtotal is not None and str(subtotal).strip():
                                     _detail_row("Subtotal", f"{currency} {subtotal}")
                                 if tax is not None and str(tax).strip():
@@ -6463,7 +6505,9 @@ def page_matching(request: Request):
                         q.receipt.analyzed, q.receipt.rotation, q.receipt.is_image,
                     ) if q.receipt else None,
                     tuple(
-                        receipt.source_file for receipt in q.alternatives
+                        (receipt.source_file, receipt.display_vendor, receipt.display_total, receipt.date,
+                         q.transaction.suggestion_scores.get(receipt.source_file),
+                         q.transaction.suggestion_reasons.get(receipt.source_file)) for receipt in q.alternatives
                     ),
                 )
                 for q in queue
@@ -6567,7 +6611,10 @@ def page_matching(request: Request):
                     "merchant": lambda q: q.transaction.merchant.lower(),
                     "date": lambda q: _parse_date_sort_key(q.transaction.date),
                     "amount": lambda q: _safe_amount_float(q.transaction.amount),
-                    "match": lambda q: (q.transaction.match_confidence, q.transaction.match_status),
+                    "match": lambda q: (
+                        q.transaction.match_confidence or max(q.transaction.suggestion_scores.values(), default=0) / 100,
+                        q.transaction.match_status,
+                    ),
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "description": lambda q: q.transaction.rich_description.lower(),
                     "receipt": lambda q: ((q.receipt.display_vendor or q.receipt.filename) if q.receipt else "").lower(),
@@ -6955,6 +7002,15 @@ def page_matching(request: Request):
                                     _scanned_text(
                                         item.receipt.vendor or item.receipt.filename, item.receipt.vendor_english, "truncate",
                                     )
+                            elif item.alternatives and not t.receipt_missing:
+                                suggestion = item.alternatives[0]
+                                score = t.suggestion_scores.get(suggestion.source_file)
+                                caption = f"Suggested {score}/100" if score is not None else "Suggested"
+                                with ui.column().classes("min-w-0 gap-0"):
+                                    ui.label(caption).classes("text-xs font-semibold text-blue-600")
+                                    ui.label(suggestion.display_vendor or suggestion.filename).classes(
+                                        "max-w-full truncate text-xs"
+                                    )
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
 
@@ -7076,6 +7132,26 @@ def page_matching(request: Request):
                                     ui.icon("error", color="negative").props("aria-hidden=true")
                                     ui.label("Previously matched receipt is unavailable")
                                 ui.link("Review unavailable receipts", _UNAVAILABLE_RECEIPTS_URL).classes("text-sm")
+                        elif item.alternatives:
+                            ui.label("Suggested receipts").classes("text-sm font-semibold")
+                            ui.label("Compare the originals, then use Choose receipt to link one.").classes(
+                                "text-xs text-slate-500 mb-2"
+                            )
+                            for suggested in item.alternatives[:3]:
+                                with ui.element("div").classes("w-full rounded-lg border p-3 mb-2"):
+                                    with ui.row().classes("items-center w-full gap-2"):
+                                        score = t.suggestion_scores.get(suggested.source_file)
+                                        if score is not None:
+                                            ui.label(f"{score}/100").classes("text-sm font-semibold text-blue-600")
+                                        ui.button("Preview", icon="visibility", on_click=lambda _, doc=suggested:
+                                                  _open_receipt_viewer(doc)).props("flat no-caps size=sm")
+                                    _scanned_text(suggested.vendor or suggested.filename, suggested.vendor_english,
+                                                  "text-sm font-semibold")
+                                    ui.label(" · ".join(filter(None, (suggested.display_total, suggested.date)))).classes(
+                                        "text-xs text-slate-500"
+                                    )
+                                    if hint := t.suggestion_reasons.get(suggested.source_file):
+                                        ui.label(hint).classes("text-xs mt-1")
                         else:
                             with ui.element("div").style(
                                 "height:100px;background:#fef2f2;border-radius:8px;"
@@ -7106,7 +7182,7 @@ def page_matching(request: Request):
                             _render_all()
                         _open_manual_pick_dialog(
                             lid, svc.get_receipts(), _on_picked,
-                            alternatives=item.alternatives,
+                            alternatives=item.alternatives, scores=t.suggestion_scores, reasons=t.suggestion_reasons,
                         )
 
                     async def _rescan_single(lid=lid):
@@ -7229,6 +7305,7 @@ def page_matching(request: Request):
 
 def _open_manual_pick_dialog(
     line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
+    scores: dict[str, int] | None = None, reasons: dict[str, str] | None = None,
 ):
     suggested = [receipt for receipt in alternatives or [] if receipt.scannable]
     suggested_paths = {receipt.source_file for receipt in suggested}
@@ -7263,6 +7340,13 @@ def _open_manual_pick_dialog(
                         "click",
                         lambda _, path=r.source_file: _assign_receipt(path),
                     ):
+                        if r.source_file in suggested_paths:
+                            score = (scores or {}).get(r.source_file)
+                            ui.label(f"Suggested {score}/100" if score is not None else "Suggested").classes(
+                                "text-sm font-semibold text-blue-600"
+                            )
+                            if hint := (reasons or {}).get(r.source_file):
+                                ui.label(hint).classes("text-xs text-slate-500")
                         if r.is_image and Path(r.source_file).is_file():
                             ui.image(_img_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"
