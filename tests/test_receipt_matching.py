@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from PIL import ExifTags, Image, ImageDraw, PngImagePlugin
@@ -9,6 +10,7 @@ from PIL.TiffImagePlugin import IFDRational
 
 from expense_lines_cache import (
     load_analyses_snapshot,
+    load_approved_matches,
     load_receipt_line_matches,
     save_analyses_snapshot,
     save_approved_matches,
@@ -43,10 +45,25 @@ class ReceiptMatchingTests(unittest.TestCase):
         self.build = mocked_client.start()
         self.addCleanup(mocked_client.stop)
 
-    def _respond(self, decision, candidate_id=None, **extra):
-        self.responses.create.return_value.output_text = json.dumps({
-            "decision": decision, "candidate_id": candidate_id, **extra,
-        })
+    def _scored_response(self, schema, decision, preferred, scores):
+        ids = schema["properties"]["candidate_scores"]["required"]
+        return {
+            "decision": decision, "translated_merchant_name": None,
+            "candidate_scores": scores if scores is not None else {cid: 94 if cid == preferred else 32 for cid in ids},
+        }
+
+    def _respond(self, decision, preferred=None, *, scores=None, **extra):
+        def response(**request):
+            payload = self._scored_response(request["text"]["format"]["schema"], decision, preferred, scores)
+            return SimpleNamespace(output_text=json.dumps({**payload, **extra}))
+
+        self.responses.create.side_effect = response
+
+    def _respond_locally(self, factory, decision="match", preferred="r1", *, scores=None):
+        def response(_picture, _cancelled):
+            return self._scored_response(factory.call_args.kwargs["schema"], decision, preferred, scores)
+
+        factory.return_value.side_effect = response
 
     def _match(self, analyses, transactions=None):
         return match_one_expense_line_to_receipts(
@@ -83,32 +100,133 @@ class ReceiptMatchingTests(unittest.TestCase):
         self.assertNotIn("Unrelated Hotel", request["input"])
         fmt = request["text"]["format"]
         self.assertTrue(fmt["strict"])
-        self.assertEqual(fmt["schema"]["properties"]["candidate_id"]["enum"], ["r1", None])
+        self.assertFalse(request["store"])
+        self.assertEqual(fmt["schema"]["properties"]["candidate_scores"]["required"], ["r1"])
 
-    def test_conflicts_guessed_fx_and_ties_can_never_create_a_link(self):
+    def test_openai_scores_conflicts_and_ties_but_cannot_attach_them(self):
+        self._respond("match", "r1")
         for label, analyses, transactions in (
             ("wrong merchant", [{**RECEIPT, "vendor": "Oak Cafe"}], None),
             ("old receipt", [{**RECEIPT, "receipt_date": "2026-01-10"}], None),
             ("unknown date", [{**RECEIPT, "receipt_date": None}], None),
+            ("only amount corroborates", [{**RECEIPT, "vendor": "", "receipt_date": None}], None),
             ("guessed FX", [{**RECEIPT, "currency": "EUR", "estimated_usd_total": 18.50}], None),
             ("two receipts", [RECEIPT, {**RECEIPT, "source_file": "/sample/copy.pdf"}], None),
             ("two transactions", [RECEIPT], [LINE, {**LINE, "line_id": "line-2"}]),
         ):
             with self.subTest(case=label):
+                self.responses.create.reset_mock()
                 result = self._match(analyses, transactions)
+                self.responses.create.assert_called_once()
+                details = json.loads(self.responses.create.call_args.kwargs["input"].split("\n\n", 1)[1])
+                self.assertTrue(all(candidate["review_only"] for candidate in details["receipts"].values()))
                 self.assertIsNone(result["best_receipt"])
                 self.assertEqual(result["decision"], "review")
+                self.assertEqual(result["confidence"], 0.0)
+                self.assertEqual(result["review_receipt_scores"][RECEIPT["source_file"]], 94)
+
+    def test_openai_scores_are_saved_in_order_without_approving_a_match(self):
+        cloud = ReceiptAIConfig("gpt-4.1-mini", "test-key")
+        for targeted in (False, True):
+            with self.subTest(targeted=targeted), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                paths = [root / "first.pdf", root / "second.pdf"]
+                for path in paths:
+                    path.touch()
+                save_analyses_snapshot(root, [
+                    {**RECEIPT, "vendor": "Incorrect Merchant", "source_file": str(paths[0])},
+                    {**RECEIPT, "vendor": "Rvier Cafe", "source_file": str(paths[1]), "receipt_date": "2026-03-09"},
+                ])
+                save_expense_lines_cache(root, [LINE])
+                service = ExpenseService(root)
+                self._respond("review", scores={"r1": 35, "r2": 82})
+
+                result = (
+                    service.rescan_lines_for_match(["line-1"], ai=cloud) if targeted
+                    else service.run_full_matching_pipeline(ai=cloud)
+                )
+                self.assertEqual(result["llm_updated"], 0)
+                item, = service.get_match_review_queue()
+                self.assertIsNone(item.receipt)
+                self.assertEqual([doc.source_file for doc in item.alternatives], list(map(str, reversed(paths))))
+                self.assertEqual(item.review_score, 82)
+                self.assertEqual(item.transaction.review_receipt_scores, {str(paths[1]): 82, str(paths[0]): 35})
+                self.assertEqual(item.transaction.match_status, "unmatched")
+                self.assertEqual(service.approve_all_high_confidence(), 0)
+                self.assertFalse(load_approved_matches(root))
+
+    def test_qwen_scores_and_ranks_unattached_candidates_without_openai(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            receipts = [
+                {**RECEIPT, "vendor": "Incorrect Merchant"},
+                {**RECEIPT, "vendor": "Rvier Cafe", "source_file": "/sample/alternate.pdf", "receipt_date": "2026-03-09"},
+            ]
+            save_analyses_snapshot(root, receipts)
+            save_expense_lines_cache(root, [LINE])
+
+            with patch("local_qwen.local_reader") as text:
+                self._respond_locally(text, "review", None, scores={"r1": 82, "r2": 35})
+                service = ExpenseService(root)
+                result = service.run_full_matching_pipeline(ai=LOCAL_AI)
+                text.return_value.assert_called_once()
+
+            self.assertEqual(result["llm_updated"], 0)
+            item, = service.get_match_review_queue()
+            self.assertIsNone(item.receipt)
+            self.assertEqual(item.review_score, 82)
+            self.assertEqual([doc.source_file for doc in item.alternatives], [r["source_file"] for r in reversed(receipts)])
+            self.assertFalse(load_approved_matches(root))
         self.build.assert_not_called()
+
+    def test_openai_does_not_request_scores_when_nothing_is_plausible(self):
+        unrelated = {**RECEIPT, "vendor": "Oak Stationery", "receipt_date": "2026-01-01"}
+        result = self._match([unrelated])
+        self.assertIsNone(result["best_receipt"])
+        self.assertEqual(result["review_receipts"], [])
+        self.assertNotIn("review_receipt_scores", result)
+        self.build.assert_not_called()
+
+    def test_openai_does_not_score_a_receipt_linked_to_another_transaction(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            save_expense_lines_cache(root, [LINE, {**LINE, "line_id": "line-2", "amount": "38.50"}])
+            save_analyses_snapshot(root, [RECEIPT])
+            prior = {"best_receipt": RECEIPT["source_file"], "confidence": 0.95}
+            save_receipt_line_matches(root, {"line-2": prior})
+
+            ExpenseService(root).run_full_matching_pipeline(ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"))
+
+            matches = load_receipt_line_matches(root)
+            self.assertIsNone(matches["line-1"]["best_receipt"])
+            self.assertEqual(matches["line-2"], prior)
+            self.build.assert_not_called()
+
+    def test_openai_cannot_link_on_a_low_or_disputed_score(self):
+        alternative = {**RECEIPT, "vendor": "Oak Cafe", "source_file": "/sample/other.pdf"}
+        for scores in ({"r1": 64, "r2": 20}, {"r1": 88, "r2": 88}):
+            with self.subTest(scores=scores):
+                self._respond("match", "r1", scores=scores)
+                result = self._match([RECEIPT, alternative])
+                self.assertIsNone(result["best_receipt"])
+                self.assertIn("did not identify one strong candidate", result["reason"])
+
+    def test_openai_rejects_missing_or_invalid_receipt_scores(self):
+        for scores in ({}, {"r1": 101}, {"r1": True}, {"r1": 55, "extra": 40}):
+            with self.subTest(scores=scores):
+                self._respond("review", scores=scores)
+                with self.assertRaisesRegex(RuntimeError, "valid score for every shortlisted receipt"):
+                    self._match([RECEIPT])
 
     def test_model_cannot_override_a_review_only_candidate_or_invent_an_id(self):
         alternate = {**RECEIPT, "source_file": "/sample/other.pdf", "vendor": "Oak Cafe"}
         self._respond("match", "r2")
         self.assertIsNone(self._match([RECEIPT, alternate])["best_receipt"])
-        self._respond("match", "invented")
-        with self.assertRaisesRegex(RuntimeError, "outside the shortlist"):
+        self._respond("match", scores={"r1": 80, "invented": 100})
+        with self.assertRaisesRegex(RuntimeError, "valid score for every shortlisted receipt"):
             self._match([RECEIPT, alternate])
 
-    def test_qwen_uses_the_same_text_shortlist_and_link_checks_as_openai(self):
+    def test_both_providers_use_the_same_scores_and_link_checks(self):
         alternate = {**RECEIPT, "source_file": "/sample/other.pdf", "vendor": "Oak Cafe"}
         self._respond("match", "r1")
         cloud = self._match([RECEIPT, alternate])
@@ -117,7 +235,7 @@ class ReceiptMatchingTests(unittest.TestCase):
         cancelled = lambda: False
         with patch("local_qwen.local_reader") as factory:
             read = factory.return_value
-            read.return_value = {"decision": "match", "candidate_id": "r1", "translated_merchant_name": None}
+            self._respond_locally(factory)
 
             def local_match():
                 return match_one_expense_line_to_receipts(
@@ -126,19 +244,15 @@ class ReceiptMatchingTests(unittest.TestCase):
                 )
 
             self.assertEqual(local_match(), cloud)
-            self.assertEqual(factory.call_args.kwargs, {
-                "prompt": request["input"], "schema": request["text"]["format"]["schema"],
-            })
+            local_request = factory.call_args.kwargs
+            self.assertEqual(local_request["prompt"], request["input"])
+            self.assertEqual(local_request["schema"], request["text"]["format"]["schema"])
             read.assert_called_once_with(None, cancelled)
-            for decision in (
-                {"decision": "match", "candidate_id": "r2"},
-                {"decision": "review", "candidate_id": None},
-            ):
-                read.return_value = {**decision, "translated_merchant_name": None}
+            for decision, cid in (("match", "r2"), ("review", None)):
+                self._respond_locally(factory, decision, cid)
                 self.assertIsNone(local_match()["best_receipt"])
-            read.return_value["candidate_id"] = "invented"
-            read.return_value["decision"] = "match"
-            with self.assertRaisesRegex(RuntimeError, "outside the shortlist"):
+            self._respond_locally(factory, scores={"r1": 80, "invented": 100})
+            with self.assertRaisesRegex(RuntimeError, "valid score for every shortlisted receipt"):
                 local_match()
         self.build.assert_not_called()
 
@@ -150,9 +264,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 save_expense_lines_cache(root, [LINE])
                 save_analyses_snapshot(root, [RECEIPT])
                 with patch("local_qwen.local_reader") as factory:
-                    factory.return_value.return_value = {
-                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                    }
+                    self._respond_locally(factory)
                     summary = (
                         service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI) if targeted
                         else service.run_full_matching_pipeline(ai=LOCAL_AI)
@@ -182,9 +294,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 messages = []
                 with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
                     vision.return_value.return_value = fresh
-                    text.return_value.return_value = {
-                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                    }
+                    self._respond_locally(text)
                     result = (
                         svc.rescan_lines_for_match(["line-1"], messages.append, ai=LOCAL_AI) if targeted
                         else svc.run_full_matching_pipeline(messages.append, ai=LOCAL_AI)
@@ -215,13 +325,15 @@ class ReceiptMatchingTests(unittest.TestCase):
             }
             with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
                 vision.return_value.return_value = fresh
+                self._respond_locally(text)
                 result = ExpenseService(root).run_full_matching_pipeline(ai=LOCAL_AI)
                 vision.return_value.assert_called_once()
-                text.assert_not_called()
+                self.assertEqual(text.return_value.call_count, 2)
             self.assertEqual((result["deterministic_updated"], result["llm_updated"]), (0, 0))
             for match in load_receipt_line_matches(root).values():
                 self.assertIsNone(match["best_receipt"])
                 self.assertEqual(match["review_receipts"], [str(path)])
+                self.assertEqual(match["review_receipt_scores"][str(path)], 94)
         self.build.assert_not_called()
 
     def test_qwen_reread_does_not_guess_a_missing_date_or_use_the_wrong_currency(self):
@@ -235,9 +347,10 @@ class ReceiptMatchingTests(unittest.TestCase):
                     "local_qwen.local_reader",
                 ) as text:
                     vision.return_value.return_value = {**RECEIPT, **fresh_fields}
+                    self._respond_locally(text)
                     result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
                     vision.return_value.assert_called_once()
-                    text.assert_not_called()
+                    text.return_value.assert_called_once()
                     self.assertIsNone(result["best_receipt"])
                     self.assertEqual(result["review_receipts"], [str(path)])
         self.build.assert_not_called()
@@ -260,9 +373,7 @@ class ReceiptMatchingTests(unittest.TestCase):
 
                 service = ExpenseService(root)
                 with patch("local_qwen.local_reader") as text, patch("local_receipts.local_reader") as vision:
-                    text.return_value.return_value = {
-                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                    }
+                    self._respond_locally(text)
                     result = (
                         service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI) if targeted
                         else service.run_full_matching_pipeline(ai=LOCAL_AI)
@@ -304,11 +415,12 @@ class ReceiptMatchingTests(unittest.TestCase):
             with patch("local_receipts.read_receipt_text", return_value=""), patch(
                 "local_receipts.reread_receipt_for_matching", side_effect=reread,
             ) as check, patch("local_qwen.local_reader") as text:
+                self._respond_locally(text)
                 service = ExpenseService(root)
                 service.run_full_matching_pipeline(ai=LOCAL_AI)
                 self.assertEqual(check.call_count, 6)
                 self.assertEqual(check.call_args_list[0].args[0], Path(expected))
-                text.assert_not_called()
+                text.return_value.assert_called_once()
 
             match = load_receipt_line_matches(root)["line-1"]
             self.assertIsNone(match["best_receipt"])
@@ -331,11 +443,12 @@ class ReceiptMatchingTests(unittest.TestCase):
                 "local_receipts.reread_receipt_for_matching",
                 return_value={**stale, "receipt_date": "2026-03-10"},
             ), patch("local_qwen.local_reader") as text:
+                self._respond_locally(text)
                 result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
                 self.assertIsNone(result["best_receipt"])
                 self.assertEqual(result["review_receipts"], [str(path)])
                 self.assertIn("verified merchant", result["reason"])
-                text.assert_not_called()
+                text.return_value.assert_called_once()
         self.build.assert_not_called()
 
     def test_qwen_repairs_a_split_tender_without_linking_the_overall_total(self):
@@ -356,9 +469,7 @@ class ReceiptMatchingTests(unittest.TestCase):
             service = ExpenseService(root)
             with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as text:
                 vision.return_value.return_value = stale
-                text.return_value.return_value = {
-                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                }
+                self._respond_locally(text)
                 outcome = service.run_full_matching_pipeline(ai=LOCAL_AI)
                 self.assertEqual((outcome["deterministic_updated"], outcome["llm_updated"]), (0, 1))
                 self.assertEqual(load_receipt_line_matches(root)["line-1"]["best_receipt"], str(path))
@@ -388,14 +499,19 @@ class ReceiptMatchingTests(unittest.TestCase):
                 candidates.append({**RECEIPT, "source_file": str(path), "vendor": "River Cafe"})
             line = {**LINE, "merchant_location": {"city": "Riverton", "region": "UT"}}
             with patch("local_qwen.local_reader") as model:
-                model.return_value.return_value = {
-                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                }
+                self._respond_locally(model)
                 found = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root)
                 self.assertEqual(found["best_receipt"], candidates[1]["source_file"])
                 self.assertLess(found["confidence"], 0.85)
                 self.assertIn("location", found["reason"])
                 self.assertNotIn("Riverton", model.call_args.kwargs["prompt"])
+                self._respond_locally(model, preferred="r2")
+                wrong_location = match_one_expense_line_to_receipts(
+                    ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root,
+                )
+                self.assertIsNone(wrong_location["best_receipt"])
+                self.assertEqual(len(wrong_location["review_receipt_scores"]), 2)
+                self._respond_locally(model)
                 model.reset_mock()
                 still_tied = match_one_expense_line_to_receipts(
                     ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root,
@@ -403,12 +519,15 @@ class ReceiptMatchingTests(unittest.TestCase):
                 )
                 self.assertIsNone(still_tied["best_receipt"])
                 self.assertIn("Another transaction", still_tied["reason"])
-                model.assert_not_called()
+                model.return_value.assert_called_once()
+            self.build.assert_not_called()
+            self._respond("match", "r1")
             cloud = match_one_expense_line_to_receipts(
                 ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"), line=line, analyses=candidates,
             )
             self.assertIsNone(cloud["best_receipt"])
-        self.build.assert_not_called()
+            self.responses.create.assert_called_once()
+            self.assertNotIn("Riverton", self.responses.create.call_args.kwargs["input"])
 
     def test_photo_location_requires_same_day_capture_and_corroborating_charge(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -428,9 +547,7 @@ class ReceiptMatchingTests(unittest.TestCase):
             with patch("local_qwen.local_reader") as model, patch(
                 "local_receipts.reread_receipt_for_matching", return_value={},
             ):
-                model.return_value.return_value = {
-                    "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                }
+                self._respond_locally(model)
                 found = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=candidates, app_dir=root)
                 self.assertEqual(found["best_receipt"], candidates[1]["source_file"])
                 prompt = model.call_args.kwargs["prompt"]
@@ -464,9 +581,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 save_expense_lines_cache(root, [{**LINE, "merchant_name": merchant}])
                 svc = ExpenseService(root)
                 with patch("local_qwen.local_reader") as text, patch("local_receipts.local_reader") as vision:
-                    text.return_value.return_value = {
-                        "decision": "match", "candidate_id": "r1", "translated_merchant_name": None,
-                    }
+                    self._respond_locally(text)
                     outcome = (
                         svc.rescan_lines_for_match(["line-1"], ai=LOCAL_AI) if targeted
                         else svc.run_full_matching_pipeline(ai=LOCAL_AI)
@@ -500,10 +615,11 @@ class ReceiptMatchingTests(unittest.TestCase):
                 ), patch("local_receipts.reread_receipt_for_matching", return_value={}), patch(
                     "local_qwen.local_reader",
                 ) as text:
+                    self._respond_locally(text)
                     result = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=line, analyses=[stale], app_dir=root)
                     self.assertIsNone(result["best_receipt"])
                     self.assertEqual(result["review_receipts"], [str(path)])
-                    text.assert_not_called()
+                    text.return_value.assert_called_once()
 
     def test_verified_header_does_not_break_ties_between_transactions(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -516,13 +632,14 @@ class ReceiptMatchingTests(unittest.TestCase):
                 "local_receipts.read_receipt_text",
                 return_value="Terminal Retail XYZ\nLinden Books\nPurchase date: 10 MAR '26\nTOTAL USD 18.50",
             ), patch("local_qwen.local_reader") as text:
+                self._respond_locally(text)
                 result = match_one_expense_line_to_receipts(
                     ai=LOCAL_AI, line=line, analyses=[stale], app_dir=root,
                     transactions=[line, {**line, "line_id": "line-2"}],
                 )
                 self.assertIsNone(result["best_receipt"])
                 self.assertIn("Another transaction", result["reason"])
-                text.assert_not_called()
+                text.return_value.assert_called_once()
 
     def test_matching_notice_distinguishes_existing_links_from_no_new_links(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -609,10 +726,12 @@ class ReceiptMatchingTests(unittest.TestCase):
                 if reserved:
                     save_approved_matches(root, {"other-line": {"source_file": str(first), "approved": True}})
 
-                if reserved:
-                    result = service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI)
-                else:
-                    result = service.run_full_matching_pipeline(ai=LOCAL_AI)
+                with patch("local_qwen.local_reader") as text:
+                    self._respond_locally(text)
+                    if reserved:
+                        result = service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI)
+                    else:
+                        result = service.run_full_matching_pipeline(ai=LOCAL_AI)
                 matched = identical and not reserved
                 self.assertEqual(result["deterministic_updated"], int(matched))
                 match = load_receipt_line_matches(root)["line-1"]
@@ -622,7 +741,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertTrue(first.is_file() and second.is_file())
         self.build.assert_not_called()
 
-    def test_zero_matches_explains_why_qwen_did_not_run_and_keeps_review_candidates(self):
+    def test_zero_matches_keeps_qwens_review_score_and_missing_input_notice(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = ExpenseService(root)
@@ -637,16 +756,18 @@ class ReceiptMatchingTests(unittest.TestCase):
             }])
             messages = []
             with patch("local_qwen.local_reader") as factory:
+                self._respond_locally(factory, "review", None, scores={"r1": 16})
                 summary = service.run_full_matching_pipeline(messages.append, ai=LOCAL_AI)
-                factory.assert_not_called()
+                factory.return_value.assert_called_once()
             self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 0))
-            self.assertIn("No candidates met the evidence requirements for Qwen", summary["notice"])
+            self.assertIn("Open Possible Receipts", summary["notice"])
             self.assertIn("Scan the 1 unreviewed receipt", summary["notice"])
             self.assertIn("1 scanned receipt", summary["notice"])
             self.assertIn("REVIEW REQUIRED: " + summary["notice"], messages)
             match = load_receipt_line_matches(root)["line-1"]
             self.assertIsNone(match["best_receipt"])
             self.assertEqual(match["review_receipts"], [str(scanned)])
+            self.assertEqual(match["review_receipt_scores"][str(scanned)], 16)
         self.build.assert_not_called()
 
     def test_cancelled_qwen_rescan_keeps_unfinished_lines_unchanged(self):
@@ -660,7 +781,7 @@ class ReceiptMatchingTests(unittest.TestCase):
             ])
             save_analyses_snapshot(root, [RECEIPT, other_receipt])
             save_receipt_line_matches(root, {"line-2": old})
-            finished = {"decision": "match", "candidate_id": "r1", "translated_merchant_name": None}
+            finished = {"decision": "match", "candidate_scores": {"r1": 94}, "translated_merchant_name": None}
             replies = iter([finished])
 
             def read(_picture, cancelled):
@@ -723,7 +844,9 @@ class ReceiptMatchingTests(unittest.TestCase):
             save_expense_lines_cache(root, [new, weak])
             save_analyses_snapshot(root, [RECEIPT, uncertain, reserved])
             save_approved_matches(root, {"protected": {"source_file": reserved["source_file"], "approved": True}})
-            summary = service.run_full_matching_pipeline(ai=ReceiptAIConfig("local", "", mode="local"))
+            with patch("local_qwen.local_reader") as text:
+                self._respond_locally(text, "review", None)
+                summary = service.run_full_matching_pipeline(ai=LOCAL_AI)
             self.assertEqual(summary, {"deterministic_updated": 1, "llm_updated": 0, "total": 2})
             saved = load_receipt_line_matches(root)
             self.assertEqual(saved["line-1"]["best_receipt"], RECEIPT["source_file"])

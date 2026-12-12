@@ -165,8 +165,8 @@ async def _receipt_ai_privacy_dialog(
             )
             ui.label(
                 "AI matching sends transaction details (merchant, date, amount, and currency) "
-                "and extracted fields from a locally shortlisted set of receipts to OpenAI to suggest "
-                "which receipt goes with each transaction. Matching does not send files or their paths."
+                "and extracted fields from a locally shortlisted set of receipts to OpenAI to score "
+                "and suggest potential matches. Matching does not send files or their paths."
             )
             ui.label(
                 "For a matched receipt, OpenAI uses extracted purchase details and the available Oracle "
@@ -2043,6 +2043,14 @@ def _badge_html(status: str, confidence: float = 0.0, *, label: str | None = Non
         if status != "unmatched" and confidence:
             label = f"{int(confidence * 100)}% {label}"
     return f'<span class="confidence-badge {cls}">{label}</span>'
+
+
+def _matching_badge_html(item: MatchReviewItem) -> str:
+    if item.alternatives and not item.receipt:
+        score = item.review_score
+        return _badge_html("medium", label=f"{score}% Review" if score is not None else "Possible receipts")
+    txn = item.transaction
+    return _badge_html(txn.match_status, txn.match_confidence)
 
 
 def _img_url(path: str) -> str:
@@ -5813,7 +5821,10 @@ def page_matching(request: Request):
                     q.receipt.source_file if q.receipt else "",
                     q.receipt.vendor if q.receipt else "",
                     q.receipt.filename if q.receipt else "",
-                    tuple(receipt.source_file for receipt in q.alternatives),
+                    tuple(
+                        (receipt.source_file, q.transaction.review_receipt_scores.get(receipt.source_file))
+                        for receipt in q.alternatives
+                    ),
                 )
                 for q in queue
             )
@@ -5912,7 +5923,8 @@ def page_matching(request: Request):
                     "merchant": lambda q: q.transaction.merchant.lower(),
                     "date": lambda q: _parse_date_sort_key(q.transaction.date),
                     "amount": lambda q: _safe_amount_float(q.transaction.amount),
-                    "match": lambda q: q.transaction.match_confidence,
+                    "match": lambda q: q.review_score / 100 if q.review_score is not None
+                    else q.transaction.match_confidence,
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "receipt": lambda q: ((q.receipt.vendor or q.receipt.filename) if q.receipt else "").lower(),
                 }
@@ -6317,10 +6329,7 @@ def page_matching(request: Request):
                             if t.currency and t.currency != "USD":
                                 ui.label(t.currency).classes("text-xs text-slate-400")
 
-                        if item.alternatives and not item.receipt:
-                            ui.html('<span class="confidence-badge badge-medium">Possible receipts</span>')
-                        else:
-                            ui.html(_badge_html(t.match_status, t.match_confidence))
+                        ui.html(_matching_badge_html(item))
 
                         with ui.element("div").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
@@ -6473,7 +6482,7 @@ def page_matching(request: Request):
                             ui.label(f"({t.currency} {t.amount})").classes("text-sm text-slate-500")
                         ui.label(t.date).classes("text-sm text-slate-500")
                     with ui.row().classes("items-center gap-2 mt-3"):
-                        ui.html(_badge_html(t.match_status, t.match_confidence))
+                        ui.html(_matching_badge_html(item))
                         approval_status = ui.label().classes("text-xs font-semibold").props(
                             'role=status aria-live=polite'
                         )
@@ -6586,7 +6595,10 @@ def page_matching(request: Request):
                         def _on_picked():
                             _refresh_queue()
                             _render_all()
-                        _open_manual_pick_dialog(lid, all_receipts, _on_picked, alternatives=item.alternatives)
+                        _open_manual_pick_dialog(
+                            lid, all_receipts, _on_picked,
+                            alternatives=item.alternatives, review_scores=t.review_receipt_scores,
+                        )
 
                     async def _rescan_single(lid=lid):
                         await _rescan_matches([lid], "match this transaction")
@@ -6733,6 +6745,7 @@ def page_matching(request: Request):
 
 def _open_manual_pick_dialog(
     line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
+    review_scores: dict[str, int] | None = None,
 ):
     suggested_paths = {receipt.source_file for receipt in alternatives or []}
     ordered = list(alternatives or []) + [receipt for receipt in receipts if receipt.source_file not in suggested_paths]
@@ -6760,7 +6773,10 @@ def _open_manual_pick_dialog(
                         ),
                     ):
                         if r.source_file in suggested_paths:
-                            ui.label("Possible match").classes("text-xs font-semibold text-amber-700")
+                            score = (review_scores or {}).get(r.source_file)
+                            ui.label(f"{score}% review score" if score is not None else "Possible match").classes(
+                                "text-xs font-semibold text-amber-700"
+                            )
                         if r.is_image and Path(r.source_file).is_file():
                             ui.image(_img_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"

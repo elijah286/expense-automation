@@ -158,6 +158,34 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(load_approved_matches(self.data_dir), {})
 
+    async def test_review_score_updates_the_row_without_attaching_a_receipt(self):
+        path = str(self.receipt_path)
+        review = {
+            "best_receipt": None, "confidence": 0.0, "reason": "Review needed: merchant unverified.",
+            "review_receipts": [path], "review_receipt_scores": {path: 91},
+        }
+        save_receipt_line_matches(self.data_dir, {"one": review})
+        self.timers.reset_mock()
+        self.build_page()
+
+        def badges():
+            return " ".join(e.content for e in self.client.elements.values() if isinstance(e, ui.html))
+
+        self.assertIn("91% Review", badges())
+        self.assertNotIn("Possible receipts</span>", badges())
+        self.assertFalse(self.button("Accept All High (0)").visible)
+        review["review_receipt_scores"][path] = 0
+        save_receipt_line_matches(self.data_dir, {"one": review})
+        self.poll()
+        self.assertIn("0% Review", badges())
+
+        self.click(self.button("Review 1 possible receipt"))
+        await asyncio.sleep(0)
+        labels = {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
+        self.assertIn("0% review score", labels)
+        self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
+        self.assertEqual(load_approved_matches(self.data_dir), {})
+
     async def test_displays_model_category_and_city_without_a_category_picker(self):
         atomic_write_json(self.service._settings_path(), {
             "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,

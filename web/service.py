@@ -120,6 +120,7 @@ class TransactionRow:
     report_id: str = ""
     report_name: str = ""
     review_receipts: tuple[str, ...] = ()
+    review_receipt_scores: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -149,6 +150,11 @@ class MatchReviewItem:
     transaction: TransactionRow
     receipt: ReceiptDoc | None = None
     alternatives: list[ReceiptDoc] = field(default_factory=list)
+
+    @property
+    def review_score(self) -> int | None:
+        scores = self.transaction.review_receipt_scores
+        return max((scores[doc.source_file] for doc in self.alternatives if doc.source_file in scores), default=None)
 
 
 @dataclass
@@ -243,6 +249,7 @@ def _record_receipt_review(matches: dict[str, dict[str, Any]], line_id: str, row
     current = matches.get(line_id, {})
     if current.get("best_receipt") or current.get("reason") == "Rejected by user.":
         return
+    current.pop("review_receipt_scores", None)
     paths = row.get("review_receipts")
     if paths:
         matches[line_id] = {
@@ -333,7 +340,7 @@ def _history_receipt_overlap_count(lines: list[dict[str, Any]], history: list[di
     return sum(active[key] == archived[key] == 1 for key in with_receipts)
 
 
-def _local_fallback_receipts(
+def _fallback_receipts(
     analyses: list[dict[str, Any]], matches: dict[str, dict[str, Any]], line_id: str,
 ) -> list[dict[str, Any]]:
     taken = {
@@ -395,7 +402,13 @@ class ExpenseService:
 
             rid = grouped_map.get(lid, "")
             rname = report_groups.get(rid, "") if rid else ""
-            candidates = m.get("review_receipts")
+            raw_candidates = m.get("review_receipts")
+            candidates = tuple(p for p in raw_candidates if isinstance(p, str)) if isinstance(raw_candidates, list) else ()
+            raw_scores = m.get("review_receipt_scores")
+            scores = {
+                p: score for p in candidates
+                if type(score := raw_scores.get(p)) is int and 0 <= score <= 100
+            } if isinstance(raw_scores, dict) and not best else {}
 
             rows.append(TransactionRow(
                 line_id=lid,
@@ -413,7 +426,8 @@ class ExpenseService:
                 approved=lid in approved,
                 report_id=rid,
                 report_name=rname,
-                review_receipts=tuple(p for p in candidates if isinstance(p, str)) if isinstance(candidates, list) else (),
+                review_receipts=candidates,
+                review_receipt_scores=scores,
             ))
         return rows
 
@@ -1590,10 +1604,7 @@ class ExpenseService:
                     app_dir=self.app_dir,
                     cancel_check=activity_log.is_cancel_requested,
                     line=line,
-                    analyses=(
-                        _local_fallback_receipts(available_analyses, matches, lid)
-                        if ai.mode == "local" else available_analyses
-                    ),
+                    analyses=_fallback_receipts(available_analyses, matches, lid),
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=_on_model_request,
@@ -1799,10 +1810,7 @@ class ExpenseService:
                     result = match_one_expense_line_to_receipts(
                         ai=ai, app_dir=self.app_dir, cancel_check=activity_log.is_cancel_requested,
                         line=line, transactions=lines, merchant_aliases=aliases,
-                        analyses=(
-                            _local_fallback_receipts(available_analyses, matches, lid)
-                            if ai.mode == "local" else available_analyses
-                        ),
+                        analyses=_fallback_receipts(available_analyses, matches, lid),
                         on_status=on_status or (lambda msg: activity_log.emit("llm", msg)),
                         local_rereads=local_rereads,
                         printed_headers=printed_headers,
@@ -1896,7 +1904,7 @@ class ExpenseService:
                 result = match_one_expense_line_to_receipts(
                     ai=ai,
                     line=line,
-                    analyses=available_analyses,
+                    analyses=_fallback_receipts(available_analyses, matches, lid),
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=log,
