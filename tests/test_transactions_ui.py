@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -176,8 +177,9 @@ class TransactionsBrowserTests(unittest.TestCase):
             def checkbox(merchant):
                 return _transaction_row(page, merchant).get_by_role("checkbox")
 
-            page.get_by_text("Merchant", exact=True).click()
-            expect(page.get_by_text("Merchant ▲", exact=True)).to_be_visible()
+            table = page.get_by_role("region", name="Transactions table")
+            table.get_by_text("Merchant", exact=True).click()
+            expect(table.get_by_text("Merchant ▲", exact=True)).to_be_visible()
             checkbox("Alpha Cafe").click()
             checkbox("Echo Trip").click()
             checkbox("Bravo Trip").press("Space")
@@ -210,6 +212,29 @@ class TransactionsBrowserTests(unittest.TestCase):
             expect(page.get_by_text("6 selected", exact=True)).to_have_count(0)
             expect(checkbox("Bravo Trip")).not_to_be_checked()
 
+    def test_column_changes_preserve_selection_and_survive_sorting(self):
+        with self._transactions_page() as page:
+            table = page.get_by_role("region", name="Transactions table")
+            chosen = _transaction_row(page, "Delta Trip").get_by_role("checkbox")
+            chosen.click()
+            page.get_by_role("button", name="Columns for Transactions").click()
+            page.get_by_role("checkbox", name="Report", exact=True).uncheck()
+            expect(table.get_by_text("Report", exact=True)).to_be_hidden()
+            expect(table.get_by_role("combobox")).to_have_count(0)
+            page.keyboard.press("Escape")
+            expect(chosen).to_be_checked()
+
+            grip = table.get_by_role("separator", name="Resize Merchant column")
+            header = table.locator('.ea-column-head [data-ea-column="merchant"]')
+            width = round(header.bounding_box()["width"]) + 16
+            grip.press("ArrowRight")
+            expect(grip).to_have_attribute("aria-valuenow", str(width))
+            table.get_by_text("Merchant", exact=True).click()
+            expect(table.get_by_text("Merchant ▲", exact=True)).to_be_visible()
+            expect(grip).to_have_attribute("aria-valuenow", str(width))
+            expect(chosen).to_be_checked()
+            expect(table.get_by_text("Report", exact=True)).to_be_hidden()
+
     def test_new_report_and_assignment_counts_appear_in_header_without_reload(self):
         with self._transactions_page() as page:
             search = page.get_by_placeholder("Search transactions…")
@@ -241,3 +266,11 @@ class TransactionsBrowserTests(unittest.TestCase):
             expect(header.get_by_text("Q4 (2 items)", exact=True)).to_be_visible()
             header.get_by_role("combobox").click()
             expect(page.get_by_role("option", name="Uncategorized (4 items)", exact=True)).to_be_visible()
+
+            page.goto("/submit")
+            page.get_by_role("button", name="Columns for Items needing attention").click()
+            page.get_by_role("checkbox", name="Issue", exact=True).uncheck()
+            expect(page.get_by_role("cell", name="No receipt matched")).to_have_count(0)
+            page.keyboard.press("Escape")
+            page.get_by_role("cell", name="Bravo Trip", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/matching\?.*line=1"))

@@ -38,6 +38,7 @@ from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, image_thumb
 from web import startup
 from web.env_paths import user_data_dir
 from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
+from web.table_columns import TABLE_COLUMNS_HEAD, Column, table_columns
 
 
 def _prefs_path() -> Path:
@@ -1494,8 +1495,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .data-table-scroll { width: 100%; min-width: 0; overflow-x: auto; }
 .receipt-grid {
     display: grid;
-    grid-template-columns: 28px 64px 70px minmax(128px, 4fr) minmax(96px, 1fr)
-        repeat(3, minmax(100px, 1fr)) minmax(66px, .65fr) minmax(110px, 1fr) 36px;
+    grid-template-columns: var(--ea-column-tracks, var(--ea-default-column-tracks));
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
@@ -1518,7 +1518,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .table-selection-toolbar .q-btn { min-height: 32px; }
 .table-selection-toolbar .selection-destructive { color: var(--badge-low-color); }
 .receipt-list-header,
-.receipt-list-rows { min-width: 901px; }
+.receipt-list-rows { min-width: var(--ea-column-min-width, var(--ea-default-column-min-width)); }
 .receipt-list-header {
     padding: 8px 0;
     font-size: 0.7rem;
@@ -1639,10 +1639,8 @@ html.ea-dark .receipt-translation-toggle { color: #93c5fd; }
 
 .match-grid {
     display: grid;
-    grid-template-columns: 28px 24px minmax(112px, 1.5fr) minmax(92px, .8fr)
-        minmax(80px, .8fr) minmax(102px, 1fr) minmax(88px, 1fr)
-        minmax(148px, 2fr) minmax(152px, 1.5fr) 32px;
-    min-width: 882px;
+    grid-template-columns: var(--ea-column-tracks, var(--ea-default-column-tracks));
+    min-width: var(--ea-column-min-width, var(--ea-default-column-min-width));
     padding-inline: 12px;
     align-items: center;
 }
@@ -1951,6 +1949,12 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 
 .txn-checkbox { cursor: pointer; width: 18px; height: 18px; accent-color: #3b82f6; }
 
+.txn-grid {
+    display: grid;
+    grid-template-columns: var(--ea-column-tracks, var(--ea-default-column-tracks));
+    min-width: var(--ea-column-min-width, var(--ea-default-column-min-width));
+}
+.txn-grid.ea-column-head .sortable-header { padding-inline-end: 10px; overflow-wrap: anywhere; }
 .data-table .txn-row-selected td { background: var(--bg-row-selected) !important; }
 
 .report-inline-select .q-field__control { min-height: 28px !important; padding: 0 6px !important; }
@@ -3020,6 +3024,7 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
     ui.add_head_html(_DARK_MODE_JS)
     ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
+    ui.add_head_html(TABLE_COLUMNS_HEAD)
     ui.add_head_html(_GOOGLE_FONTS_HTML)
     ui.add_head_html(_receipt_import_html(report_id))
     ui.add_body_html(f'<div class="ea-view-loading" role="status">Opening {escape(active)}...</div>')
@@ -3076,7 +3081,7 @@ _DETAIL_RAIL_JS = """
             window.scrollTo(0, listScroll);
             listScroll = undefined;
             if (!open && (document.activeElement === document.body || rail.contains(document.activeElement))) {
-                workspace.querySelector(".data-table-scroll")?.focus({preventScroll: true});
+                workspace.querySelector(".page-container .data-table-scroll")?.focus({preventScroll: true});
             }
         }
         updateWidth();
@@ -3904,6 +3909,14 @@ _RECEIPT_LIST_PREVIEWS_JS = """
 """
 
 
+_DOCUMENT_COLUMNS = (
+    Column("select", width=28), Column("preview", "Preview", 64), Column("scanned", "Scanned", 70),
+    Column("vendor", "Vendor / File", 128, 4), Column("amount", "Amount", 96, 1),
+    Column("date", "Date", 100, 1), Column("added", "Added", 100, 1), Column("taken", "Taken", 100, 1),
+    Column("parse", "Parse", 66, .65), Column("status", "Status", 110, 1), Column("remove", width=36),
+)
+
+
 @ui.page("/documents")
 async def page_documents(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
@@ -4382,7 +4395,7 @@ async def page_documents(request: Request):
             search_container.set_visibility(bool(total_count))
             empty_receipts.set_visibility(not total_count)
             summary_slot.set_visibility(bool(total_count))
-            table_container.set_visibility(bool(total_count))
+            column_layout.set_visibility(bool(total_count))
 
             query = state["search"].strip().lower()
             if query:
@@ -4606,7 +4619,17 @@ async def page_documents(request: Request):
                         ui.label("Receipt Details").classes(
                             "text-xs font-semibold text-slate-400 tracking-wider mb-2"
                         )
-                        with ui.element("table").classes("doc-detail-table"):
+                        with (
+                            table_columns("receipt-details", "Receipt details", (
+                                Column("field", "Field"), Column("value", "Value"),
+                            )),
+                            ui.element("div").classes("data-table-scroll"),
+                            ui.element("table").classes("doc-detail-table"),
+                        ):
+                            with ui.element("thead"), ui.element("tr"):
+                                for label in ("Field", "Value"):
+                                    with ui.element("th"):
+                                        ui.label(label)
                             with ui.element("tbody"):
                                 if city:
                                     _detail_row("Store location", city)
@@ -4637,8 +4660,18 @@ async def page_documents(request: Request):
                             ui.label("Itemized Expenses").classes(
                                 "text-xs font-semibold text-slate-400 tracking-wider mb-2"
                             )
-                            with ui.element("table").classes("doc-detail-table"):
-                                is_foreign_items = currency and currency.upper() != "USD"
+                            is_foreign_items = bool(currency and currency.upper() != "USD")
+                            item_columns = (Column("description", "Description"), Column("amount", "Amount"))
+                            if is_foreign_items:
+                                item_columns += (Column("usd", "USD"),)
+                            with (
+                                table_columns(
+                                    "receipt-items-converted" if is_foreign_items else "receipt-items",
+                                    "Itemized expenses", item_columns,
+                                ),
+                                ui.element("div").classes("data-table-scroll"),
+                                ui.element("table").classes("doc-detail-table"),
+                            ):
                                 with ui.element("thead"):
                                     with ui.element("tr"):
                                         with ui.element("th"):
@@ -4880,6 +4913,8 @@ async def page_documents(request: Request):
                         "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
                     )
             summary_slot = ui.element("div")
+            column_layout = table_columns("documents", "Receipts", _DOCUMENT_COLUMNS, grid_inset=3)
+        with column_layout:
             selection_toolbar, selection_count, selection_actions = _table_selection_toolbar(
                 "Document selection", _clear_selection,
             )
@@ -4897,16 +4932,13 @@ async def page_documents(request: Request):
                 'tabindex=0 role=region aria-label="Receipts table"'
             ) as table_container:
                 sort_labels: dict[str, tuple[str, ui.label]] = {}
-                with ui.element("div").classes("receipt-grid receipt-list-header") as table_header:
+                with ui.element("div").classes("receipt-grid receipt-list-header ea-column-head") as table_header:
                     select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
                         'dense size=xs aria-label="Select all receipts"'
                     )
-                    ui.element("div")
-                    for col, label in [
-                        ("scanned", "Scanned"), ("vendor", "Vendor / File"), ("amount", "Amount"),
-                        ("date", "Date"), ("added", "Added"), ("taken", "Taken"), ("parse", "Parse"), ("status", "Status"),
-                    ]:
-                        element = ui.label(label).classes(
+                    ui.element("div").props("data-ea-column=preview")
+                    for col, label, *_ in _DOCUMENT_COLUMNS[2:-1]:
+                        element = ui.label(label).props(f"data-ea-column={col}").classes(
                             f"sortable-header receipt-{col}"
                         ).on("click", lambda _, c=col: _doc_toggle_sort(c))
                         sort_labels[col] = label, element
@@ -5060,7 +5092,7 @@ def _receipt_row(
             if r.scannable:
                 ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
-        _receipt_thumbnail(r).on("click", on_row_click, ["shiftKey"])
+        _receipt_thumbnail(r).props("data-ea-column=preview").on("click", on_row_click, ["shiftKey"])
         ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on(
             "click", on_row_click, ["shiftKey"], js_handler=_SCANNED_TEXT_CLICK if r.vendor_english else None,
         )
@@ -5112,17 +5144,18 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         )
     vendor_text = _scanned_text_html(vendor, r.vendor_english)
     return (
-        f'<div class="receipt-scanned">{scanned}</div>'
-        '<div class="receipt-vendor">'
+        f'<div class="receipt-scanned" data-ea-column="scanned">{scanned}</div>'
+        '<div class="receipt-vendor" data-ea-column="vendor">'
         f'<div class="font-semibold text-sm {vendor_cls}">{vendor_text}</div>'
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
-        f'<div class="text-sm">{amount}</div>'
-        f'<div class="text-sm text-slate-600">{date_label}</div>'
-        f'<div class="receipt-added text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
-        '<div class="receipt-taken text-sm text-slate-500" title="Photo capture date">'
+        f'<div class="text-sm" data-ea-column="amount">{amount}</div>'
+        f'<div class="text-sm text-slate-600" data-ea-column="date">{date_label}</div>'
+        f'<div class="receipt-added text-sm text-slate-500" data-ea-column="added">'
+        f'{escape(r.date_added) or "&mdash;"}</div>'
+        '<div class="receipt-taken text-sm text-slate-500" title="Photo capture date" data-ea-column="taken">'
         f'{escape(r.photo_taken_date) or "&mdash;"}</div>'
-        f'<div>{parse}</div>'
-        f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
+        f'<div data-ea-column="parse">{parse}</div>'
+        f'<div class="receipt-status" data-ea-column="status"><span class="receipt-status-badge" style="{colors}">'
         f'<span class="material-icons" aria-hidden="true">{icon}</span>{status}</span></div>'
     )
 
@@ -5550,6 +5583,13 @@ _SCRAPE_WINDOW_BOUNDS_JS = """() => {
 }"""
 
 
+_TRANSACTION_COLUMNS = (
+    Column("select", width=40), Column("merchant", "Merchant", 128, 2), Column("date", "Date", 100),
+    Column("amount", "Amount", 120), Column("match", "Match", 120), Column("report", "Report", 160),
+    Column("type", "Type", 100), Column("approved", "Approved", 40),
+)
+
+
 @ui.page("/transactions")
 def page_transactions(request: Request):
     report_filter_id = (request.query_params.get("report") or "").strip()
@@ -5731,7 +5771,8 @@ def page_transactions(request: Request):
             _render_table()
 
         search_container = ui.element("div")
-        table_container = ui.element("div")
+        with table_columns("transactions", "Transactions", _TRANSACTION_COLUMNS, grid_inset=40):
+            table_container = ui.element("div")
 
         def _refresh_all():
             nonlocal all_txns, groups
@@ -5929,11 +5970,12 @@ def page_transactions(request: Request):
                     report_select_options[g.id] = g.name
                 report_select_options["__new__"] = "+ New Report"
 
-                with ui.element("div").style(
-                    "background:var(--bg-card);border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08);overflow:hidden"
+                with ui.element("div").classes("data-table-scroll").props(
+                    'tabindex=0 role=region aria-label="Transactions table"'
+                ).style(
+                    "background:var(--bg-card);border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08)"
                 ):
-                    with ui.element("div").style(
-                        "display:grid;grid-template-columns:40px 2fr 100px 120px 120px 160px 100px 40px;"
+                    with ui.element("div").classes("txn-grid ea-column-head").style(
                         "gap:0;padding:12px 20px;background:var(--bg-surface);border-bottom:1px solid var(--border-default);"
                         "font-size:0.75rem;font-weight:600;text-transform:uppercase;"
                         "letter-spacing:0.05em;color:var(--text-muted);"
@@ -5943,20 +5985,18 @@ def page_transactions(request: Request):
                         ).style("margin:0;padding:0")
                         select_all.on("update:model-value", lambda e: _toggle_select_all(visible, e.args), [None])
                         sc, sa = state["sort_col"], state["sort_asc"]
-                        for col_key, col_label in [
-                            ("merchant", "Merchant"), ("date", "Date"), ("amount", "Amount"),
-                            ("match", "Match"), ("report", "Report"), ("type", "Type"),
-                        ]:
-                            ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}").classes(
-                                "sortable-header"
-                            ).on("click", lambda _, c=col_key: _txn_toggle_sort(c))
-                        ui.label("")
+                        for col_key, col_label, *_ in _TRANSACTION_COLUMNS[1:-1]:
+                            ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}").props(
+                                f"data-ea-column={col_key}"
+                            ).classes("sortable-header").on(
+                                "click", lambda _, c=col_key: _txn_toggle_sort(c),
+                            )
+                        ui.element("div").props("data-ea-column=approved")
 
                     for t in visible:
                         is_sel = t.line_id in state["selected"]
                         bg = "background:var(--bg-row-selected);" if is_sel else ""
-                        with ui.element("div").style(
-                            f"display:grid;grid-template-columns:40px 2fr 100px 120px 120px 160px 100px 40px;"
+                        with ui.element("div").classes("txn-grid").style(
                             f"gap:0;padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
                             f"align-items:center;font-size:0.875rem;color:var(--text-secondary);"
                             f"transition:background 0.1s;{bg}"
@@ -5969,33 +6009,35 @@ def page_transactions(request: Request):
                                 lambda e, lid=t.line_id: _toggle_select(e, lid),
                                 js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
                             )
-                            with ui.element("div"):
+                            with ui.element("div").props("data-ea-column=merchant"):
                                 ui.label(t.merchant).classes("font-semibold text-slate-800 text-sm").style(
                                     "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
                                 )
-                            ui.label(t.date).classes("text-sm text-slate-600")
-                            with ui.element("div").style("font-variant-numeric:tabular-nums"):
+                            ui.label(t.date).props("data-ea-column=date").classes("text-sm text-slate-600")
+                            with ui.element("div").props("data-ea-column=amount").style(
+                                "font-variant-numeric:tabular-nums"
+                            ):
                                 ui.label(t.amount).classes("text-sm font-medium")
                                 if t.currency and t.currency != "USD":
                                     ui.label(t.currency).classes("text-xs text-slate-400")
-                            ui.html(_matching_badge_html(t))
-                            with ui.element("div"):
+                            ui.html(_matching_badge_html(t)).props("data-ea-column=match")
+                            with ui.element("div").props("data-ea-column=report"):
                                 current_val = t.report_id if t.report_id else "__unassigned__"
                                 ui.select(
                                     options=report_select_options,
                                     value=current_val,
                                     on_change=lambda e, lid=t.line_id: _change_report_inline(lid, e.value),
                                 ).props("dense borderless").style(
-                                    "min-width:130px;font-size:0.8rem"
+                                    "width:100%;font-size:0.8rem"
                                 ).classes("report-inline-select")
-                            with ui.element("div"):
+                            with ui.element("div").props("data-ea-column=type"):
                                 if t.expense_type:
                                     ui.label(t.expense_type).classes("text-xs text-slate-600").style(
                                         "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
                                     )
                                 else:
                                     ui.label("—").classes("text-xs text-slate-300")
-                            with ui.element("div"):
+                            with ui.element("div").props("data-ea-column=approved"):
                                 if t.approved:
                                     ui.icon("verified").classes("text-green-600 text-base")
 
@@ -6212,6 +6254,14 @@ def _esc(s: str) -> str:
 # ---------------------------------------------------------------------------
 # Matching — master-detail table layout
 # ---------------------------------------------------------------------------
+
+_MATCH_COLUMNS = (
+    Column("select", width=28), Column("activity", width=24), Column("merchant", "Merchant", 112, 1.5),
+    Column("date", "Date", 92, .8), Column("amount", "Amount", 80, .8), Column("match", "Match", 102, 1),
+    Column("type", "Type", 88, 1), Column("description", "Description", 148, 2),
+    Column("receipt", "Receipt", 152, 1.5), Column("missing", "Receipt missing", 32),
+)
+
 
 @ui.page("/matching")
 def page_matching(request: Request):
@@ -6439,10 +6489,11 @@ def page_matching(request: Request):
         # --- Filter chips ---
         filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
 
-        selection_slot = ui.element("div").classes("w-full table-selection-slot")
-        layout_container = ui.element("div").classes("data-table-scroll").props(
-            'tabindex=0 role=region aria-label="Matches table"'
-        )
+        with table_columns("matching", "Matches", _MATCH_COLUMNS, grid_inset=24):
+            selection_slot = ui.element("div").classes("w-full table-selection-slot")
+            layout_container = ui.element("div").classes("data-table-scroll").props(
+                'tabindex=0 role=region aria-label="Matches table"'
+            )
 
         def _filtered_queue():
             f = state["filter"]
@@ -6734,7 +6785,7 @@ def page_matching(request: Request):
                     ui.label(count_text).classes("text-sm font-semibold text-slate-600")
 
                 sc, sa = state["sort_col"], state["sort_asc"]
-                with ui.element("div").classes("match-grid").style(
+                with ui.element("div").classes("match-grid ea-column-head").style(
                     "padding-block:8px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
                     "letter-spacing:0.06em;color:var(--text-muted);"
                     "background:var(--bg-surface);border-bottom:2px solid var(--border-default);border-radius:8px 8px 0 0;"
@@ -6758,22 +6809,20 @@ def page_matching(request: Request):
                     ).style("margin:0;padding:0;min-height:0")
 
                     ui.element("div")  # status dot column
-                    for col_key, col_label in [
-                        ("merchant", "Merchant"), ("date", "Date"), ("amount", "Amount"),
-                        ("match", "Match"), ("type", "Type"), ("description", "Description"), ("receipt", "Receipt"),
-                    ]:
+                    for col_key, col_label, *_ in _MATCH_COLUMNS[2:-1]:
                         is_active = sc == col_key
                         lbl = ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}")
-                        lbl.classes("sortable-header")
+                        lbl.classes("sortable-header").props(f"data-ea-column={col_key}")
                         lbl.style(
                             "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;"
                             "user-select:none;"
                             + ("color:#3b82f6;background:var(--bg-row-selected);" if is_active else "")
                         )
                         lbl.on("click", lambda _, c=col_key: _match_toggle_sort(c))
-                    ui.icon("do_not_disturb").style(
-                        "font-size:0.85rem;color:#94a3b8"
-                    ).tooltip("Receipt Missing")
+                    with ui.element("div").props("data-ea-column=missing").classes("flex items-center"):
+                        ui.icon("do_not_disturb").style(
+                            "font-size:0.85rem;color:#94a3b8"
+                        ).tooltip("Receipt Missing")
 
                 for item in items:
                     t = item.transaction
@@ -6819,25 +6868,25 @@ def page_matching(request: Request):
                             )
                         )
 
-                        with ui.element("div").style(
+                        with ui.element("div").props("data-ea-column=merchant").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis"
                         ):
                             merchant_lbl = ui.label(t.merchant).classes("font-semibold text-slate-800 text-sm")
                             if t.translated_merchant_name:
                                 merchant_lbl.tooltip(t.translated_merchant_name)
 
-                        ui.label(t.date).classes("text-slate-500 text-sm")
+                        ui.label(t.date).props("data-ea-column=date").classes("text-slate-500 text-sm")
 
-                        with ui.element("div"):
+                        with ui.element("div").props("data-ea-column=amount"):
                             ui.label(t.amount).classes("text-sm font-medium").style(
                                 "font-variant-numeric:tabular-nums"
                             )
                             if t.currency and t.currency != "USD":
                                 ui.label(t.currency).classes("text-xs text-slate-400")
 
-                        ui.html(_matching_badge_html(t))
+                        ui.html(_matching_badge_html(t)).props("data-ea-column=match")
 
-                        with ui.element("div").style(
+                        with ui.element("div").props("data-ea-column=type").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
                             "color:var(--text-muted);font-size:0.75rem"
                         ):
@@ -6847,11 +6896,13 @@ def page_matching(request: Request):
 
                         description = ui.label(t.rich_description or "\u2014").classes(
                             "min-w-0 truncate px-1.5 text-xs"
-                        ).classes("text-slate-500" if t.rich_description else "text-slate-300")
+                        ).classes("text-slate-500" if t.rich_description else "text-slate-300").props(
+                            "data-ea-column=description"
+                        )
                         if t.rich_description:
                             description.tooltip(t.rich_description)
 
-                        with ui.element("div").classes("match-receipt-cell"):
+                        with ui.element("div").classes("match-receipt-cell").props("data-ea-column=receipt"):
                             if item.receipt:
                                 _receipt_thumbnail(item.receipt)
                                 ui.html(_receipt_scan_status_html(item.receipt.analyzed, path=item.receipt.source_file))
@@ -6865,7 +6916,7 @@ def page_matching(request: Request):
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
 
-                        with ui.element("div").style("text-align:center"):
+                        with ui.element("div").props("data-ea-column=missing").style("text-align:center"):
                             if t.receipt_missing:
                                 ui.icon("do_not_disturb").style(
                                     "font-size:1rem;color:#d97706"
@@ -7423,12 +7474,20 @@ def page_submit(request: Request):
                     ui.label("Items Needing Attention").classes(
                         "text-sm font-semibold text-slate-700 mt-4 mb-2"
                     )
-                    with ui.element("table").classes("data-table"):
+                    attention_columns = (
+                        Column("merchant", "Merchant"), Column("date", "Date"),
+                        Column("amount", "Amount"), Column("issue", "Issue"),
+                    )
+                    with (
+                        table_columns("submit-attention", "Items needing attention", attention_columns),
+                        ui.element("div").classes("data-table-scroll"),
+                        ui.element("table").classes("data-table"),
+                    ):
                         with ui.element("thead"):
                             with ui.element("tr"):
-                                for col in ["Merchant", "Date", "Amount", "Issue"]:
+                                for col in attention_columns:
                                     with ui.element("th"):
-                                        ui.label(col)
+                                        ui.label(col.label)
                         with ui.element("tbody"):
                             for item in r.attention_items:
                                 _curr = item.currency if item.currency and item.currency != "USD" else ""

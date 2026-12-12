@@ -327,6 +327,76 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         for name, expected, actual in zip(names, header_x, row_x, strict=True):
                             self.assertAlmostEqual(expected, actual, delta=1, msg=f"{name} is misaligned")
 
+    def test_receipt_columns_stay_aligned_and_persist_independently_of_matching(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            table = page.get_by_role("region", name="Receipts table")
+            header = table.locator('.receipt-list-header [data-ea-column="amount"]')
+            cell = table.locator('.receipt-card [data-ea-column="amount"]').first
+            preview = table.locator(".receipt-card .receipt-thumbnail").first
+            control = page.get_by_role("button", name="Columns for Receipts")
+            control.click()
+            page.get_by_role("checkbox", name="Preview", exact=True).uncheck()
+            expect(preview).to_be_hidden()
+            page.keyboard.press("Escape")
+            expect(control).to_be_focused()
+
+            grip = table.get_by_role("separator", name="Resize Amount column")
+            grip.scroll_into_view_if_needed()
+            start = header.bounding_box()["width"]
+            bounds = grip.bounding_box()
+            x, y = bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 86, y, steps=4)
+            page.mouse.up()
+            width = round(start) + 86
+            expect(grip).to_have_attribute("aria-valuenow", str(width))
+            expect(header).to_have_text("Amount")
+
+            page.reload()
+            expect(preview).to_be_hidden()
+            expect(grip).to_have_attribute("aria-valuenow", str(width))
+            page.set_viewport_size({"width": 640, "height": 800})
+            header_x, cell_x, cell_width = page.evaluate("""([header, cell]) => {
+                const target = cell.getBoundingClientRect();
+                return [header.getBoundingClientRect().x, target.x, target.width];
+            }""", [header.element_handle(), cell.element_handle()])
+            self.assertAlmostEqual(header_x, cell_x, delta=1)
+            self.assertAlmostEqual(cell_width, width, delta=1)
+            control.click()
+            page.get_by_role("button", name="Reset columns").click()
+            expect(preview).to_be_visible()
+            self.assertNotAlmostEqual(header.bounding_box()["width"], width, delta=1)
+
+            page.set_viewport_size({"width": 1440, "height": 1000})
+            page.goto("/matching")
+            matches = page.get_by_role("region", name="Matches table")
+            description = matches.get_by_text("Dinner with 3 entrees and two sides in Munich", exact=True)
+            page.get_by_role("button", name="Columns for Matches").click()
+            page.get_by_role("checkbox", name="Description", exact=True).uncheck()
+            page.get_by_role("checkbox", name="Amount", exact=True).uncheck()
+            expect(description).to_be_hidden()
+            page.get_by_placeholder("Search matches…").fill("Cafe card")
+            expect(matches.get_by_text("1 of 2 matches")).to_be_visible()
+            expect(description).to_be_hidden()
+            page.goto("/documents")
+            expect(preview).to_be_visible()
+            expect(header).to_be_visible()
+
+    def test_itemized_receipt_columns_can_be_changed_without_hiding_the_last_one(self):
+        with self._documents_page(count=2, include_translations=True) as page:
+            page.get_by_text("Tokyo Tea House & West Exit Branch", exact=True).click()
+            rail = page.get_by_role("complementary", name="Receipt preview")
+            item = rail.get_by_role("row").filter(has_text="Tip")
+            expect(item.get_by_text("USD 2.5", exact=True)).to_be_visible()
+            rail.get_by_role("button", name="Columns for Itemized expenses").click()
+            rail.get_by_role("checkbox", name="Amount", exact=True).uncheck()
+            expect(rail.get_by_role("checkbox", name="Description", exact=True)).to_be_disabled()
+            expect(item.get_by_text("USD 2.5", exact=True)).to_be_hidden()
+            expect(item.get_by_text("Tip", exact=True)).to_be_visible()
+            rail.get_by_role("button", name="Reset columns").click()
+            expect(item.get_by_text("USD 2.5", exact=True)).to_be_visible()
+
     def test_scanned_column_shows_scan_state_and_sorts_both_ways(self):
         with self._documents_page(count=2, include_unscanned=True) as page:
             rows = page.locator(".receipt-card")

@@ -11,6 +11,7 @@ from nicegui import ui
 
 from persistence.report_history import ReportHistoryStore
 from web.service import ReceiptDoc
+from web.table_columns import Column, table_columns
 
 
 _SEARCH_PROPS = (
@@ -19,11 +20,18 @@ _SEARCH_PROPS = (
 )
 
 
-def _columns(*names: tuple[str, str]) -> list[dict[str, Any]]:
-    return [
-        {"name": name, "label": label, "field": name, "align": "left", "sortable": True}
-        for name, label in names
-    ]
+def _history_table(
+    key: str, title: str, names: tuple[tuple[str, str], ...],
+    rows: list[dict[str, Any]], search: ui.input, *, pagination: int = 15,
+) -> ui.table:
+    columns = tuple(Column(name, label, 64 if label else 144) for name, label in names)
+    with table_columns(key, title, columns):
+        return ui.table(
+            columns=[
+                {"name": col.key, "label": col.label, "field": col.key, "align": "left", "sortable": True}
+                for col in columns
+            ], rows=rows, row_key="id", pagination=pagination,
+        ).classes("w-full").props(_SEARCH_PROPS).bind_filter_from(search, "value")
 
 
 def _action(table: ui.table, label: str, event: str, callback: Callable) -> None:
@@ -67,12 +75,12 @@ def history_screen(
                 "expenses": len(report["expenses"]), "receipts": len(report["receipts"]),
                 "search": json.dumps(report, ensure_ascii=False),
             } for report in reports]
-            table = ui.table(
-                columns=_columns(
+            table = _history_table(
+                "history-submissions", "Submissions", (
                     ("name", "Report"), ("submitted", "Submitted"),
                     ("expenses", "Expenses"), ("receipts", "Receipts"), ("actions", ""),
-                ), rows=rows, row_key="id", pagination=15,
-            ).classes("w-full").props(_SEARCH_PROPS).bind_filter_from(search, "value")
+                ), rows, search,
+            )
             _action(table, "Open report", "open_report",
                     lambda rid: ui.navigate.to("/history?" + urlencode({"submission": rid})))
             return
@@ -163,13 +171,13 @@ def history_screen(
             "receipts": ", ".join(r["filename"] for r in expense_receipts(expense)),
             "search": json.dumps([expense, expense_receipts(expense)], ensure_ascii=False),
         } for expense in report["expenses"]]
-        expenses_table = ui.table(
-            columns=_columns(
+        expenses_table = _history_table(
+            "history-expenses", "Archived expenses", (
                 ("date", "Date"), ("kind", "Kind"), ("merchant", "Merchant"),
                 ("description", "Description"), ("amount", "Amount"), ("currency", "Currency"),
                 ("expense_type", "Expense type"), ("receipts", "Receipts"), ("actions", ""),
-            ), rows=expense_rows, row_key="id", pagination=15,
-        ).classes("w-full").props(_SEARCH_PROPS).bind_filter_from(search_expenses, "value")
+            ), expense_rows, search_expenses,
+        )
         _action(expenses_table, "View expense", "open_expense", open_expense)
 
         ui.label("Receipts").classes("text-lg font-semibold mt-6")
@@ -187,12 +195,12 @@ def history_screen(
                 "status": "Unavailable at recovery" if receipt["missing"] else "Archived",
                 "search": json.dumps(receipt, ensure_ascii=False),
             })
-        receipt_table = ui.table(
-            columns=_columns(
+        receipt_table = _history_table(
+            "history-receipts", "Archived receipts", (
                 ("filename", "Receipt"), ("vendor", "Vendor"), ("date", "Date"),
                 ("amount", "Amount"), ("currency", "Currency"), ("status", "Status"), ("actions", ""),
-            ), rows=receipt_rows, row_key="id", pagination=12,
-        ).classes("w-full").props(_SEARCH_PROPS).bind_filter_from(search_receipts, "value")
+            ), receipt_rows, search_receipts, pagination=12,
+        )
         _action(receipt_table, "Open receipt", "open_receipt", open_receipt)
         if report.get("submission_result"):
             with ui.expansion("Automation results").classes("w-full mt-4"):

@@ -352,8 +352,13 @@ in the current view, including when a search or report filter is active. Use
 the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
 **Matching** and **Transactions** put their bulk actions in the same place;
 the side panel is reserved for an individual preview.
-On narrow windows, scroll the receipt list sideways to see more columns; the
-headers and rows scroll together.
+
+Open **Columns** above any app table to show or hide data columns. Selection
+checkboxes and row action buttons stay available. Drag a header's right edge
+to resize its column, or focus the edge and use the Left and Right arrow keys.
+On narrow windows, scroll the table sideways. Layouts are saved separately for
+each table in the current browser or desktop window; **Reset columns** restores
+that table's defaults.
 
 The **Documents** and **Matching** side panels resize the table instead of covering
 it. Drag the divider to resize the panel, or focus it and use the Left and Right

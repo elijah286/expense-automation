@@ -121,6 +121,18 @@ class HistoryBrowserTests(unittest.TestCase):
                         page.get_by_label("Search submissions", exact=True).fill("Breakfast")
                         page.get_by_role("button", name="Open report", exact=True).click()
                         expect(page.get_by_text("Conference", exact=True)).to_be_visible()
+                        expenses = page.locator(".q-table__container").filter(
+                            has=page.get_by_role("button", name="View expense", exact=True),
+                        )
+                        page.get_by_role("button", name="Columns for Archived expenses").click()
+                        page.get_by_role("checkbox", name="Currency", exact=True).uncheck()
+                        expect(expenses.get_by_role("cell", name="USD", exact=True)).to_have_count(0)
+                        page.keyboard.press("Escape")
+                        amount_grip = expenses.get_by_role("separator", name="Resize Amount column")
+                        amount_header = amount_grip.locator("..")
+                        width = round(amount_header.bounding_box()["width"]) + 16
+                        amount_grip.press("ArrowRight")
+                        expect(amount_grip).to_have_attribute("aria-valuenow", str(width))
                         page.get_by_label("Search expenses", exact=True).fill("Meals")
                         expect(page.get_by_role("button", name="View expense", exact=True)).to_have_count(1)
                         expect(page.get_by_role("cell", name="Cafe Two", exact=True).first).to_be_visible()
@@ -154,6 +166,12 @@ class HistoryBrowserTests(unittest.TestCase):
                         (Path(temp) / "meal.pdf").unlink()
                         page.reload()
                         expect(page.get_by_text("Conference", exact=True)).to_be_visible()
+                        expect(amount_grip).to_have_attribute("aria-valuenow", str(width))
+                        expect(expenses.get_by_role("cell", name="USD", exact=True)).to_have_count(0)
+                        receipts = page.locator(".q-table__container").filter(
+                            has=page.get_by_role("button", name="Open receipt", exact=True),
+                        )
+                        expect(receipts.get_by_role("cell", name="USD", exact=True)).to_have_count(2)
                         self.assertEqual(page.request.get(base + image_url).status, 200)
                         self.assertEqual(page.request.get(base + pdf_url).status, 200)
                         page.get_by_label("Search receipts", exact=True).fill("not present")

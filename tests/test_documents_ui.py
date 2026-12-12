@@ -115,7 +115,7 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         receipt, = self.service.get_receipts()
         self.assertEqual(receipt.date, "")
         cells = documents._receipt_cells_html(receipt, scan_state="scanning")
-        self.assertIn('title="Photo capture date">2026-03-20</div>', cells)
+        self.assertRegex(cells, r'<div\b[^>]*\btitle="Photo capture date"[^>]*>2026-03-20</div>')
         self.assertIn('aria-label="Scanning"', cells)
 
     def test_receipt_without_confirmed_currency_shows_the_scanned_symbol(self):
