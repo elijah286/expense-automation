@@ -214,6 +214,8 @@ The launch screen shows what the app is doing, including update checks and first
 
 Use the theme switcher in the header to choose **Light**, **Dark**, or **System**. Your choice carries across views.
 
+When switching views, supported browsers keep the current view visible until the next is ready. If a switch takes longer or the browser does not support this, the app shows which view is opening instead.
+
 On macOS, if you previously enabled secure storage, the app asks before trying to read your saved Oracle sign-in or AI provider keys at launch. After you choose **Continue**, macOS may ask for your “login” Keychain password, which is usually your Mac sign-in password. Enter it only in the macOS dialog, never in Expense Automator. Choose **Not now** to continue without Keychain access, or use **Enable secure storage** in Settings when you're ready.
 
 **On first launch, fill in Settings** — enter your Oracle portal URL and approver display name. Under **Receipt processing**, keep **OpenAI (default)** or choose **Local model**, then click **Save Receipt AI Settings**. Each Settings card saves independently.

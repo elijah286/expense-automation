@@ -11,10 +11,11 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 from playwright.sync_api import expect, sync_playwright
 
 from expense_lines_cache import (
@@ -176,28 +177,36 @@ class DocumentImportBrowserTests(unittest.TestCase):
         expect(self.page).to_have_url(self.base + "/documents")
         self._expect_highlighted("uncategorized.png")
 
-    def _expect_navigation_theme(self, href, scheme):
-        body = self.page.locator("body")
-        theme_class = re.compile(rf"\bbody--{scheme}\b")
-        expect(body).to_have_class(theme_class)
-        background = body.evaluate("el => getComputedStyle(el).backgroundColor")
+    @contextmanager
+    def _hold_view_startup(self, href, *, from_sidebar=False):
         script = "**/nicegui.js"
         pending = []
         hold_script = pending.append
         self.page.route(script, hold_script)
         try:
             with self.page.expect_request(script):
-                self.page.locator(f'.q-drawer a[href="{href}"]').click(no_wait_after=True)
-                self.page.wait_for_url(self.base + href, wait_until="commit")
+                if from_sidebar:
+                    self.page.locator(f'.q-drawer a[href="{href}"]').click(no_wait_after=True)
+                    self.page.wait_for_url(self.base + href, wait_until="commit")
+                else:
+                    self.page.goto(self.base + href, wait_until="commit")
             expect(self.page.locator(".ea-header")).to_have_count(0)
-            expect(body).to_have_css("background-color", background)
-            root = self.page.locator("html")
-            expect(root).to_have_css("background-color", background)
-            expect(root).to_have_css("color-scheme", scheme)
+            yield
         finally:
             self.page.unroute(script, hold_script)
             for route in pending:
                 route.continue_()
+
+    def _expect_navigation_theme(self, href, scheme):
+        body = self.page.locator("body")
+        theme_class = re.compile(rf"\bbody--{scheme}\b")
+        expect(body).to_have_class(theme_class)
+        background = body.evaluate("el => getComputedStyle(el).backgroundColor")
+        with self._hold_view_startup(href, from_sidebar=True):
+            expect(body).to_have_css("background-color", background)
+            root = self.page.locator("html")
+            expect(root).to_have_css("background-color", background)
+            expect(root).to_have_css("color-scheme", scheme)
         expect(body).to_have_class(theme_class)
         expect(body).to_have_css("background-color", background)
 
@@ -214,6 +223,39 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.page.get_by_title("Switch theme").click()
         self.page.get_by_text("Light", exact=True).click()
         self._expect_navigation_theme("/history", "light")
+
+    def test_sidebar_switch_keeps_history_visible_until_documents_mounts(self):
+        self.page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+        self.page.goto(self.base + "/history")
+        title = self.page.locator(".page-container .section-title")
+        expect(title).to_have_text("History")
+        box = title.bounding_box()
+        self.assertIsNotNone(box)
+        cdp = self.page.context.new_cdp_session(self.page)
+        self.addCleanup(cdp.detach)
+
+        def capture_title_region():
+            image = cdp.send("Page.captureScreenshot", {"clip": {**box, "scale": 1}})
+            return Image.open(io.BytesIO(base64.b64decode(image["data"]))).convert("RGB")
+
+        before = capture_title_region()
+        with self._hold_view_startup("/documents", from_sidebar=True):
+            self.page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            during = capture_title_region()
+            self.assertIsNone(ImageChops.difference(before, during).getbbox(),
+                              "History disappeared before Documents was ready")
+
+        expect(self.page.get_by_role("button", name="Add Files", exact=True)).to_be_visible()
+        self.page.go_back()
+        expect(title).to_have_text("History")
+
+    def test_direct_open_shows_a_loading_status_until_the_view_mounts(self):
+        status = self.page.get_by_role("status").filter(has_text="Opening Documents")
+        with self._hold_view_startup("/documents"):
+            expect(status).to_be_visible()
+
+        expect(self.page.get_by_role("button", name="Add Files", exact=True)).to_be_visible()
+        expect(status).to_be_hidden()
 
     def test_dashboard_preserves_settings_handoff_then_links_to_oracle_import(self):
         self.setup_marker.unlink()

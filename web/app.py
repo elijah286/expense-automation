@@ -1211,6 +1211,31 @@ body {
     color: var(--text-primary);
 }
 
+@view-transition { navigation: auto; }
+::view-transition-group(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+}
+/* Keep the outgoing view still until the new shell mounts, then cut to it. */
+html:not(.ea-view-ready)::view-transition-old(root) {
+    animation: ea-hold-view 2s step-end;
+    z-index: 1;
+}
+@keyframes ea-hold-view { to { opacity: 0; } }
+
+.ea-view-loading {
+    position: fixed;
+    inset: 0 0 auto;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border-default);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 0.875rem;
+}
+.ea-view-ready .ea-view-loading { display: none; }
+
 .q-drawer--left { background: #ffffff !important; border-right: 1px solid #e2e8f0; }
 html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px solid rgba(255,255,255,0.07); }
 /* Left nav drawer: never reserve space for a horizontal scrollbar. Windows shows one
@@ -2916,7 +2941,9 @@ _DARK_MODE_JS = """<script>
     function init() {
         if (window.Quasar && window.Quasar.Dark) {
             applyTheme(getPref());
-            if (!bindUI() && attempts < 40) {
+            if (bindUI()) {
+                document.documentElement.classList.add('ea-view-ready');
+            } else if (attempts < 40) {
                 attempts++;
                 setTimeout(init, 100);
             }
@@ -2974,6 +3001,7 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
     ui.add_head_html(_GOOGLE_FONTS_HTML)
     ui.add_head_html(_receipt_import_html(report_id))
+    ui.add_body_html(f'<div class="ea-view-loading" role="status">Opening {escape(active)}...</div>')
     nav_drawer = shared_nav(active, report_id)
     _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
