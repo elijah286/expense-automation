@@ -216,6 +216,52 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertTrue(details["review_only"])
                 self.assertNotIn("2026-03-16", request)
 
+    def test_both_providers_rank_existing_scans_using_the_original_photo_date(self):
+        for ai in (LOCAL_AI, ReceiptAIConfig("gpt-4.1-mini", "test-key")):
+            with self.subTest(mode=ai.mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                late = root / "late.jpg"
+                near = root / "near.jpg"
+                for path, stamp, color in (
+                    (late, "2026:12:01 13:00:00", "blue"), (near, "2026:03:16 09:30:00", "white"),
+                ):
+                    exif = Image.Exif()
+                    exif[ExifTags.Base.DateTimeOriginal] = stamp
+                    Image.new("RGB", (24, 30), color).save(path, exif=exif)
+                scans = [
+                    {**RECEIPT, "source_file": str(path), "receipt_date": "", "photo_taken_date": "2025-01-01"}
+                    for path in (late, near)
+                ]
+                save_analyses_snapshot(root, scans)
+                save_expense_lines_cache(root, [LINE])
+
+                self._respond("match", "r1")
+                with (
+                    patch("local_qwen.local_reader") as local,
+                    patch("local_receipts.recover_printed_match_fields", side_effect=lambda _path, receipt, **_: receipt),
+                    patch("local_receipts.read_receipt_text", return_value=""),
+                    patch("local_receipts.reread_receipt_for_matching", return_value={}),
+                ):
+                    self._respond_locally(local)
+                    result = ExpenseService(root).run_full_matching_pipeline(ai=ai)
+                self.assertEqual(result["deterministic_updated"], 0)
+                self.assertEqual(result["llm_updated"], 0)
+                match = load_receipt_line_matches(root)[LINE["line_id"]]
+                self.assertIsNone(match["best_receipt"])
+                self.assertEqual(match["review_receipts"], [str(near), str(late)])
+                self.assertEqual(load_analyses_snapshot(root), scans)
+
+                prompt = (
+                    local.call_args.kwargs["prompt"] if ai.mode == "local"
+                    else self.responses.create.call_args.kwargs["input"]
+                )
+                details = json.loads(prompt.split("\n\n", 1)[1])["receipts"]
+                self.assertEqual(details["r1"]["photo_taken_days_after_transaction"], 1)
+                self.assertIsNone(details["r1"]["date_gap_days"])
+                self.assertTrue(details["r1"]["review_only"])
+                self.assertNotIn("photo_taken_days_after_transaction", details["r2"])
+                self.assertNotIn("2026-03-16", prompt)
+
     def test_openai_does_not_score_a_receipt_linked_to_another_transaction(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

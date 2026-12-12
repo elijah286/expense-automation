@@ -15,6 +15,7 @@ from expense_lines_cache import (
     save_expense_lines_cache,
     save_pending_deletions,
     save_receipt_line_matches,
+    save_submitted_receipts,
     soft_delete_report,
 )
 from persistence.atomic_json import atomic_write_json
@@ -117,6 +118,7 @@ class ReportHistoryTests(unittest.TestCase):
         )
 
     def test_legacy_keep_choice_survives_purge_without_editing_history(self):
+        save_submitted_receipts(self.root, {str(self.receipt): {"line_id": "one"}})
         history_id = self.svc.history.create({
             "report_id": self.report.id, "submitted_at": "2000-01-01",
             "receipts": [{"source_file": str(self.receipt)}, {"source_file": str(self.pdf)}],
@@ -129,6 +131,7 @@ class ReportHistoryTests(unittest.TestCase):
         restarted = ExpenseService(self.root)
         self.assertEqual(restarted.history.get(history_id), before)
         self.assertCountEqual([doc.source_file for doc in restarted.get_receipts()], [str(self.receipt), str(self.pdf)])
+        self.assertTrue(restarted.get_receipt_by_path(str(self.receipt)).scannable)
         group = restarted.create_expense_report_group("Another report")
         restarted.assign_receipts_to_report([str(self.pdf)], group.id)
         restarted.mark_report_submitted(group.id)

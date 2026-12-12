@@ -22,11 +22,13 @@ from playwright.sync_api import expect, sync_playwright
 _RECEIPT_COUNT = 299
 _PREVIEW_URL = re.compile(r"/api/(image|pdf-thumb)\?")
 _SERVER = """
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Semaphore
 import pymupdf
-from PIL import Image
+from PIL import ExifTags, Image
 import web.env_paths
 root = Path(sys.argv[1])
 web.env_paths.user_data_dir = lambda: root
@@ -95,11 +97,19 @@ async def release_snapshot():
     return {"ok": True}
 
 image = Image.new("RGB", (20, 30), "white")
+
+def save_photo(image, path, capture):
+    exif = Image.Exif()
+    exif[ExifTags.Base.DateTimeOriginal] = capture
+    image.save(path, exif=exif)
+
 analyses = []
 for i in range(int(sys.argv[3])):
     if i == 0:
         path = root / "receipt-000.png"
-        Image.new("RGB", (2400, 3600), "white").save(path)
+        save_photo(Image.new("RGB", (2400, 3600), "white"), path, "2026:03:20 09:30:00")
+        added = datetime(2026, 8, 5, tzinfo=timezone.utc).timestamp()
+        os.utime(path, (added, added))
     elif i == 1:
         path = root / "receipt-001.pdf"
         with pymupdf.open() as pdf:
@@ -133,7 +143,7 @@ if sys.argv[5] == "missing" or sys.argv[7] == "mixed":
     if sys.argv[5] == "missing":
         Path(paths[0]).unlink()
     if sys.argv[7] == "mixed":
-        image.save(unreviewed)
+        save_photo(image, unreviewed, "2026:03:19 13:30:00")
     atomic_write_json(root / "state.json", {"receipt_paths": [*paths, str(unreviewed)]})
 if sys.argv[4] != "select":
     def scan_openai(paths, model, key, **kwargs):
@@ -284,6 +294,24 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rows).to_contain_text(["unreviewed.png", "receipt-000.png", "receipt-001.pdf"])
             header.click()
             expect(rows).to_contain_text(["receipt-000.png", "receipt-001.pdf", "unreviewed.png"])
+
+    def test_taken_column_uses_original_metadata_and_sorts_unscanned_photos(self):
+        with self._documents_page(count=2, include_unscanned=True) as page:
+            rows = page.locator(".receipt-card")
+            header = page.locator(".receipt-list-header")
+            expect(header.locator(".receipt-added + .receipt-taken")).to_have_text("Taken")
+            scanned = rows.filter(has_text="receipt-000.png")
+            expect(scanned.locator(".receipt-added")).to_have_text("2026-08-05")
+            expect(scanned.locator(".receipt-taken")).to_have_text("2026-03-20")
+            expect(rows.filter(has_text="unreviewed.png").locator(".receipt-taken")).to_have_text("2026-03-19")
+            expect(rows.filter(has_text="receipt-001.pdf").locator(".receipt-taken")).to_have_text("\u2014")
+
+            header.locator(".receipt-taken").click()
+            expect(rows).to_contain_text(["receipt-001.pdf", "unreviewed.png", "receipt-000.png"])
+            header.locator(".receipt-taken").click()
+            expect(rows).to_contain_text(["receipt-000.png", "unreviewed.png", "receipt-001.pdf"])
+            page.get_by_placeholder("Search receipts\u2026").fill("2026-03-19")
+            expect(rows).to_contain_text(["unreviewed.png"])
 
     def test_fast_scroll_paints_receipt_text_before_previews_finish(self):
         pending = []
@@ -874,6 +902,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             clear.click()
             warning.get_by_role("button", name="Clear All Scan Data", exact=True).click()
             expect(rows.first).to_contain_text("Not yet reviewed")
+            expect(rows.first.locator(".receipt-taken")).to_have_text("2026-03-20")
             expect(rows.first.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
             expect(search).to_have_value("receipt-000")
             expect(clear).to_be_hidden()

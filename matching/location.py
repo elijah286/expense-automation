@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
+import sys
 import unicodedata
 from collections.abc import Callable
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import ExifTags, Image
 
 
+_LOGGER = logging.getLogger(__name__)
 PLACE_FIELDS = ("city", "region", "country", "venue")
 SELLER_PLACE_PROMPT = (
     "Copy the seller's printed city, region (state or province), and country. If shown, copy the named "
@@ -119,28 +123,58 @@ def _exif_degrees(raw: object, ref: object, positive: str, negative: str) -> flo
     return -value if ref == negative else value
 
 
-def _exif_capture_day(exif: Image.Exif) -> date | None:
-    shot_at = exif.get_ifd(ExifTags.IFD.Exif).get(ExifTags.Base.DateTimeOriginal)
-    shot_at = shot_at or exif.get(ExifTags.Base.DateTimeOriginal)
+def _parse_capture_day(shot_at: object) -> date | None:
     if isinstance(shot_at, str):
         try:
-            return datetime.strptime(shot_at, "%Y:%m:%d %H:%M:%S").date()
+            return datetime.strptime(shot_at.strip(" \0"), "%Y:%m:%d %H:%M:%S").date()
         except ValueError:
-            pass
+            return None
     return None
 
 
-def photo_taken_date(path: Path, on_warning: Callable[[str], None]) -> str:
+def _exif_capture_day(exif: Image.Exif) -> date | None:
+    original = ExifTags.Base.DateTimeOriginal
+    return _parse_capture_day(exif.get_ifd(ExifTags.IFD.Exif).get(original) or exif.get(original))
+
+
+@lru_cache(maxsize=1024)
+def _read_photo_taken_date(path: Path, _mtime_ns: int, _ctime_ns: int) -> str:
+    if path.suffix.lower() in {".heic", ".heif"} and sys.platform == "darwin":
+        from Foundation import NSURL
+        from Quartz import (
+            CGImageSourceCopyPropertiesAtIndex, CGImageSourceCreateWithURL,
+            kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDictionary,
+        )
+
+        source = CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
+        properties = CGImageSourceCopyPropertiesAtIndex(source, 0, None) if source is not None else None
+        if properties is None:
+            raise OSError("Could not read image properties.")
+        day = _parse_capture_day(
+            properties.get(kCGImagePropertyExifDictionary, {}).get(kCGImagePropertyExifDateTimeOriginal),
+        )
+    else:
+        with Image.open(path) as image:
+            day = _exif_capture_day(image.getexif())
+    return day.isoformat() if day else ""
+
+
+def photo_taken_date(path: Path, on_warning: Callable[[str], None] | None = None) -> str:
     """Read the camera's original capture day only, not filesystem dates or GPS."""
     if path.suffix.lower() not in _PHOTO_EXTENSIONS:
         return ""
     try:
-        with Image.open(path) as image:
-            day = _exif_capture_day(image.getexif())
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        on_warning(f"REVIEW REQUIRED: Could not read the photo taken date for {path.name}.")
-        return ""
-    return day.isoformat() if day else ""
+        stamp = path.stat()
+        return _read_photo_taken_date(path, stamp.st_mtime_ns, stamp.st_ctime_ns)
+    except FileNotFoundError:
+        if on_warning:
+            on_warning(f"REVIEW REQUIRED: The original photo {path.name} is unavailable.")
+    except (ImportError, OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        if on_warning:
+            on_warning(f"REVIEW REQUIRED: Could not read the photo taken date for {path.name}.")
+        else:
+            _LOGGER.warning("Could not read the photo taken date for %s (%s).", path.name, type(exc).__name__)
+    return ""
 
 
 def photo_near_purchase(path: Path, purchase_date: str, latitude: str, longitude: str) -> bool:

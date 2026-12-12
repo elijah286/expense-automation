@@ -548,7 +548,10 @@ async def _start_auto_match(
             action, _run_match, "Matching complete", target=target, on_started=on_started,
         )
 
-    unscanned = [r for r in svc.get_receipts() if r.available and not r.analyzed]
+    receipts = await run.io_bound(svc.get_receipts)
+    if receipts is None:
+        return
+    unscanned = [r for r in receipts if r.scannable and not r.analyzed]
     if not unscanned:
         await _match()
         return
@@ -1492,7 +1495,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-grid {
     display: grid;
     grid-template-columns: 28px 64px 70px minmax(128px, 4fr) minmax(96px, 1fr)
-        minmax(100px, 1fr) minmax(100px, 1fr) minmax(66px, .65fr) minmax(110px, 1fr) 36px;
+        repeat(3, minmax(100px, 1fr)) minmax(66px, .65fr) minmax(110px, 1fr) 36px;
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
@@ -1515,7 +1518,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .table-selection-toolbar .q-btn { min-height: 32px; }
 .table-selection-toolbar .selection-destructive { color: var(--badge-low-color); }
 .receipt-list-header,
-.receipt-list-rows { min-width: 801px; }
+.receipt-list-rows { min-width: 901px; }
 .receipt-list-header {
     padding: 8px 0;
     font-size: 0.7rem;
@@ -4050,7 +4053,7 @@ async def page_documents(request: Request):
             selection_count.set_text(f"{len(selected)} selected")
             selection_toolbar.set_visibility(bool(selected))
             clear_selected_scans.set_enabled(any(receipt_snapshot[path].analyzed for path in selected))
-            rescan_selection_button.set_enabled(any(receipt_snapshot[path].available for path in selected))
+            rescan_selection_button.set_enabled(any(receipt_snapshot[path].scannable for path in selected))
             table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
             select_all.set_value(_select_all_value())
             _sync_doc_detail_rail()
@@ -4138,7 +4141,7 @@ async def page_documents(request: Request):
             )
 
         async def _offer_rescan_reviewed():
-            paths = [path for path in displayed_paths if receipt_snapshot[path].analyzed and receipt_snapshot[path].available]
+            paths = [path for path in displayed_paths if receipt_snapshot[path].analyzed and receipt_snapshot[path].scannable]
             if not paths:
                 message = (
                     "No receipt originals are available to scan in this view. "
@@ -4201,7 +4204,7 @@ async def page_documents(request: Request):
             receipts = await run.io_bound(svc.get_receipts)
             if receipts is None:
                 return
-            if all(r.analyzed or not r.available for r in receipts):
+            if all(r.analyzed or not r.scannable for r in receipts):
                 await _refresh_documents()
                 if _pending_rescan_paths():
                     ui.notify("An interrupted rescan has unfinished receipts. Choose Resume Rescan to continue.", type="info")
@@ -4223,14 +4226,14 @@ async def page_documents(request: Request):
 
         async def _confirm_rescan_selected():
             paths = [
-                path for path in displayed_paths if path in state["selected"] and receipt_snapshot[path].available
+                path for path in displayed_paths if path in state["selected"] and receipt_snapshot[path].scannable
             ]
             n = len(paths)
             if not n:
                 return
             details = "Rescanning replaces any existing analysis for the selected files."
             if n < len(state["selected"]):
-                details += " Unavailable receipts will be skipped."
+                details += " Submitted and unavailable receipts will be skipped."
             await _start_rescan(
                 paths,
                 f"rescan {n} receipt{'s' if n != 1 else ''}",
@@ -4299,7 +4302,7 @@ async def page_documents(request: Request):
             filtered_used = sum(1 for r in available if r.used)
             filtered_matched = sum(1 for r in available if r.matched and not r.used)
             filtered_unmatched = sum(1 for r in available if r.analyzed and not r.matched and not r.used)
-            filtered_unreviewed = sum(1 for r in available if not r.analyzed)
+            filtered_unreviewed = sum(1 for r in available if r.scannable and not r.analyzed)
             summary = (
                 total_count, filtered_count, searching, total_amt, missing_usd,
                 filtered_used, filtered_matched, filtered_unmatched, filtered_unreviewed,
@@ -4350,7 +4353,7 @@ async def page_documents(request: Request):
             receipts = [r for r in receipt_snapshot.values() if not unavailable_only or not r.available]
             total_count = len(receipts)
             used_count = sum(1 for r in receipt_snapshot.values() if r.used)
-            unreviewed_count = sum(1 for r in receipt_snapshot.values() if r.available and not r.analyzed)
+            unreviewed_count = sum(1 for r in receipt_snapshot.values() if r.scannable and not r.analyzed)
             remove_used_button.set_text(f"Remove Used ({used_count})")
             remove_used_button.set_visibility(bool(used_count) and not unavailable_only)
             clear_scans_button.set_visibility(has_scans and not unavailable_only)
@@ -4368,7 +4371,7 @@ async def page_documents(request: Request):
                 def _matches(r: ReceiptDoc) -> bool:
                     haystack = " ".join([
                         r.vendor, r.filename, r.display_total,
-                        r.date or r.photo_taken_date, r.date_added, "not reviewed" if not r.analyzed else "",
+                        r.date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
                         "unavailable" if not r.available else "used" if r.used else "",
                         receipt_scans.get(r.source_file, ""),
                         *merchant_place(r.raw_analysis.get("merchant_location")).values(),
@@ -4386,8 +4389,9 @@ async def page_documents(request: Request):
             key_funcs = {
                 "vendor": lambda r: (r.vendor or r.filename).lower(),
                 "amount": lambda r: _safe_amount_float(r.total),
-                "date": lambda r: _parse_date_sort_key(r.date or r.photo_taken_date),
+                "date": lambda r: _parse_date_sort_key(r.date),
                 "added": lambda r: r.date_added,
+                "taken": lambda r: r.photo_taken_date,
                 "scanned": lambda r: r.analyzed,
                 "parse": lambda r: r.confidence,
                 "status": lambda r: (r.available, r.used),
@@ -4506,6 +4510,9 @@ async def page_documents(request: Request):
                         date_input.on("blur", _save_date)
                         date_input.on("keydown.enter", _save_date)
 
+                    if doc.photo_taken_date:
+                        ui.label(f"Photo taken: {doc.photo_taken_date}").classes("text-xs text-slate-500")
+
                     with ui.row().classes("items-center gap-2 mt-3"):
                         if doc.confidence:
                             level = (
@@ -4520,7 +4527,7 @@ async def page_documents(request: Request):
                                 '<span class="material-icons" style="font-size:0.95rem">check_circle</span>'
                                 'Used</span>'
                             )
-                        if not doc.analyzed:
+                        if not doc.analyzed and not doc.used:
                             ui.html(
                                 '<span class="confidence-badge badge-medium">Not Reviewed</span>'
                             )
@@ -4568,8 +4575,6 @@ async def page_documents(request: Request):
                         )
                         with ui.element("table").classes("doc-detail-table"):
                             with ui.element("tbody"):
-                                if doc.photo_taken_date and not doc.date:
-                                    _detail_row("Photo taken (not purchase date)", doc.photo_taken_date)
                                 if city:
                                     _detail_row("Store location", city)
                                 if venue := place.get("venue"):
@@ -4654,9 +4659,10 @@ async def page_documents(request: Request):
                             on_click=lambda d=doc: _open_receipt_viewer(d),
                         ).props("no-caps outline size=sm").classes("action-btn")
 
-                        ui.button(
-                            "Rescan", icon="refresh", on_click=_make_rescan_single(doc.source_file),
-                        ).props("no-caps outline size=sm").classes("action-btn")
+                        if doc.scannable:
+                            ui.button(
+                                "Rescan", icon="refresh", on_click=_make_rescan_single(doc.source_file),
+                            ).props("no-caps outline size=sm").classes("action-btn")
 
         def _sync_doc_detail_rail():
             nonlocal shown_detail
@@ -4701,7 +4707,7 @@ async def page_documents(request: Request):
                 ).classes("text-sm")
                 ui.label(
                     "Receipt files, transaction matches, and report assignments will be kept. "
-                    "Use Scan Unreviewed to scan the receipts again."
+                    "Use Scan Unreviewed to scan active receipts again. Removed and submitted receipts are not rescanned."
                 ).classes("text-sm")
                 with ui.row().classes("w-full justify-end gap-2"):
                     ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
@@ -4746,8 +4752,12 @@ async def page_documents(request: Request):
                 with ui.row().classes("items-center justify-end gap-3"):
                     ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
                     async def _do_remove():
-                        async with _documents_mutation_lock:
-                            removed = await run.io_bound(svc.remove_used_receipts)
+                        try:
+                            async with _documents_mutation_lock:
+                                removed = await run.io_bound(svc.remove_used_receipts)
+                        except (OSError, ValueError) as exc:
+                            ui.notify(f"Could not remove used receipts: {exc}", type="negative")
+                            return
                         if removed is None:
                             return
                         dlg.close()
@@ -4847,7 +4857,7 @@ async def page_documents(request: Request):
                     ui.element("div")
                     for col, label in [
                         ("scanned", "Scanned"), ("vendor", "Vendor / File"), ("amount", "Amount"),
-                        ("date", "Date"), ("added", "Added"), ("parse", "Parse"), ("status", "Status"),
+                        ("date", "Date"), ("added", "Added"), ("taken", "Taken"), ("parse", "Parse"), ("status", "Status"),
                     ]:
                         element = ui.label(label).classes(
                             f"sortable-header receipt-{col}"
@@ -4961,7 +4971,7 @@ def _receipt_row(
                 await on_rescan()
 
             ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
-            if r.available:
+            if r.scannable:
                 ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
         _receipt_thumbnail(r).on("click", on_row_click, ["shiftKey"])
@@ -4974,21 +4984,25 @@ def _receipt_row(
 
 
 def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> str:
-    vendor = r.vendor or ("Unknown vendor" if r.analyzed or not r.available else "Not yet reviewed")
+    vendor = r.vendor or (
+        "Unknown vendor" if r.analyzed or not r.available else "Submitted receipt" if r.used else "Not yet reviewed"
+    )
     vendor_cls = "text-slate-800" if r.analyzed else "text-slate-400 italic"
     amount = (
         f'<span class="font-semibold text-slate-800 tabular-nums">{escape(r.display_total)}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
     date_label = escape(r.date) or "&mdash;"
-    if not r.date and r.photo_taken_date:
-        date_label = f'<span title="Photo taken date; purchase date not available">Photo: {escape(r.photo_taken_date)}</span>'
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:
         level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
         parse = _badge_html(level, r.confidence)
     if not r.available:
         status, icon, colors = "Unavailable", "error", "background:var(--badge-low-bg);color:var(--badge-low-color)"
+    elif r.used:
+        count = len(r.used_by_line_ids)
+        status = f"Used ({count})" if count > 1 else "Used"
+        icon, colors = "check_circle", "background:#dcfce7;color:#15803d"
     elif scan_state == "scanning":
         status, icon, colors = "Scanning", "sync", "background:var(--bg-row-selected);color:var(--text-primary)"
     elif scan_state == "queued":
@@ -4997,10 +5011,6 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         status, icon, colors = "Rescan pending", "pending_actions", "background:var(--badge-medium-bg);color:var(--badge-medium-color)"
     elif not r.analyzed:
         status, icon, colors = "Not Reviewed", "hourglass_empty", "background:#fef3c7;color:#92400e"
-    elif r.used:
-        count = len(r.used_by_line_ids)
-        status = f"Used ({count})" if count > 1 else "Used"
-        icon, colors = "check_circle", "background:#dcfce7;color:#15803d"
     elif r.matched:
         count = len(r.matched_line_ids)
         status = f"Matched ({count})" if count > 1 else "Matched"
@@ -5008,7 +5018,7 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
     else:
         status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
     scanned = _receipt_scan_status_html(r.analyzed) if r.available else "&mdash;"
-    if r.available and scan_state:
+    if r.scannable and scan_state:
         scanned = (scanned if r.analyzed else "") + _receipt_progress_icon(
             status, icon, active=scan_state == "scanning",
         )
@@ -5019,7 +5029,9 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
         f'<div class="text-sm">{amount}</div>'
         f'<div class="text-sm text-slate-600">{date_label}</div>'
-        f'<div class="text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
+        f'<div class="receipt-added text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
+        '<div class="receipt-taken text-sm text-slate-500" title="Photo capture date">'
+        f'{escape(r.photo_taken_date) or "&mdash;"}</div>'
         f'<div>{parse}</div>'
         f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
         f'<span class="material-icons" aria-hidden="true">{icon}</span>{status}</span></div>'
@@ -7029,10 +7041,10 @@ def page_matching(request: Request):
 def _open_manual_pick_dialog(
     line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
 ):
-    suggested = [receipt for receipt in alternatives or [] if receipt.available]
+    suggested = [receipt for receipt in alternatives or [] if receipt.scannable]
     suggested_paths = {receipt.source_file for receipt in suggested}
     ordered = suggested + [
-        receipt for receipt in receipts if receipt.available and receipt.source_file not in suggested_paths
+        receipt for receipt in receipts if receipt.scannable and receipt.source_file not in suggested_paths
     ]
 
     def _assign_receipt(receipt_path: str) -> None:

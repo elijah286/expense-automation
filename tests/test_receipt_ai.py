@@ -8,11 +8,85 @@ from unittest.mock import Mock, patch
 from PIL import ExifTags, Image
 
 from browser_automation import analyze_receipts_with_llm
-from expense_lines_cache import load_analyses_snapshot, load_receipt_state, save_analyses_snapshot
+from expense_lines_cache import (
+    load_analyses_snapshot,
+    load_receipt_line_matches,
+    load_receipt_state,
+    save_analyses_snapshot,
+    save_expense_lines_cache,
+    save_submitted_receipts,
+)
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.activity_log import ActivityLog
 from web.service import ExpenseService
+
+
+class ReceiptScanLibraryTests(unittest.TestCase):
+    def test_clearing_scans_never_queues_stale_removed_or_submitted_receipts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            current = service.import_uploaded_content("current.jpg", b"current")
+            original = service.import_uploaded_content("forgotten.jpg", b"removed before upgrade")
+            retired = service.import_uploaded_content("removed.jpg", b"removed")
+            submitted = service.import_uploaded_content("submitted.jpg", b"submitted")
+            atomic_write_json(root / "state.json", {
+                "receipt_paths": [current, retired, submitted],
+                "removed_receipt_paths": [Path(retired).as_uri()],
+            })
+            save_submitted_receipts(root, {submitted: {"line_id": "no-longer-in-the-cache"}})
+            fields = {"vendor": "River Cafe", "receipt_date": "2026-03-19", "total_amount": 18.5, "currency": "USD"}
+            save_analyses_snapshot(root, [
+                {**fields, "source_file": path} for path in (current, original, retired, submitted)
+            ])
+            save_expense_lines_cache(root, [{
+                "line_id": "current", "merchant_name": "River Cafe", "transaction_date": "2026-03-19",
+                "amount": "18.50", "currency": "USD",
+            }])
+
+            result = service.run_full_matching_pipeline(ai=ReceiptAIConfig("fixture", ""))
+            self.assertEqual(result["deterministic_updated"], 1)
+            self.assertEqual(load_receipt_line_matches(root)["current"]["best_receipt"], current)
+
+            self.assertTrue(service.clear_receipt_analyses())
+            reopened = ExpenseService(root)
+            docs = {doc.source_file: doc for doc in reopened.get_receipts()}
+            self.assertEqual(set(docs), {current, submitted})
+            self.assertTrue(docs[submitted].used)
+            self.assertFalse(docs[current].analyzed)
+            ai = ReceiptAIConfig("fixture", "", mode="local")
+            with patch.object(reopened, "_scan_receipt_files") as scan:
+                reopened.analyze_receipts(ai=ai)
+                self.assertEqual(scan.call_args.args[0], [current])
+                scan.reset_mock()
+                self.assertIn("error", reopened.rescan_receipts([original, retired, submitted], ai=ai))
+                scan.assert_not_called()
+            self.assertEqual(Path(original).read_bytes(), b"removed before upgrade")
+            self.assertEqual(Path(retired).read_bytes(), b"removed")
+
+    def test_in_flight_scan_result_is_not_saved_after_submission(self):
+        for rescan in (False, True):
+            with self.subTest(rescan=rescan), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                service = ExpenseService(root)
+                original = service.import_uploaded_content("receipt.jpg", b"original")
+                if rescan:
+                    save_analyses_snapshot(root, [{"source_file": original, "vendor": "Original"}])
+
+                def finish(paths, _model, _key, *, on_each, **_kwargs):
+                    self.assertEqual(paths, [original])
+                    save_submitted_receipts(root, {original: {"line_id": "submitted"}})
+                    parsed = {"source_file": original, "vendor": "Late result"}
+                    on_each(parsed)
+                    return [parsed]
+
+                with patch("browser_automation.analyze_receipts_with_llm", side_effect=finish):
+                    ai = ReceiptAIConfig("fixture", "test-key")
+                    result = service.rescan_receipts([original], ai=ai) if rescan else service.analyze_receipts(ai=ai)
+                self.assertEqual(result, {"rescanned" if rescan else "analyzed": 0})
+                docs = ExpenseService(root).get_receipts()
+                self.assertEqual([(doc.used, doc.vendor) for doc in docs], [(True, "Original" if rescan else "")])
 
 
 class OpenAIReceiptTests(unittest.TestCase):

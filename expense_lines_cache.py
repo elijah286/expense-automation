@@ -742,18 +742,15 @@ def load_receipt_state(app_dir: Path) -> dict[str, Any]:
     return state
 
 
-def inactive_receipt_filter(
-    app_dir: Path, history: list[dict[str, Any]] | None = None,
-) -> Callable[[str], bool]:
-    """Keep archived originals inactive after the restore countdown has ended."""
+def receipt_path_key(path: str) -> str:
     from receipt_matching import decode_receipt_path
 
-    @cache
-    def path_key(path: str) -> str:
-        return os.path.normcase(os.path.realpath(os.path.expanduser(decode_receipt_path(path))))
+    return os.path.normcase(os.path.realpath(os.path.expanduser(decode_receipt_path(path))))
 
-    store = ReportHistoryStore(app_dir)
-    reports = store.list() if history is None else history
+
+def _history_receipt_keys(
+    app_dir: Path, reports: list[dict[str, Any]], path_key: Callable[[str], str],
+) -> tuple[set[str], set[str]]:
     pending = load_pending_deletions(app_dir)
     active_reports = load_expense_report_groups(app_dir) if reports else {}
     known_archives = {report["id"] for report in reports}
@@ -773,6 +770,7 @@ def inactive_receipt_filter(
         for path in entry.get("receipt_files", []) if isinstance(path, str) and path.strip()
     }
     seen: set[str] = set()
+    reusable: set[str] = set()
     for report in reports:  # The latest archive determines whether a reused original stays active.
         sources = {
             path_key(path) for receipt in report["receipts"]
@@ -780,7 +778,26 @@ def inactive_receipt_filter(
         }
         if report.get("report_id") not in active_reports and report["id"] not in kept and not report.get("keep_documents"):
             hidden.update(sources - seen)
+        else:
+            reusable.update(sources - seen)
         seen.update(sources)
+    return hidden, reusable
+
+
+def reusable_history_receipt_keys(app_dir: Path) -> set[str]:
+    """Identify originals intentionally kept or returned by restoring a report."""
+    hidden, reusable = _history_receipt_keys(app_dir, ReportHistoryStore(app_dir).list(), cache(receipt_path_key))
+    return reusable - hidden
+
+
+def inactive_receipt_filter(
+    app_dir: Path, history: list[dict[str, Any]] | None = None,
+) -> Callable[[str], bool]:
+    """Keep archived originals inactive after the restore countdown has ended."""
+    path_key = cache(receipt_path_key)
+    store = ReportHistoryStore(app_dir)
+    reports = store.list() if history is None else history
+    hidden, _ = _history_receipt_keys(app_dir, reports, path_key)
     history_root = Path(path_key(str(store.root)))
 
     def inactive(path: str) -> bool:

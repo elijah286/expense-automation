@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nicegui import Client, core, ui
+from PIL import ExifTags, Image
 from starlette.requests import Request
 
 from expense_lines_cache import (
@@ -107,14 +108,14 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_photo_taken_day_is_labeled_without_setting_the_purchase_date(self):
         path = self.data_dir / "airport.jpg"
-        path.touch()
-        save_analyses_snapshot(self.data_dir, [{
-            "source_file": str(path), "receipt_date": None, "photo_taken_date": "2026-03-20",
-        }])
+        exif = Image.Exif()
+        exif[ExifTags.Base.DateTimeOriginal] = "2026:03:20 09:30:00"
+        Image.new("RGB", (20, 30), "white").save(path, exif=exif)
+        save_analyses_snapshot(self.data_dir, [{"source_file": str(path), "receipt_date": None}])
         receipt, = self.service.get_receipts()
         self.assertEqual(receipt.date, "")
         cells = documents._receipt_cells_html(receipt, scan_state="scanning")
-        self.assertIn("Photo: 2026-03-20", cells)
+        self.assertIn('title="Photo capture date">2026-03-20</div>', cells)
         self.assertIn('aria-label="Scanning"', cells)
 
     def test_receipt_without_confirmed_currency_shows_the_scanned_symbol(self):
