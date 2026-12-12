@@ -6,7 +6,9 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from typing import Literal
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -35,6 +37,12 @@ _PRINTED_TOTAL = re.compile(
     rf"^[ \t]*(?:final (?:card )?total|grand total|total(?: (?:paid|pagado|a pagar))?)[ \t]*:?[ \t]*"
     rf"(?:([A-Z]{{3}})[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}))[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
+)
+_TIPPED_AMOUNT = re.compile(
+    rf"^[ \t]*(?P<label>sub[ -]?total|(?:sales )?tax|(?:dine[ -]in |final |grand )?total|tip|gratuity)"
+    rf"[: \t]+(?:(?P<prefix>[A-Z]{{3}}|\$)[ \t]*)?(?P<amount>{_PRINTED_MONEY})"
+    rf"(?:[ \t]*(?P<suffix>[A-Z]{{3}}))?[ \t]*$",
+    re.IGNORECASE,
 )
 ReceiptRegion = Literal["header", "payment"]
 
@@ -100,16 +108,64 @@ def _text(value: object) -> str:
     return value.strip()[:160] if isinstance(value, str) else ""
 
 
+def _printed_money(token: str) -> float | None:
+    decimal = re.search(r"[.,]\d{1,2}$", token)
+    integral = token[:decimal.start()] if decimal else token
+    amount = re.sub(r"[., ']", "", integral) + ("." + decimal[0][1:] if decimal else "")
+    return _amount(float(amount))
+
+
 def _printed_amounts(text: str, pattern: re.Pattern[str]) -> set[tuple[float, str]]:
     result: set[tuple[float, str]] = set()
     for prefix, first, second, suffix in pattern.findall(text):
-        token = first or second
-        decimal = re.search(r"[.,]\d{1,2}$", token)
-        integral = token[:decimal.start()] if decimal else token
-        amount = re.sub(r"[., ']", "", integral) + ("." + decimal[0][1:] if decimal else "")
-        if (value := _amount(float(amount))) is not None:
+        if (value := _printed_money(first or second)) is not None:
             result.add((value, (prefix or suffix).upper()))
     return result
+
+
+def _verified_tipped_total(receipt: dict, text: str) -> dict:
+    currency = _currency(receipt.get("currency"))
+    if not currency or receipt.get("card_payments") or receipt.get("card_charge_conflict"):
+        return {}
+    rows = []
+    for i, row in enumerate(text.splitlines()):
+        if (match := _TIPPED_AMOUNT.fullmatch(row)) and (amount := _printed_money(match["amount"])) is not None:
+            label = match["label"].casefold()
+            label = "subtotal" if label.startswith("sub") else label.split()[-1]
+            if label == "gratuity":
+                label = "tip"
+            codes = {code.upper() for code in (match["prefix"], match["suffix"]) if code and code != "$"}
+            rows.append((i, label, amount, codes))
+    if [label for _, label, _, _ in rows] != ["subtotal", "tax", "total", "tip", "total"]:
+        return {}
+    if rows[-1][0] - rows[0][0] > 9 or any(codes - {currency} for _, _, _, codes in rows):
+        return {}
+    subtotal, tax, before_tip, tip, written_total = (amount for _, _, amount, _ in rows)
+    final = round(before_tip + tip, 6)
+    if subtotal <= 0 or tax < 0 or tip <= 0 or round(subtotal + tax, 6) != before_tip:
+        return {}
+    scanned_total = _amount(receipt.get("total_amount"))
+    if scanned_total not in (None, before_tip, final):
+        return {}
+    if written_total != final:
+        # A misread final digit cannot override two independently agreeing totals.
+        digits = f"{written_total:.2f}", f"{final:.2f}"
+        if (
+            written_total >= before_tip or scanned_total != final or len(digits[0]) != len(digits[1])
+            or sum(a != b for a, b in zip(*digits)) != 1
+        ):
+            return {}
+    card_amount = _amount(receipt.get("card_charged_amount"))
+    if card_amount is not None and (
+        _currency(receipt.get("card_charged_currency")) != currency
+        or card_amount not in (before_tip, final)
+        or (receipt.get("explicit_card_charge") and card_amount != final)
+    ):
+        return {}
+    return {
+        "subtotal": subtotal, "tax": tax, "pre_tip_amount": before_tip, "tip_amount": tip,
+        "total_amount": final, "matched_amount": final, "printed_total_verified": True,
+    }
 
 
 def _pdf_receipt_text(path: Path) -> str:
@@ -119,6 +175,31 @@ def _pdf_receipt_text(path: Path) -> str:
         if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
             raise RuntimeError("An unlocked PDF of up to 12 pages is required for date recovery.")
         return "\n\n".join(page.get_text() for page in document)
+
+
+@dataclass(frozen=True)
+class _TextSpan:
+    text: str
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+def _layout_receipt_text(spans: list[_TextSpan], slope: float) -> str:
+    def row_position(span: _TextSpan) -> float:
+        return span.y + span.height / 2 - slope * (span.x + span.width / 2)
+
+    rows: list[list[_TextSpan]] = []
+    for span in sorted(spans, key=row_position, reverse=True):
+        if rows and (
+            abs(row_position(span) - row_position(rows[-1][0])) < 0.7 * min(span.height, rows[-1][0].height)
+            and all(span.x + span.width <= p.x or p.x + p.width <= span.x for p in rows[-1])
+        ):
+            rows[-1].append(span)
+        else:
+            rows.append([span])
+    return "\n".join(" ".join(span.text for span in sorted(row, key=lambda span: span.x)) for row in rows)
 
 
 def _photo_text_on_macos(path: Path) -> str:
@@ -140,12 +221,21 @@ def _photo_text_on_macos(path: Path) -> str:
             ok, _ = handler.performRequests_error_([request], None)
             if not ok:
                 raise RuntimeError("macOS could not recognize text on this receipt.")
-            return "\n".join(
-                str(candidate.string())
-                for observation in request.results() or ()
-                if (candidates := observation.topCandidates_(1))
-                and (candidate := candidates[0]).confidence() >= 0.5
-            )
+            spans = []
+            slopes = []
+            for observation in request.results() or ():
+                candidates = observation.topCandidates_(1)
+                if not candidates or candidates[0].confidence() < 0.5:
+                    continue
+                box = observation.boundingBox()
+                text = str(candidates[0].string())
+                spans.append(_TextSpan(text, box.origin.x, box.origin.y, box.size.width, box.size.height))
+                left, right = observation.topLeft(), observation.topRight()
+                if right.x - left.x >= 0.07 and len(text) > 6:
+                    slope = (right.y - left.y) / (right.x - left.x)
+                    if 0.01 <= abs(slope) < 0.25:
+                        slopes.append(slope)
+            return _layout_receipt_text(spans, median(slopes) if slopes else 0)
     except (Image.DecompressionBombError, ObjCError) as exc:
         raise RuntimeError("macOS could not recognize text on this receipt.") from exc
 
@@ -209,6 +299,20 @@ def with_recovered_purchase_date(receipt: dict, day: str) -> dict:
     if receipt.get("notes") == _scan_notes(receipt):
         updated["notes"] = _scan_notes(updated)
     return updated
+
+
+def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool, needs_total: bool) -> dict:
+    """Recheck only independently verifiable fields; never use the transaction as a hint."""
+    if not needs_total:
+        day = recover_purchase_date(path)
+        return with_recovered_purchase_date(receipt, day) if day else receipt
+    text = read_receipt_text(path)
+    update = receipt
+    if needs_date and (day := purchase_date_from_receipt_text(path, text)):
+        update = with_recovered_purchase_date(update, day)
+    if money := _verified_tipped_total(receipt, text):
+        update = {**update, **money}
+    return update
 
 
 def _merge_pages(pages: list[dict]) -> dict:
@@ -291,6 +395,7 @@ def _with_printed_facts(path: Path, result: dict, text: str, on_status: Callable
             result.update(card_charged_amount=charge[0], card_charged_currency=charge[1], explicit_card_charge=True)
         else:
             result["card_charge_conflict"] = True
+    result.update(_verified_tipped_total(result, text))
     result["notes"] = _scan_notes(result)
     return result
 

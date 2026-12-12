@@ -20,7 +20,10 @@ from expense_lines_cache import (
 from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
-from local_receipts import _merge_pages, analyze_receipts_locally, recover_purchase_date, reread_receipt_for_matching
+from local_receipts import (
+    _TextSpan, _layout_receipt_text, _merge_pages, analyze_receipts_locally, recover_printed_match_fields,
+    recover_purchase_date, reread_receipt_for_matching,
+)
 from matching.pipeline import receipt_match_evidence
 from matching.receipt_dates import printed_purchase_date
 from persistence.atomic_json import atomic_write_json
@@ -36,6 +39,36 @@ _RECEIPT = {
 
 
 class LocalReceiptTests(unittest.TestCase):
+    def test_deskewed_payment_columns_are_read_as_label_and_value_pairs(self):
+        labels = ("Subtotal", "Tax", "Dine In Total", "Tip", "Total")
+        amounts = ("28.30", "1.90", "30.20", "5.75", "35.95")
+        cells = [_TextSpan(label, 0.12, 0.65 - n * 0.034, 0.22, 0.02) for n, label in enumerate(labels)]
+        cells += [_TextSpan(amount, 0.64, 0.626 - n * 0.034, 0.08, 0.02) for n, amount in enumerate(amounts)]
+        text = _layout_receipt_text(cells, -0.053)
+        self.assertEqual(text.splitlines(), [f"{label} {amount}" for label, amount in zip(labels, amounts)])
+
+    def test_final_tip_recovery_requires_consistent_same_currency_evidence(self):
+        text = "Subtotal 28.30\nTax 1.90\nDine In Total 30.20\nTip 5.75\nTotal 35.95"
+        receipt = {"currency": "USD", "total_amount": 30.20}
+        cases = (
+            (text, receipt, 35.95),
+            (text.replace("35.95", "36.95"), receipt, 30.20),
+            (text.replace("35.95", "EUR 35.95"), receipt, 30.20),
+            (text, {**receipt, "card_charged_amount": 30.20, "card_charged_currency": "USD",
+                    "explicit_card_charge": True}, 30.20),
+        )
+        for original, scan, total in cases:
+            with self.subTest(original=original, scan=scan), patch("local_receipts.read_receipt_text", return_value=original):
+                result = recover_printed_match_fields(Path("synthetic.jpg"), scan, needs_date=False, needs_total=True)
+                self.assertEqual(result["total_amount"], total)
+                self.assertEqual(bool(result.get("printed_total_verified")), total == 35.95)
+
+    def test_split_photo_timestamp_uses_the_printed_seller_address_not_the_photo_date(self):
+        header = "TEST CAFE\nRiverton, UT 84065\nOrder 17 03/07/2026\nGuests 2 12:28 PM"
+        self.assertEqual(printed_purchase_date(header, allow_timestamp=True), "2026-03-07")
+        self.assertEqual(printed_purchase_date(header.replace("Riverton, UT 84065", ""), allow_timestamp=True), "")
+        self.assertIsNone(printed_purchase_date(header + "\nPrint date: 03/08/2026", allow_timestamp=True))
+
     def test_scan_keeps_the_original_camera_date_separate_from_printed_date(self):
         header = "SAMPLE CAFE\nRiverton International Airport\nRiverton, UT\nTotal: USD 18.50"
         result = {

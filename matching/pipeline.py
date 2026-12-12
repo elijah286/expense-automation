@@ -306,9 +306,9 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
     nat_cur = _currency(receipt.get("currency"))
     cc_amt = _to_amount(receipt.get("card_charged_amount"))
     cc_cur = _currency(receipt.get("card_charged_currency"))
-    current_scan = "card_payments" in receipt
     total = _to_amount(receipt.get("total_amount"))
     before_tip = _to_amount(receipt.get("pre_tip_amount"))
+    current_scan = "card_payments" in receipt or (receipt.get("printed_total_verified") is True and before_tip is not None)
     if current_scan and nat_cur == t_cur and before_tip == t_amt and before_tip != total:
         return None
     if current_scan and cc_cur == nat_cur and cc_amt is not None and cc_amt != total:
@@ -523,7 +523,7 @@ def match_transactions_to_receipts(
                     "reasoning": (
                         "Competing receipts or transactions have comparable evidence; choose a receipt manually."
                         if ti in ambiguous else
-                        "Review possible receipts. The available evidence did not support a unique match."
+                        "The available evidence did not support a unique match."
                         if review_paths[ti] else
                         "No receipt has enough matching evidence. Check that the receipt is scanned and its fields are correct."
                     ),

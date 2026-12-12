@@ -529,14 +529,23 @@ async def _run_matching_job(
             on_started()
 
 
-async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], None] | None = None):
+async def _start_auto_match(
+    *, report_id: str = "", on_started: Callable[[], None] | None = None, line_ids: list[str] | None = None,
+):
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
-    target = _activity_target("/matching", report_id)
+    target = _activity_target("/matching", report_id, line=line_ids[0] if line_ids and len(line_ids) == 1 else "")
+    action = "match receipts"
+    if line_ids:
+        action = "match this transaction" if len(line_ids) == 1 else "match the selected transactions"
+
+    def _run_match(ai: ReceiptAIConfig, on_status: _ActivityStatus) -> dict[str, Any]:
+        if line_ids:
+            return svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai)
+        return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
     async def _match():
         await _run_matching_job(
-            "match receipts", lambda ai, on_status: svc.run_full_matching_pipeline(on_status=on_status, ai=ai),
-            "Matching complete", target=target, on_started=on_started,
+            action, _run_match, "Matching complete", target=target, on_started=on_started,
         )
 
     unscanned = [r for r in svc.get_receipts() if r.available and not r.analyzed]
@@ -554,11 +563,10 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
             <div style="font-size:0.9rem;line-height:1.55;color:#475569">
               <p style="margin:0 0 12px 0">
                 <b>{count} document{'s have' if count != 1 else ' has'}</b> been added but not yet
-                reviewed for vendor and currency information.
+                scanned. They will not be checked for a match unless scanned first.
               </p>
               <p style="margin:0 0 12px 0">
-                Would you like to scan these first before running the match?
-                Unscanned items will not be evaluated for a match.
+                Scan those documents first, or match using only previously scanned documents.
               </p>
             </div>
             """
@@ -577,7 +585,7 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
                     if activity_log.is_cancel_requested():
                         return {"cancelled": True}
                     activity_log.set_progress(None, "Matching transactions")
-                    return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
+                    return _run_match(ai, on_status)
 
                 await _run_receipt_scan(
                     "Scan & Match",
@@ -588,7 +596,7 @@ async def _start_auto_match(*, report_id: str = "", on_started: Callable[[], Non
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-            ui.button("Skip, match anyway", on_click=_skip).props("flat no-caps")
+            ui.button("Match scanned only", on_click=_skip).props("flat no-caps")
             ui.button("Scan first, then match", on_click=_scan_first).props(
                 "no-caps unelevated color=primary"
             ).classes("action-btn")
@@ -2202,12 +2210,13 @@ def _badge_html(status: str, confidence: float = 0.0, *, label: str | None = Non
     return f'<span class="confidence-badge {cls}">{label}</span>'
 
 
-def _matching_badge_html(item: MatchReviewItem) -> str:
-    if item.alternatives:
-        return _badge_html("medium", label="Possible receipts")
-    txn = item.transaction
+def _matching_badge_html(txn: TransactionRow) -> str:
     if txn.receipt_unavailable:
         return _badge_html("low", label="Receipt unavailable")
+    if txn.receipt_missing:
+        return _badge_html("unmatched", label="Receipt marked missing")
+    if txn.match_status == "not_scanned":
+        return _badge_html("unmatched", label="Not scanned")
     return _badge_html(txn.match_status, txn.match_confidence)
 
 
@@ -4775,6 +4784,12 @@ async def page_documents(request: Request):
             with ui.element("div") as empty_receipts:
                 if unavailable_only:
                     _empty_state("check_circle", "No unavailable receipts", "There are no unavailable entries in this view.")
+                elif report_scope is not None:
+                    _empty_state(
+                        "description", "No receipts in this view",
+                        "Only receipts linked or assigned to this report are shown here.",
+                    )
+                    ui.link("Show all documents", "/documents").classes("text-sm")
                 else:
                     _empty_state(
                         "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
@@ -5834,7 +5849,7 @@ def page_transactions(request: Request):
                                 ui.label(t.amount).classes("text-sm font-medium")
                                 if t.currency and t.currency != "USD":
                                     ui.label(t.currency).classes("text-xs text-slate-400")
-                            ui.html(_badge_html(t.match_status, t.match_confidence))
+                            ui.html(_matching_badge_html(t))
                             with ui.element("div"):
                                 current_val = t.report_id if t.report_id else "__unassigned__"
                                 ui.select(
@@ -6080,7 +6095,7 @@ def page_matching(request: Request):
         initial_line_id = (request.query_params.get("line") or "").strip()
     except Exception:
         pass
-    if initial_filter not in {"all", "review", "possible", "missing", "unmatched", "high", "approved"}:
+    if initial_filter not in {"all", "review", "not_scanned", "missing", "unmatched", "high", "approved"}:
         initial_filter = "all"
     page_frame("Matching", report_filter_id)
     ui.add_head_html(_CARD_ZOOM_JS)
@@ -6172,7 +6187,7 @@ def page_matching(request: Request):
             state["search"] = e.args or ""
             _render_all()
 
-        def _match_item_missing_receipt(item: MatchReviewItem) -> bool:
+        def _needs_receipt_link(item: MatchReviewItem) -> bool:
             return item.receipt is None and not item.transaction.receipt_missing
 
         # --- Search input ---
@@ -6197,7 +6212,7 @@ def page_matching(request: Request):
         n_high = sum(1 for q in queue if q.transaction.match_status == "high")
         n_approved = sum(1 for q in queue if q.transaction.approved)
         n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
-        n_missing = sum(1 for q in queue if _match_item_missing_receipt(q))
+        n_missing = sum(1 for q in queue if _needs_receipt_link(q))
         approval_updates: dict[str, list[Callable[[bool], None]]] = {}
 
         def _refresh_queue():
@@ -6214,7 +6229,7 @@ def page_matching(request: Request):
             n_high = sum(1 for q in queue if q.transaction.match_status == "high")
             n_approved = sum(1 for q in queue if q.transaction.approved)
             n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
-            n_missing = sum(1 for q in queue if _match_item_missing_receipt(q))
+            n_missing = sum(1 for q in queue if _needs_receipt_link(q))
 
         def _match_queue_sig() -> tuple:
             return tuple(
@@ -6233,8 +6248,7 @@ def page_matching(request: Request):
                         q.receipt.analyzed, q.receipt.rotation, q.receipt.is_image,
                     ) if q.receipt else None,
                     tuple(
-                        (receipt.source_file, q.transaction.review_receipt_scores.get(receipt.source_file))
-                        for receipt in q.alternatives
+                        receipt.source_file for receipt in q.alternatives
                     ),
                 )
                 for q in queue
@@ -6307,14 +6321,14 @@ def page_matching(request: Request):
                 result = list(queue)
             elif f == "review":
                 result = [q for q in queue if q.transaction.match_status in ("unmatched", "low", "medium")]
-            elif f == "possible":
-                result = [q for q in queue if q.alternatives]
+            elif f == "not_scanned":
+                result = [q for q in queue if q.transaction.match_status == "not_scanned"]
             elif f == "high":
                 result = [q for q in queue if q.transaction.match_status == "high"]
             elif f == "approved":
                 result = [q for q in queue if q.transaction.approved]
             elif f == "missing":
-                result = [q for q in queue if _match_item_missing_receipt(q)]
+                result = [q for q in queue if _needs_receipt_link(q)]
             elif f == "unmatched":
                 result = [q for q in queue if q.transaction.match_status == "unmatched"]
             else:
@@ -6326,7 +6340,7 @@ def page_matching(request: Request):
                     r = item.receipt
                     haystack = " ".join([
                         t.merchant, t.date, str(t.amount),
-                        t.expense_type or "", t.rich_description, t.match_status,
+                        t.expense_type or "", t.rich_description, t.match_status.replace("_", " "),
                         (r.vendor or r.filename) if r else "",
                     ]).lower()
                     return _q in haystack
@@ -6337,7 +6351,7 @@ def page_matching(request: Request):
                     "merchant": lambda q: q.transaction.merchant.lower(),
                     "date": lambda q: _parse_date_sort_key(q.transaction.date),
                     "amount": lambda q: _safe_amount_float(q.transaction.amount),
-                    "match": lambda q: (q.transaction.match_confidence, q.review_score or 0),
+                    "match": lambda q: (q.transaction.match_confidence, q.transaction.match_status),
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "description": lambda q: q.transaction.rich_description.lower(),
                     "receipt": lambda q: ((q.receipt.vendor or q.receipt.filename) if q.receipt else "").lower(),
@@ -6417,19 +6431,17 @@ def page_matching(request: Request):
 
         def _render_filter_chips():
             filter_chips_container.clear()
-            n_possible = sum(bool(q.alternatives) for q in queue)
+            n_not_scanned = sum(q.transaction.match_status == "not_scanned" for q in queue)
             with filter_chips_container:
                 for fval, flabel, fcount in [
                     ("all", "All", total),
                     ("review", "Needs Review", n_review),
-                    ("possible", "Possible Receipts", n_possible),
-                    ("missing", "Missing Receipts", n_missing),
+                    ("not_scanned", "Not Scanned", n_not_scanned),
+                    ("missing", "No Receipt Link", n_missing),
                     ("unmatched", "Unmatched", n_unmatched),
                     ("high", "High Confidence", n_high),
                     ("approved", "Approved", n_approved),
                 ]:
-                    if fval == "possible" and not fcount and state["filter"] != fval:
-                        continue
                     is_active = state["filter"] == fval
                     props = "no-caps unelevated size=sm" if is_active else "no-caps flat size=sm"
                     color = "color=primary" if is_active else ""
@@ -6487,21 +6499,12 @@ def page_matching(request: Request):
             _refresh_queue()
             _render_all()
 
-        async def _rescan_matches(line_ids: list[str], action: str):
-            await _run_matching_job(
-                action, lambda ai, on_status: svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai),
-                "Rescan complete",
-                target=_activity_target(
-                    "/matching", report_filter_id, line=line_ids[0] if len(line_ids) == 1 else "",
-                ),
-            )
-
         async def _do_rescan_selected():
             sel = list(state["selected_lids"])
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            await _rescan_matches(sel, "match the selected transactions")
+            await _start_auto_match(report_id=report_filter_id, line_ids=sel)
 
         def _do_remove_from_report():
             sel = list(state["selected_lids"])
@@ -6703,7 +6706,7 @@ def page_matching(request: Request):
                             if t.currency and t.currency != "USD":
                                 ui.label(t.currency).classes("text-xs text-slate-400")
 
-                        ui.html(_matching_badge_html(item))
+                        ui.html(_matching_badge_html(t))
 
                         with ui.element("div").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
@@ -6772,7 +6775,7 @@ def page_matching(request: Request):
                             ui.label(f"({t.currency} {t.amount})").classes("text-sm text-slate-500")
                         ui.label(t.date).classes("text-sm text-slate-500")
                     with ui.row().classes("items-center gap-2 mt-3"):
-                        ui.html(_matching_badge_html(item))
+                        ui.html(_matching_badge_html(t))
                         approval_status = ui.label().classes("text-xs font-semibold").props(
                             'role=status aria-live=polite'
                         )
@@ -6849,10 +6852,6 @@ def page_matching(request: Request):
                                     ui.icon("error", color="negative").props("aria-hidden=true")
                                     ui.label("Previously matched receipt is unavailable")
                                 ui.link("Review unavailable receipts", _UNAVAILABLE_RECEIPTS_URL).classes("text-sm")
-                        elif item.alternatives:
-                            ui.label("No receipt assigned yet. Review the possible receipts below.").classes(
-                                "text-sm text-slate-500"
-                            )
                         else:
                             with ui.element("div").style(
                                 "height:100px;background:#fef2f2;border-radius:8px;"
@@ -6860,7 +6859,9 @@ def page_matching(request: Request):
                                 "align-items:center;justify-content:center;gap:6px;"
                             ):
                                 ui.icon("image_not_supported").classes("text-2xl text-red-300")
-                                ui.label("No receipt matched").classes("text-xs text-red-400 font-medium")
+                                ui.label(
+                                    "Not scanned for a receipt" if t.match_status == "not_scanned" else "No receipt matched",
+                                ).classes("text-xs text-red-400 font-medium")
 
                     # Reasoning
                     if t.match_reason:
@@ -6881,11 +6882,11 @@ def page_matching(request: Request):
                             _render_all()
                         _open_manual_pick_dialog(
                             lid, svc.get_receipts(), _on_picked,
-                            alternatives=item.alternatives, review_scores=t.review_receipt_scores,
+                            alternatives=item.alternatives,
                         )
 
                     async def _rescan_single(lid=lid):
-                        await _rescan_matches([lid], "match this transaction")
+                        await _start_auto_match(report_id=report_filter_id, line_ids=[lid])
 
                     def _remove_single_from_report(lid=lid):
                         if report_filter_id in ("", "__uncategorized__"):
@@ -6941,9 +6942,7 @@ def page_matching(request: Request):
                                 on_click=lambda _, lid=lid: _toggle_receipt_missing(lid, True),
                             ).props("no-caps outline size=sm").classes("action-btn")
 
-                        count = len(item.alternatives)
-                        pick_label = f"Review {count} possible receipt{'s' if count != 1 else ''}" if count else "Manual Pick"
-                        ui.button(pick_label, icon="image_search", on_click=_manual_pick).props(
+                        ui.button("Choose receipt", icon="image_search", on_click=_manual_pick).props(
                             "no-caps outline size=sm"
                         ).classes("action-btn")
 
@@ -7001,7 +7000,6 @@ def page_matching(request: Request):
 
 def _open_manual_pick_dialog(
     line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
-    review_scores: dict[str, int] | None = None,
 ):
     suggested = [receipt for receipt in alternatives or [] if receipt.available]
     suggested_paths = {receipt.source_file for receipt in suggested}
@@ -7028,10 +7026,6 @@ def _open_manual_pick_dialog(
             if not ordered:
                 ui.label("No available receipts to assign.").classes("text-sm text-slate-500")
                 ui.link("Open Documents", "/documents").classes("text-sm")
-            if suggested_paths:
-                ui.label("Possible receipts are shown first. Nothing is attached until you choose a receipt.").classes(
-                    "text-sm text-slate-600 mb-4"
-                )
             with ui.element("div").style(
                 "display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;"
             ):
@@ -7040,11 +7034,6 @@ def _open_manual_pick_dialog(
                         "click",
                         lambda _, path=r.source_file: _assign_receipt(path),
                     ):
-                        if r.source_file in suggested_paths:
-                            score = (review_scores or {}).get(r.source_file)
-                            ui.label(f"Candidate score: {score}/100" if score is not None else "Possible match").classes(
-                                "text-xs font-semibold text-amber-700"
-                            )
                         if r.is_image and Path(r.source_file).is_file():
                             ui.image(_img_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"

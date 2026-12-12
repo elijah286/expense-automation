@@ -305,6 +305,42 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertEqual(saved["line-1"]["best_receipt"], receipt["source_file"])
         self.build.assert_not_called()
 
+    def test_both_providers_recover_a_missing_sale_date_and_a_tipped_total_before_scoring(self):
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                first, second = root / "first.jpg", root / "second.jpg"
+                for path, color in ((first, "white"), (second, "lightgray")):
+                    Image.new("RGB", (200, 300), color).save(path)
+                lines = [
+                    {**LINE, "transaction_date": "2026-03-08", "amount": "35.95"},
+                    {**LINE, "line_id": "line-2", "transaction_date": "2026-03-10", "amount": "49.70"},
+                    {**LINE, "line_id": "line-3", "transaction_date": "2026-04-15", "amount": "52.80"},
+                ]
+                save_expense_lines_cache(root, lines)
+                save_analyses_snapshot(root, [
+                    {**RECEIPT, "source_file": str(first), "receipt_date": "", "total_amount": 35.95},
+                    {**RECEIPT, "source_file": str(second), "receipt_date": "2026-03-09", "total_amount": 43.20},
+                ])
+                headers = {
+                    first: (
+                        "River Cafe\nRiverton, UT 84065\nOrder 11 03/07/2026\nGuests 2 12:30 PM\n"
+                        "Subtotal 28.30\nTax 1.90\nDine In Total 30.20\nTip 5.75\nTotal 30.95"
+                    ),
+                    second: "River Cafe\nSubtotal 40.20\nTax 3.00\nDine In Total 43.20\nTip 6.50\nTotal 49.70",
+                }
+                with patch("local_receipts.supports_purchase_date_recovery", return_value=True), patch(
+                    "local_receipts.read_receipt_text", side_effect=headers.__getitem__,
+                ), patch("local_qwen.local_reader", side_effect=AssertionError("Verified matches do not require model scoring")):
+                    summary = ExpenseService(root).rescan_lines_for_match([line["line_id"] for line in lines], ai=ai)
+                self.assertEqual(summary["deterministic_updated"], 2)
+                saved = load_receipt_line_matches(root)
+                self.assertEqual(saved["line-1"]["best_receipt"], str(first))
+                self.assertEqual(saved["line-2"]["best_receipt"], str(second))
+                self.assertIsNone(saved["line-3"]["best_receipt"])
+                self.assertFalse(load_approved_matches(root))
+        self.build.assert_not_called()
+
     def test_qwen_rereads_the_original_before_rejecting_a_partial_candidate(self):
         for targeted, missing in ((False, "vendor"), (True, "receipt_date")):
             with self.subTest(targeted=targeted, missing=missing), tempfile.TemporaryDirectory() as temp:
@@ -1000,7 +1036,7 @@ class ReceiptMatchingTests(unittest.TestCase):
                 summary = service.run_full_matching_pipeline(messages.append, ai=LOCAL_AI)
                 factory.return_value.assert_called_once()
             self.assertEqual((summary["deterministic_updated"], summary["llm_updated"]), (0, 0))
-            self.assertIn("Open Possible Receipts", summary["notice"])
+            self.assertIn("Choose a receipt manually", summary["notice"])
             self.assertIn("Scan the 1 unreviewed receipt", summary["notice"])
             self.assertIn("1 scanned receipt", summary["notice"])
             self.assertIn("REVIEW REQUIRED: " + summary["notice"], messages)

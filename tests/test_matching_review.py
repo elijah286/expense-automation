@@ -141,21 +141,24 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.button("Approved (1)").text, "Approved (1)")
         self.navigate.assert_not_called()
 
-    async def test_possible_receipt_is_shown_for_review_without_attaching_it(self):
+    async def test_unmatched_and_not_scanned_are_distinct_even_with_internal_candidates(self):
         save_receipt_line_matches(self.data_dir, {
             "one": {
                 "best_receipt": None, "confidence": 0.0, "reason": "Review possible receipts.",
                 "review_receipts": [str(self.receipt_path)],
             },
         })
-        self.build_page()
-        self.click(self.button("Possible Receipts (1)"))
+        self.build_page(b"line=one&filter=all")
+        badges = " ".join(e.content for e in self.client.elements.values() if isinstance(e, ui.html))
+        self.assertIn('badge-unmatched">Unmatched', badges)
+        self.assertIn('badge-unmatched">Not scanned', badges)
+        self.assertNotIn("Possible receipts", badges)
+        self.assertFalse(any(
+            isinstance(e, ui.button) and "Possible Receipts" in e.text for e in self.client.elements.values()
+        ))
+        self.click(self.button("Choose receipt"))
         await asyncio.sleep(0)
-        self.assertNotIn("Second merchant", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})
-        self.build_page(b"line=one&report=__uncategorized__&filter=possible")
-        self.click(self.button("Review 1 possible receipt"))
-        await asyncio.sleep(0)
-        self.assertIn("Possible match", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})
+        self.assertIn("Select a Receipt", {e.text for e in self.client.elements.values() if isinstance(e, ui.label)})
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(load_approved_matches(self.data_dir), {})
 
@@ -175,17 +178,17 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
             return " ".join(e.content for e in self.client.elements.values() if isinstance(e, ui.html))
 
         self.assertIn('badge-high">95% High', badges())
-        self.assertIn('badge-medium">Possible receipts', badges())
+        self.assertIn('badge-unmatched">Unmatched', badges())
         self.assertNotIn("100%", badges())
         self.assertTrue(self.button("Accept All High (1)").visible)
         review["review_receipt_scores"][path] = 0
         save_receipt_line_matches(self.data_dir, matches)
         self.poll()
 
-        self.click(self.button("Review 1 possible receipt"))
+        self.click(self.button("Choose receipt"))
         await asyncio.sleep(0)
         labels = {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
-        self.assertIn("Candidate score: 0/100", labels)
+        self.assertFalse(any("Candidate score" in text for text in labels))
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(load_approved_matches(self.data_dir), {})
 

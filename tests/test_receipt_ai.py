@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 from PIL import ExifTags, Image
 
 from browser_automation import analyze_receipts_with_llm
-from expense_lines_cache import save_analyses_snapshot
+from expense_lines_cache import load_analyses_snapshot, load_receipt_state, save_analyses_snapshot
+from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
 from web.activity_log import ActivityLog
 from web.service import ExpenseService
@@ -127,6 +128,39 @@ class OpenAIReceiptTests(unittest.TestCase):
             self.assertFalse(receipts["completed.jpg"].rescan_pending)
             self.assertEqual(receipts["failed.jpg"].vendor, "Old Vendor")
             self.assertTrue(receipts["failed.jpg"].rescan_pending)
+
+    def test_removal_discards_saved_and_in_flight_scan_data_before_reimport(self):
+        for rescan in (False, True):
+            with self.subTest(rescan=rescan), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                service = ExpenseService(root)
+                old = service.import_uploaded_content("same-name.jpg", b"receipt")
+                analysis = {"source_file": old, "vendor": "Stale Vendor"}
+                state = load_receipt_state(root)
+                state["analyses"] = [analysis]
+                atomic_write_json(root / "state.json", state)
+                if rescan:
+                    save_analyses_snapshot(root, [analysis])
+
+                def finish(paths, _model, _key, *, on_each, **_kwargs):
+                    self.assertEqual(paths, [old])
+                    self.assertEqual(service.remove_receipts(paths), 1)
+                    self.assertTrue(Path(old).is_file())
+                    Path(old).unlink()
+                    fresh = service.import_uploaded_content("same-name.jpg", b"receipt")
+                    self.assertNotEqual(fresh, old)
+                    on_each(analysis)
+                    return [analysis]
+
+                with patch("browser_automation.analyze_receipts_with_llm", side_effect=finish):
+                    ai = ReceiptAIConfig("synthetic", "test-key")
+                    result = service.rescan_receipts([old], ai=ai) if rescan else service.analyze_receipts(ai=ai)
+                self.assertEqual(result, {"rescanned" if rescan else "analyzed": 0})
+                self.assertEqual(load_analyses_snapshot(root), [])
+                self.assertEqual(load_receipt_state(root)["analyses"], [])
+                document, = ExpenseService(root).get_receipts()
+                self.assertFalse(document.analyzed)
+                self.assertFalse(document.raw_analysis)
 
     def test_scan_records_printed_evidence_without_guessed_exchange_rates(self):
         client = Mock()

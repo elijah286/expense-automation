@@ -52,11 +52,8 @@ _PURCHASE_LABEL = re.compile(
     rf"(?:[ \t]*\((?P<format>{_FORMAT})\))?(?=[ \t:\n\d-])[ \t]*[:\-]?[ \t]*(?:\n[ \t]*)?(?P<value>[^\n]+)$",
     re.IGNORECASE | re.MULTILINE,
 )
-_TIMESTAMP = re.compile(
-    r"(?P<day>.+?)(?:\s+|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?"
-    r"(?:\s*(?:[AP]M|Z|[+-]\d{2}:?\d{2}))?",
-    re.IGNORECASE,
-)
+_CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:[ \t]*(?:[AP]M|Z|[+-]\d{2}:?\d{2}))?"
+_TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:\s+|T){_CLOCK}", re.IGNORECASE)
 _NON_PURCHASE_DATE = re.compile(
     r"\b(?:print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
     r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
@@ -66,6 +63,8 @@ _NON_PURCHASE_DATE = re.compile(
 )
 _NUMBERED_REPRINT = re.compile(r"reprint\s*[:#]?\s*\d{1,3}", re.IGNORECASE)
 _NUMERIC = re.compile(r"(\d{1,4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,4})\.?")
+_HEADER_DAY = re.compile(r"(?:^|[ \t])(\d{1,4}[./-]\d{1,2}[./-]\d{2,4})$")
+_HEADER_CLOCK = re.compile(rf"(?:^|[ \t]){_CLOCK}$", re.IGNORECASE)
 _EAST_ASIAN_NUMERIC = re.compile(r"(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]?")
 _BUYER_HEADER = re.compile(
     r"^(?:bill(?:ed)? to|ship(?:ped)? to|customer|cardholder|cliente|receptor|"
@@ -86,6 +85,11 @@ _MEXICAN_RFC = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _MEXICAN_ADDRESS = re.compile(r"\b(?:m[eé]xico|c\.?[ \t]*p\.?[ \t]*:?[ \t]*\d{5})\b", re.IGNORECASE)
+_US_CITY_ZIP = re.compile(
+    r"^[^\d,]+,[ \t]+(?:AK|AL|AR|AZ|CA|CO|CT|DC|DE|FL|GA|HI|IA|ID|IL|IN|KS|KY|LA|"
+    r"MA|MD|ME|MI|MN|MO|MS|MT|NC|ND|NE|NH|NJ|NM|NV|NY|OH|OK|OR|PA|RI|SC|SD|TN|TX|"
+    r"UT|VA|VT|WA|WI|WV|WY)[ \t]+\d{5}(?:-\d{4})?$"
+)
 _ORDERS = {"dmy", "mdy", "ymd"}
 
 
@@ -173,6 +177,8 @@ def _header_hints(text: str) -> tuple[set[str], str, Locale | None]:
     header = "\n".join(rows)
     if _MEXICAN_RFC.search(header) and _MEXICAN_ADDRESS.search(header):
         territory_codes.add("MX")
+    if any(_US_CITY_ZIP.fullmatch(row) for row in rows):
+        territory_codes.add("US")
     locale = next(iter(locales)) if len(locales) == 1 else None
     if len(territory_codes) > 1 or len(locales) > 1 or (
         locale and territory_codes and locale.territory not in territory_codes
@@ -301,15 +307,22 @@ def printed_purchase_date(text: str, *, allow_timestamp: bool) -> str | None:
                 _date_candidates(match["value"], declared=order, region=region, locale=month_locale) or set(),
             )
     elif allow_timestamp:
-        for row in text.splitlines():
+        rows = text.splitlines()
+        for i, row in enumerate(rows):
             if _NON_PURCHASE_DATE.search(row):
                 # A numbered copy mark after the sale time does not identify another date.
                 if evidence and _NUMBERED_REPRINT.fullmatch(row.strip(" \t*-=#|.")):
                     continue
                 return None
-            if (stamp := _TIMESTAMP.fullmatch(row.strip())) and (
-                candidates := _date_candidates(stamp["day"], declared=order, region=region, locale=locale)
-            ) is not None:
+            day = ""
+            if stamp := _TIMESTAMP.fullmatch(row.strip()):
+                day = stamp["day"]
+            elif (
+                i < min(16, len(rows) - 1) and (header_day := _HEADER_DAY.search(row.strip()))
+                and _HEADER_CLOCK.search(rows[i + 1].strip())
+            ):
+                day = header_day[1]
+            if day and (candidates := _date_candidates(day, declared=order, region=region, locale=locale)) is not None:
                 evidence.append(candidates)
     if not evidence:
         return None

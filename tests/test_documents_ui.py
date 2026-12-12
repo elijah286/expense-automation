@@ -94,6 +94,17 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.search("unmatched.png")
         self.assertIn("· USD transaction total: $0.00", self.labels())
 
+    async def test_empty_report_scope_does_not_claim_the_library_is_empty(self):
+        report = self.service.create_expense_report_group("Empty report")
+        await self.render(report.id)
+        text = " ".join(element.content for element in self.client.elements.values() if isinstance(element, ui.html))
+        self.assertIn("No receipts in this view", text)
+        self.assertNotIn("No receipts imported", text)
+        self.assertTrue(any(
+            isinstance(element, ui.link) and element.text == "Show all documents"
+            for element in self.client.elements.values()
+        ))
+
     def test_photo_taken_day_is_labeled_without_setting_the_purchase_date(self):
         path = self.data_dir / "airport.jpg"
         path.touch()
