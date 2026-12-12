@@ -5,7 +5,10 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+
+ReceiptScanState = Literal["queued", "scanning"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,7 @@ class _TaskActivity:
     progress: float | None = None
     progress_label: str = ""
     processing_items: set[str] = field(default_factory=set)
+    receipt_scans: dict[str, ReceiptScanState] = field(default_factory=dict)
     cancel_requested: bool = False
     cancel_event: threading.Event | None = None
 
@@ -88,6 +92,23 @@ class ActivityLog:
     def mark_item_done(self, item_id: str) -> None:
         with self._lock:
             self._calling_task().processing_items.discard(item_id)
+
+    def set_receipt_scan_queue(self, paths: list[str]) -> None:
+        with self._lock:
+            if task := self._tasks.get(threading.current_thread()):
+                task.receipt_scans = {path: "queued" for path in paths}
+
+    def set_receipt_scan_state(self, path: str, state: ReceiptScanState | None) -> None:
+        with self._lock:
+            if task := self._tasks.get(threading.current_thread()):
+                if state is None:
+                    task.receipt_scans.pop(path, None)
+                else:
+                    task.receipt_scans[path] = state
+
+    def get_receipt_scans(self) -> dict[str, ReceiptScanState]:
+        with self._lock:
+            return {path: state for task in self._tasks.values() for path, state in task.receipt_scans.items()}
 
     def get_entries_since(self, after_index: int = 0) -> tuple[list[LogEntry], int]:
         with self._lock:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +17,7 @@ from PIL import Image, ImageOps
 from browser_automation import build_openai_client, openai_tls_troubleshooting_hint
 from expense_match_normalize import parse_to_iso_date
 from matching.location import merchant_location, photo_near_purchase, printed_place_matches, same_merchant_place
+from matching.payments import payment_is_reserved, separate_card_payments
 from matching.pipeline import (
     DEFAULT_AMOUNT_TOLERANCE,
     DEFAULT_DATE_WINDOW_DAYS,
@@ -170,9 +171,13 @@ class _Candidate:
 
 
 def _can_reread_evidence(evidence: ReceiptMatchEvidence, *, similar_merchant: bool = False) -> bool:
-    return evidence.exact_amount and (
-        (evidence.merchant_matches or similar_merchant) if evidence.date_gap is None else
-        not evidence.merchant_matches and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
+    if evidence.date_gap is None:
+        return (
+            (evidence.merchant_matches or similar_merchant) and evidence.amount_delta is not None
+            and evidence.amount_delta <= DEFAULT_AMOUNT_TOLERANCE
+        )
+    return (
+        evidence.exact_amount and not evidence.merchant_matches and evidence.date_gap <= _AI_DATE_WINDOW_DAYS
     )
 
 
@@ -201,7 +206,8 @@ def _can_reread(evidence: ReceiptMatchEvidence, seller_similarity: float) -> boo
 
 def _seller_similarity(line: dict[str, Any], analysis: dict[str, Any], evidence: ReceiptMatchEvidence) -> float:
     if evidence.merchant_matches or not (
-        evidence.exact_amount or (evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS)
+        (evidence.amount_delta is not None and evidence.amount_delta <= DEFAULT_AMOUNT_TOLERANCE)
+        or (evidence.date_gap is not None and evidence.date_gap <= _AI_DATE_WINDOW_DAYS)
     ):
         return 0.0
     return merchant_name_similarity(str(line.get("merchant_name") or line.get("merchant") or ""),
@@ -222,14 +228,18 @@ def distinct_matching_photos(
     lines: list[dict[str, Any]], analyses: list[dict[str, Any]],
     merchant_aliases: Mapping[str, str], reserved: set[str], *,
     on_warning: Callable[[str], None], cancelled: Callable[[], bool], include_local_checks: bool = False,
+    partially_reserved: Set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """Count identical photos once without deleting files or resolving conflicting scans."""
+    """Keep equivalent photo copies together, including any reserved payments."""
     photos: list[tuple[str, dict[str, Any]]] = []
     for receipt in analyses:
         if cancelled():
             return analyses
         source = str(receipt.get("source_file") or "").strip()
         if Path(source).suffix.lower() not in _PHOTO_EXTENSIONS:
+            continue
+        if source in partially_reserved or receipt.get("card_payments"):
+            photos.append((source, receipt))
             continue
         for line in lines:
             evidence = receipt_match_evidence(line, receipt, merchant_aliases)
@@ -268,19 +278,30 @@ def distinct_matching_photos(
             groups.setdefault(key, []).append((source, receipt))
 
     duplicates: set[str] = set()
+    conflicts: set[str] = set()
     for key, group in groups.items():
         if key in used:
             duplicates.update(source for source, _ in group)
         elif len(group) > 1:
             representative = representative_receipt_copy([receipt for _, receipt in group])
-            if representative is not None:
-                duplicates.update(source for i, (source, _) in enumerate(group) if i != representative)
-    return [r for r in analyses if str(r.get("source_file") or "").strip() not in duplicates]
+            booked = [i for i, (source, _) in enumerate(group) if source in partially_reserved]
+            if len(booked) > 1 or (booked and representative is None):
+                duplicates.update(source for source, _ in group)
+            elif representative is not None:
+                preferred = booked[0] if booked else representative
+                duplicates.update(source for i, (source, _) in enumerate(group) if i != preferred)
+            elif any(r.get("card_payments") for _, r in group):
+                conflicts.update(source for source, _ in group)
+    return [
+        {**r, "card_charge_conflict": True} if source in conflicts else r
+        for r in analyses if (source := str(r.get("source_file") or "").strip()) not in duplicates
+    ]
 
 
 def _shortlist(
     line: dict[str, Any], analyses: list[dict[str, Any]], merchant_aliases: Mapping[str, str] | None,
     *, include_local_checks: bool = False,
+    reservations: Mapping[str, Set[str]] | None = None,
 ) -> list[_Candidate]:
     candidates: list[_Candidate] = []
     amount_only: list[_Candidate] = []
@@ -291,21 +312,23 @@ def _shortlist(
             continue
         seen.add(path)
         evidence = receipt_match_evidence(line, analysis, merchant_aliases)
+        if reservations and payment_is_reserved(reservations, path, evidence.receipt_payment):
+            continue
         delta, gap = evidence.amount_delta, evidence.date_gap
         nearby_date = gap is not None and gap <= _AI_DATE_WINDOW_DAYS
-        similarity = _seller_similarity(line, analysis, evidence) if include_local_checks else 0.0
+        similarity = _seller_similarity(line, analysis, evidence)
+        similar = similarity >= _MIN_MERCHANT_SIMILARITY
+        place_agrees = same_merchant_place(line.get("merchant_location"), analysis.get("merchant_location"))
         # Retain close amounts with either a nearby date or a merchant match for review.
         close_amount = delta is not None and delta <= DEFAULT_AMOUNT_TOLERANCE
-        if (close_amount and (nearby_date or evidence.merchant_matches)) or (
-            delta is None and evidence.merchant_matches and nearby_date
+        if (close_amount and (nearby_date or evidence.merchant_matches or (similar and gap is None))) or (
+            delta is None and (evidence.merchant_matches or similar) and (nearby_date or (gap is None and place_agrees))
         ) or (
             _can_reread(evidence, similarity) if include_local_checks else _can_recover_charge(evidence)
         ):
             candidates.append(_Candidate(
                 path, analysis, evidence, seller_similarity=similarity,
-                place_agrees=include_local_checks and same_merchant_place(
-                    line.get("merchant_location"), analysis.get("merchant_location"),
-                ),
+                place_agrees=place_agrees,
             ))
         elif evidence.exact_amount and gap is None:
             amount_only.append(_Candidate(path, analysis, evidence))
@@ -360,7 +383,7 @@ def _verify_printed_header(
 
 def _reread_candidate(
     candidate: _Candidate, line: dict[str, Any], app_dir: Path,
-    merchant_aliases: Mapping[str, str] | None, cache: dict[str, dict[str, Any]],
+    merchant_aliases: Mapping[str, str] | None, cache: dict[tuple[str, str], dict[str, Any]],
     printed_headers: dict[str, str],
     cancel_check: Callable[[], bool], log: Callable[[str], None],
 ) -> _Candidate:
@@ -379,30 +402,50 @@ def _reread_candidate(
     if not (_can_reread_evidence(candidate.evidence, similar_merchant=similar) or recover_charge):
         return candidate
 
-    if candidate.path not in cache:
+    region = "payment" if recover_charge else "header"
+    key = (candidate.path, region)
+    if key not in cache:
         log("Qwen: re-reading a possible receipt on this device.")
-        cache[candidate.path] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text)
-    reread = cache[candidate.path]
-    if recover_charge:
-        stated_charge = {
-            key: reread.get(key) for key in ("card_charged_amount", "card_charged_currency")
-        }
-        if reread.get("explicit_card_charge") is not True or not receipt_match_evidence(line, stated_charge).exact_amount:
-            return candidate
-    if candidate.evidence.date_gap is not None:
+        cache[key] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text, region=region)
+    reread = cache[key]
+    if candidate.evidence.date_gap is not None and reread.get("receipt_date"):
         saved_date = candidate.analysis.get("receipt_date") or candidate.analysis.get("transaction_date")
         if parse_to_iso_date(str(saved_date)) != reread.get("receipt_date"):
             return candidate
-    evidence = receipt_match_evidence(line, reread, merchant_aliases)
-    verified = _Candidate(candidate.path, reread, evidence)
-    return verified if verified.can_link else candidate
+    if recover_charge:
+        if reread.get("card_charge_conflict"):
+            return candidate
+        stated_charge = {key: reread.get(key) for key in ("card_charged_amount", "card_charged_currency")}
+        separate = bool(separate_card_payments(reread))
+        if not (
+            separate or reread.get("printed_total_verified") is True
+            or (reread.get("explicit_card_charge") is True and receipt_match_evidence(line, stated_charge).exact_amount)
+        ):
+            return candidate
+        payment_fields = (
+            "currency", "total_amount", "matched_amount", "subtotal", "tax", "tip_amount", "pre_tip_amount",
+            "card_charged_amount", "card_charged_currency", "explicit_card_charge", "card_payments", "line_items",
+        )
+        analysis = {key: value for key, value in candidate.analysis.items() if key not in payment_fields}
+        analysis.update({key: reread[key] for key in payment_fields if key in reread})
+    else:
+        old_currency = str(candidate.analysis.get("currency") or "").upper()
+        new_currency = str(reread.get("currency") or "").upper()
+        if old_currency and new_currency and old_currency != new_currency:
+            return candidate
+        analysis = {**candidate.analysis, **{
+            key: reread[key] for key in ("vendor", "receipt_date", "merchant_location") if reread.get(key)
+        }}
+    evidence = receipt_match_evidence(line, analysis, merchant_aliases)
+    verified = replace(candidate, analysis=analysis, evidence=evidence, seller_similarity=_seller_similarity(line, analysis, evidence))
+    return verified if verified.can_link or (not recover_charge and verified.review_score > candidate.review_score) else candidate
 
 
 def _candidate_details(candidate: _Candidate, *, can_attach: bool) -> dict[str, Any]:
     analysis = candidate.analysis
     fields = (
         "vendor", "receipt_date", "currency", "matched_amount", "total_amount",
-        "subtotal", "card_charged_amount", "card_charged_currency",
+        "subtotal", "tip_amount", "pre_tip_amount", "card_charged_amount", "card_charged_currency",
     )
     details = {key: analysis[key] for key in fields if analysis.get(key) is not None}
     items = analysis.get("line_items")
@@ -411,11 +454,17 @@ def _candidate_details(candidate: _Candidate, *, can_attach: bool) -> dict[str, 
             {key: item[key] for key in ("amount", "currency") if item.get(key) is not None}
             for item in items[:12] if isinstance(item, dict)
         ]
+    if payments := separate_card_payments(analysis):
+        details["separately_paid_amounts"] = [
+            {"amount": float(p.amount), "currency": p.currency} for p in payments
+        ]
     return {
         **details,
         "date_gap_days": candidate.evidence.date_gap,
         "amount_difference": candidate.evidence.amount_delta,
         "merchant_agrees": candidate.evidence.merchant_matches,
+        **({"merchant_spelling_similarity": round(candidate.seller_similarity, 2)} if candidate.seller_similarity else {}),
+        **({"merchant_place_agrees": True} if candidate.place_agrees else {}),
         "review_only": not (can_attach and candidate.can_link),
         **({"merchant_and_date_verified_from_printed_header": True} if candidate.printed_header else {}),
     }
@@ -452,6 +501,8 @@ def _linked_result(
     gap = selected.evidence.date_gap
     if location_tiebreak:
         reason = "Merchant location helped distinguish this receipt. Review the match before accepting."
+    elif selected.evidence.receipt_payment:
+        reason = "Matched a separately stated card payment by merchant, date, and amount."
     elif selected.printed_header:
         reason = "Verified by the printed store header, purchase date, and stated charge."
     elif selected.evidence.merchant_variant:
@@ -463,6 +514,7 @@ def _linked_result(
     ) else 0.75
     return {
         "best_receipt": selected.path,
+        **({"receipt_payment": selected.evidence.receipt_payment} if selected.evidence.receipt_payment else {}),
         "confidence": min(score / 100, confidence_cap),
         "decision": "match",
         "reason": reason,
@@ -519,15 +571,18 @@ def match_one_expense_line_to_receipts(
     on_status: Callable[[str], None] | None = None,
     app_dir: Path | None = None,
     cancel_check: Callable[[], bool] | None = None,
-    local_rereads: dict[str, dict[str, Any]] | None = None,
+    local_rereads: dict[tuple[str, str], dict[str, Any]] | None = None,
     printed_headers: dict[str, str] | None = None,
+    reservations: Mapping[str, Set[str]] | None = None,
 ) -> dict[str, Any]:
     """Match one transaction without turning uncertainty into a receipt link."""
     log = on_status or (lambda _s: None)
     lid = str(line.get("line_id") or "").strip()
     if not lid:
         raise ValueError("A transaction ID is required for receipt matching.")
-    shortlist = _shortlist(line, analyses, merchant_aliases, include_local_checks=ai.mode == "local")
+    shortlist = _shortlist(
+        line, analyses, merchant_aliases, include_local_checks=ai.mode == "local", reservations=reservations,
+    )
     if not shortlist:
         result = _no_link("No receipt had corroborating amount, merchant, and date evidence.")
         result["review_receipts"] = []
@@ -547,6 +602,11 @@ def match_one_expense_line_to_receipts(
                 c.path: _reread_candidate(c, line, app_dir, merchant_aliases, cache, headers, cancelled, log)
                 for c in reread[:_MAX_CANDIDATES]
             }
+            if reservations:
+                verified = {
+                    path: checked for path, checked in verified.items()
+                    if not payment_is_reserved(reservations, path, checked.evidence.receipt_payment)
+                }
             shortlist = _rank_shortlist([verified.get(c.path, c) for c in shortlist], local=True)
             if len(reread) > _MAX_CANDIDATES:
                 link_blocker = "Only the strongest originals were re-checked. More plausible receipts need review."
@@ -597,6 +657,8 @@ def match_one_expense_line_to_receipts(
         if str(other.get("line_id") or "").strip() == lid or not amounts_indistinguishable(line, other):
             continue
         evidence = receipt_match_evidence(other, best.analysis, merchant_aliases)
+        if evidence.receipt_payment and evidence.receipt_payment != best.evidence.receipt_payment:
+            continue
         if (
             best.printed_header
             and charge_printed_in_receipt(other, best.printed_header)
@@ -629,6 +691,8 @@ def match_one_expense_line_to_receipts(
         "The app computed amount_difference in the transaction currency, date_gap_days, and merchant_agrees. "
         "Trust these checks: merchant_agrees includes known billing aliases and descriptor prefixes, "
         "and the amount check includes an explicitly charged card amount or split component. "
+        "Use merchant spelling and place agreement as supporting evidence. Missing fields are unknown. "
+        "A pre-tip amount is not a final charge. "
     )
     if any(candidate.printed_header for candidate in candidates.values()):
         prompt += (

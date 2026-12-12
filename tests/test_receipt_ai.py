@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from browser_automation import analyze_receipts_with_llm
+from expense_lines_cache import save_analyses_snapshot
+from receipt_ai import ReceiptAIConfig
 from web.activity_log import ActivityLog
 from web.service import ExpenseService
 
@@ -68,6 +70,31 @@ class OpenAIReceiptTests(unittest.TestCase):
                 {"type": "input_file", "file_id": "synthetic-pdf-id"}, pdf_request.kwargs["input"][0]["content"],
             )
             client.files.delete.assert_called_once_with("synthetic-pdf-id")
+
+    def test_rescan_saves_a_completed_receipt_before_a_later_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = [root / name for name in ("completed.jpg", "failed.jpg")]
+            for path in paths:
+                path.touch()
+            sources = [str(path) for path in paths]
+            save_analyses_snapshot(root, [{"source_file": source, "vendor": "Old Vendor"} for source in sources])
+            service = ExpenseService(root)
+
+            def interrupted_scan(paths, _model, _key, *, on_start, on_each, **_kwargs):
+                on_start(paths[0])
+                on_each({"source_file": paths[0], "vendor": "New Vendor"})
+                on_start(paths[1])
+                raise RuntimeError("Synthetic provider error")
+
+            with patch("browser_automation.analyze_receipts_with_llm", side_effect=interrupted_scan):
+                result = service.rescan_receipts(sources, ai=ReceiptAIConfig("synthetic", "test-key"))
+            self.assertEqual(result, {"error": "Synthetic provider error"})
+            receipts = {receipt.filename: receipt for receipt in ExpenseService(root).get_receipts()}
+            self.assertEqual(receipts["completed.jpg"].vendor, "New Vendor")
+            self.assertFalse(receipts["completed.jpg"].rescan_pending)
+            self.assertEqual(receipts["failed.jpg"].vendor, "Old Vendor")
+            self.assertTrue(receipts["failed.jpg"].rescan_pending)
 
     def test_scan_records_printed_evidence_without_guessed_exchange_rates(self):
         client = Mock()

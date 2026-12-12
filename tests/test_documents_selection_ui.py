@@ -59,9 +59,12 @@ snapshot_released = Event()
 read_receipts = module.svc.get_receipts
 module.svc.get_receipts = get_receipts
 
-def scan(paths, *, on_status, cancel_check, on_each):
+def scan(paths, *, on_status, cancel_check, on_start, on_each):
     results = []
     for path in paths:
+        if cancel_check():
+            break
+        on_start(path)
         if not steps.acquire(timeout=30):
             raise TimeoutError("Test did not advance scan")
         if cancel_check():
@@ -254,7 +257,13 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(header).to_have_text("Scanned")
             for filename in ("receipt-000.png", "receipt-001.pdf"):
                 row = rows.filter(has_text=filename)
-                expect(row.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+                check = row.get_by_role("img", name="Scanned", exact=True)
+                expect(check).to_be_visible()
+                thumbnail = row.locator(".receipt-thumbnail").bounding_box()
+                vendor = row.locator(".receipt-vendor").bounding_box()
+                check_bounds = check.bounding_box()
+                self.assertGreaterEqual(check_bounds["x"], thumbnail["x"] + thumbnail["width"])
+                self.assertLess(check_bounds["x"] + check_bounds["width"], vendor["x"])
                 expect(row.get_by_role("checkbox")).not_to_be_checked()
             unscanned = rows.filter(has_text="unreviewed.png")
             expect(unscanned.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
@@ -483,16 +492,100 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             rail.get_by_role("button", name="Close panel").click()
             expect(rail).not_to_be_in_viewport()
 
+    def test_document_splitter_reflows_table_without_creating_page_overflow(self):
+        with self._documents_page(count=3) as page:
+            table = page.get_by_role("region", name="Receipts table")
+            workspace = page.locator(".detail-workspace")
+            page.set_viewport_size({"width": 1820, "height": 800})
+            bounds = workspace.bounding_box()
+            self.assertLessEqual(table.bounding_box()["x"] - bounds["x"], 24)
+            self.assertGreaterEqual(table.bounding_box()["width"], bounds["width"] - 48)
+
+            page.set_viewport_size({"width": 1180, "height": 800})
+            closed_width = table.bounding_box()["width"]
+            page.get_by_text("Cafe 000", exact=True).click()
+            rail = self._assert_full_width_detail_rail(page)
+            grip = rail.get_by_role("separator", name="Resize detail panel")
+            expect(grip).to_have_attribute("aria-valuenow", re.compile(r"\d+"))
+            width = int(grip.get_attribute("aria-valuenow"))
+            self.assertAlmostEqual(table.bounding_box()["width"], closed_width - width, delta=1)
+
+            handle = grip.bounding_box()
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x - 48, y, steps=4)
+            page.mouse.up()
+            expect(grip).to_have_attribute("aria-valuenow", str(width + 48))
+            grip.press("ArrowRight")
+            expect(grip).to_have_attribute("aria-valuenow", str(width + 24))
+
+            grip.press("End")
+            max_width = int(grip.get_attribute("aria-valuemax"))
+            expect(grip).to_have_attribute("aria-valuenow", str(max_width))
+            bounds = table.bounding_box()
+            self.assertAlmostEqual(bounds["width"], closed_width - max_width, delta=1)
+            self.assertLessEqual(bounds["x"] + bounds["width"], rail.bounding_box()["x"])
+            self.assertTrue(table.evaluate("element => element.scrollWidth > element.clientWidth"))
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"))
+            table.evaluate("element => { element.scrollLeft = element.scrollWidth; }")
+            expect(table.get_by_text("Status", exact=True)).to_be_in_viewport(ratio=1)
+
+            grip.press("Home")
+            expect(grip).to_have_attribute("aria-valuenow", grip.get_attribute("aria-valuemin"))
+            rail.get_by_role("button", name="Close panel").click()
+            expect(rail).to_be_hidden()
+            self.assertAlmostEqual(table.bounding_box()["width"], closed_width, delta=1)
+
+    def test_narrow_documents_open_details_above_list_and_return_to_the_row(self):
+        with self._documents_page(count=36) as page:
+            page.set_viewport_size({"width": 640, "height": 640})
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("window.did_handshake === true")
+            target = page.get_by_text("Hotel 025", exact=True)
+            target.scroll_into_view_if_needed()
+            scroll = page.evaluate("scrollY")
+            self.assertGreater(scroll, 1000)
+            target.click()
+
+            rail = self._assert_full_width_detail_rail(page)
+            expect(rail.locator(".detail-rail-resize")).to_be_hidden()
+            expect(rail.get_by_label("Vendor", exact=True)).to_have_value("Hotel 025")
+            table = page.get_by_role("region", name="Receipts table")
+            bounds = rail.bounding_box()
+            self.assertGreaterEqual(table.bounding_box()["y"], bounds["y"] + bounds["height"])
+            rail.get_by_role("button", name="Close panel").click()
+            expect(rail).to_be_hidden()
+            expect(target).to_be_in_viewport()
+            expect(table).to_be_focused()
+            self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
+
     def test_matching_detail_rail_fits_expanded_bulk_and_narrow_views(self):
         with self._documents_page(count=3, include_linked=True) as page:
             page.goto("/matching?line=matched")
             rail = self._assert_full_width_detail_rail(page)
             expect(rail.get_by_role("button", name="Accept", exact=True)).to_be_visible()
+            table = page.get_by_role("region", name="Matches table")
+            table_width = table.bounding_box()["width"]
+            preview = rail.locator(".match-receipt-preview")
+            preview_id = preview.get_attribute("id")
+            page.wait_for_function("document.querySelector('.match-receipt-preview .receipt-preview-viewport')?.receiptPreview")
+            preview.locator(".receipt-preview-viewport").evaluate("element => element.receiptPreview.zoom(2)")
             normal_width = rail.bounding_box()["width"]
             rail.get_by_role("button", name="Widen panel").click()
             expect(rail.get_by_role("button", name="Narrow panel")).to_be_visible()
-            self.assertGreater(rail.bounding_box()["width"], normal_width + 300)
+            width = rail.bounding_box()["width"]
+            self.assertGreater(width, normal_width + 300)
+            self.assertAlmostEqual(table.bounding_box()["width"], table_width - (width - normal_width), delta=1)
+            expect(preview).to_have_attribute("id", preview_id)
+            page.wait_for_function("""() => {
+                const image = document.querySelector(".match-receipt-preview img");
+                return image.getBoundingClientRect().height >= image.parentElement.clientHeight * 1.99;
+            }""")
             self._assert_full_width_detail_rail(page)
+            rail.get_by_role("button", name="Narrow panel").click()
+            expect(rail.get_by_role("button", name="Widen panel")).to_be_visible()
+            self.assertAlmostEqual(table.bounding_box()["width"], table_width, delta=1)
 
             rail.get_by_role("button", name="Close panel").click()
             expect(rail).not_to_be_in_viewport()
@@ -506,10 +599,23 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.set_viewport_size({"width": 375, "height": 640})
             page.goto("/matching?line=matched")
             rail = self._assert_full_width_detail_rail(page)
-            rail.get_by_role("button", name="Widen panel").click()
-            expect(rail.get_by_role("button", name="Narrow panel")).to_be_in_viewport(ratio=1)
-            self._assert_full_width_detail_rail(page)
+            expect(rail.locator(".detail-rail-resize")).to_be_hidden()
+            expect(rail.get_by_role("button", name="Widen panel")).to_be_hidden()
             expect(rail.get_by_role("button", name="Close panel")).to_be_in_viewport(ratio=1)
+            bounds = rail.bounding_box()
+            self.assertGreaterEqual(table.bounding_box()["y"], bounds["y"] + bounds["height"])
+
+    def test_matching_shows_scan_check_next_to_the_linked_receipt_thumbnail(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            page.goto("/matching")
+            cell = page.locator(".match-receipt-cell").filter(has_text="Cafe 000")
+            check = cell.get_by_role("img", name="Scanned", exact=True)
+            thumbnail = cell.locator(".receipt-thumbnail img")
+            expect(check).to_be_in_viewport(ratio=1)
+            expect(thumbnail).to_have_attribute("src", re.compile(r"&thumbnail=true$"))
+            bounds = thumbnail.bounding_box()
+            self.assertAlmostEqual(check.bounding_box()["x"], bounds["x"] + bounds["width"] + 6, delta=1)
+            expect(page.get_by_role("region", name="Matches table").get_by_role("img", name="Scanned")).to_have_count(1)
 
     def test_matching_shows_rich_description_in_table_and_detail(self):
         with self._documents_page(count=3, include_linked=True) as page:
@@ -582,7 +688,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 "Deselecting all re-created the receipt rows",
             )
 
-            sort = page.locator(".sortable-header").first
+            sort = page.locator(".sortable-header").filter(has_text="Vendor / File")
             sort.click()
             expect(sort).to_have_text("Vendor / File \u25b2")
             sort.click()
@@ -615,7 +721,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             def checkbox(vendor):
                 return rows.filter(has=page.get_by_text(vendor, exact=True)).get_by_role("checkbox")
 
-            page.get_by_text("Status", exact=True).click()
+            table = page.get_by_role("region", name="Receipts table")
+            table.locator(".sortable-header.receipt-status").click()
             expect(rows.last).to_contain_text("Cafe 001")  # The used receipt moves to the end.
             checkbox("Hotel 006").click()
             checkbox("Hotel 003").click()
@@ -764,6 +871,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             self.assertTrue(page.request.post(advance).ok)
             expect(banner).to_be_hidden()
             expect(resume).to_be_visible()
+            expect(rows.locator(".receipt-scan-progress")).to_have_count(0)
+            expect(rows.locator(".receipt-status-badge").filter(has_text="Rescan pending")).to_have_count(1)
             expect(rows.get_by_text(re.compile(r"^Scanned receipt-00[12]$"))).to_have_count(1)
             expect(rows.get_by_text(re.compile(r"^Cafe 00[12]$"))).to_have_count(1)
 
@@ -783,6 +892,65 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.reload()
             expect(resume).to_be_hidden()
 
+    def test_rescan_marks_only_its_batch_and_updates_rows_before_it_finishes(self):
+        with self._documents_page(count=4, scan_mode="openai") as page:
+            rows = page.locator(".receipt-card")
+            first, second, third, untouched = (rows.filter(has_text=f"receipt-{i:03d}.") for i in range(4))
+            untouched_id = untouched.get_attribute("id")
+            for row in (first, second, third):
+                row.get_by_role("checkbox").click()
+            page.get_by_role("button", name="Rescan selected", exact=True).click()
+            page.get_by_role("button", name="Continue with OpenAI", exact=True).click()
+
+            banner = page.get_by_role("region", name="Background activity")
+            expect(first.get_by_role("img", name="Scanning", exact=True)).to_be_visible()
+            expect(second.get_by_role("img", name="Queued", exact=True)).to_be_visible()
+            expect(third.get_by_role("img", name="Queued", exact=True)).to_be_visible()
+            expect(untouched.locator(".receipt-scan-progress")).to_have_count(0)
+
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(banner).to_contain_text("1/3 scanned")
+            expect(first).to_contain_text("Scanned receipt-000")
+            expect(first).to_contain_text("USD 18.5")
+            expect(first).to_contain_text("2026-03-19")
+            expect(first.locator(".receipt-scan-progress")).to_have_count(0)
+            expect(second.get_by_role("img", name="Scanning", exact=True)).to_be_visible()
+            expect(third.get_by_role("img", name="Queued", exact=True)).to_be_visible()
+            expect(untouched).to_have_attribute("id", untouched_id)
+
+            for _ in range(2):
+                self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(banner).to_be_hidden()
+            expect(third).to_contain_text("Scanned receipt-002")
+            expect(rows.locator(".receipt-scan-progress")).to_have_count(0)
+
+    def test_clear_selected_scan_data_keeps_other_scans_and_receipts(self):
+        with self._documents_page(count=3, include_linked=True) as page:
+            rows = page.locator(".receipt-card")
+            selected = [rows.filter(has_text=f"receipt-{i:03d}.") for i in (0, 1)]
+            other = rows.filter(has_text="receipt-002.")
+            for row in selected:
+                row.get_by_role("checkbox").click()
+            action = page.get_by_role("button", name="Clear selected scan data", exact=True)
+            action.click()
+            dialog = page.get_by_role("dialog", name="Clear receipt scan data")
+            expect(dialog).to_contain_text("2 selected receipts")
+            dialog.get_by_role("button", name="Cancel", exact=True).click()
+            for row in selected:
+                expect(row.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+
+            action.click()
+            dialog.get_by_role("button", name="Clear Selected Scan Data", exact=True).click()
+            for row in selected:
+                expect(row.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
+            expect(action).to_be_disabled()
+            expect(other.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+            expect(rows).to_have_count(3)
+            page.reload()
+            for row in selected:
+                expect(row.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
+            expect(other.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+
     def test_bulk_rescan_banner_reports_progress_and_returns_to_the_scoped_page(self):
         with self._documents_page(count=2, scan_mode="openai") as page:
             documents_url = page.url
@@ -795,7 +963,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             banner = page.get_by_role("region", name="Background activity")
             status = banner.get_by_role("status")
             progress = banner.get_by_role("progressbar")
-            open_terminal = banner.get_by_role("button", name="Open Terminal", exact=True)
+            open_terminal = banner.get_by_role("button", name="Open Status", exact=True)
+            expect(page.locator("#terminal-header .terminal-title")).to_have_text("Status")
             badge = page.locator("#terminal-badge-text")
             terminal = page.locator("#terminal-content")
             at_start = "Receipt Rescan (0%, 0/2 scanned)"
@@ -847,7 +1016,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(banner).to_be_visible()
             page.goto(urllib.parse.urljoin(documents_url, "/history"))
             terminal = page.locator("#terminal-content")
-            banner.get_by_role("button", name="Open Terminal", exact=True).click()
+            banner.get_by_role("button", name="Open Status", exact=True).click()
             expect(terminal).to_be_visible()
             self.assertTrue(page.url.startswith(documents_url + "&receipt="))
             expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 001")
@@ -867,7 +1036,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             banner = page.get_by_role("region", name="Background activity")
             terminal = page.locator("#terminal-content")
             preview = page.locator(".detail-side-drawer img")
-            banner.get_by_role("button", name="Open Terminal", exact=True).click()
+            banner.get_by_role("button", name="Open Status", exact=True).click()
             page.get_by_placeholder("Search receipts…").fill("receipt-001.pdf")
             expect(page.locator(".receipt-card")).to_have_count(1)
 
@@ -928,7 +1097,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(banner.get_by_role("status")).to_contain_text("50% · 1/2 scanned")
             expect(progress).to_have_attribute("value", "50")
             expect(terminal).to_be_hidden()
-            banner.get_by_role("button", name="Open Terminal").click()
+            banner.get_by_role("button", name="Open Status").click()
             expect(page).to_have_url(documents_url)
             expect(terminal).to_be_visible()
             expect(terminal).to_contain_text("Total: 18.50 USD")

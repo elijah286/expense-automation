@@ -186,6 +186,19 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(load_approved_matches(self.data_dir), {})
 
+    async def test_linked_receipt_indicator_updates_when_scan_data_is_cleared(self):
+        def receipt_status():
+            return next(
+                e.content for e in self.client.elements.values()
+                if isinstance(e, ui.html) and "match-receipt-cell" in e.parent_slot.parent.classes
+            )
+
+        self.assertIn('aria-label="Scanned"', receipt_status())
+        self.receipt.analyzed = False
+        self.poll()
+        self.assertIn('aria-label="Not scanned"', receipt_status())
+        self.assertEqual(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"], str(self.receipt_path))
+
     async def test_displays_model_category_and_city_without_a_category_picker(self):
         atomic_write_json(self.service._settings_path(), {
             "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,
@@ -231,8 +244,8 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.button("Rejected").enabled)
         self.assertEqual(load_approved_matches(self.data_dir), {})
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
-        drawers = [e for e in self.client.elements.values() if isinstance(e, ui.right_drawer)]
-        self.assertTrue(drawers[0].value)
+        rail = next(e for e in self.client.elements.values() if "detail-side-drawer" in e.classes)
+        self.assertTrue(rail.visible)
         self.assertTrue(any(isinstance(e, ui.label) and e.text == "First merchant"
                             and "text-lg" in e.classes for e in self.client.elements.values()))
         self.navigate.assert_not_called()

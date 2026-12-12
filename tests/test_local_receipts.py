@@ -20,7 +20,7 @@ from expense_lines_cache import (
 from local_qwen import (
     LOCAL_MODEL_NAME, LocalScanCancelled, _Asset, _download, _read_image, _unpack_runtime, install_local_qwen,
 )
-from local_receipts import _merge_pages, analyze_receipts_locally, recover_purchase_date
+from local_receipts import _merge_pages, analyze_receipts_locally, recover_purchase_date, reread_receipt_for_matching
 from matching.pipeline import receipt_match_evidence
 from matching.receipt_dates import printed_purchase_date
 from persistence.atomic_json import atomic_write_json
@@ -36,6 +36,62 @@ _RECEIPT = {
 
 
 class LocalReceiptTests(unittest.TestCase):
+    def test_focused_reread_keeps_small_payment_text_larger_than_full_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "long-receipt.png"
+            original = Image.new("RGB", (850, 3000), "white")
+            draw = ImageDraw.Draw(original)
+            draw.rectangle((0, 0, 849, 250), fill="red")
+            draw.rectangle((0, 2750, 849, 2999), fill="blue")
+            original.save(path)
+            observed = []
+
+            def read(crop, _cancelled):
+                with Image.open(crop) as image:
+                    mid = image.width // 2
+                    observed.append((image.width, image.getpixel((mid, 10)), image.getpixel((mid, image.height - 10))))
+                return _RECEIPT
+
+            with patch("local_receipts.local_reader", return_value=read), patch(
+                "local_receipts.supports_purchase_date_recovery", return_value=False,
+            ):
+                analyze_receipts_locally([str(path)], Path(temp), on_status=lambda _: None, cancel_check=lambda: False)
+                reread_receipt_for_matching(path, Path(temp), lambda: False, region="header")
+                reread_receipt_for_matching(path, Path(temp), lambda: False, region="payment")
+            full, header, payment = observed
+            self.assertGreater(header[0], full[0] * 1.5)
+            self.assertGreater(payment[0], full[0] * 1.5)
+            self.assertGreater(header[1][0], 240)
+            self.assertGreaterEqual(min(header[2]), 240)
+            self.assertGreaterEqual(min(payment[1]), 240)
+            self.assertGreater(payment[2][2], 240)
+
+    def test_printed_tip_does_not_make_an_authorization_or_item_a_charge(self):
+        merged = _merge_pages([{
+            **_RECEIPT, "total_amount": 30, "subtotal": 24, "tax": 2, "tip_amount": 4,
+            "pre_tip_amount": 26, "card_charged_amount": 26, "card_charged_currency": "USD",
+            "card_charge_label": "Card payment",
+            "card_payments": [
+                {"amount": 26, "currency": "USD", "label": "Pre-tip amount"},
+                {"amount": 4, "currency": "USD", "label": "Tip"},
+            ],
+        }])
+        transaction = {"merchant_name": "Sample Cafe", "transaction_date": "2026-03-19", "currency": "USD"}
+        self.assertEqual((merged["pre_tip_amount"], merged["tip_amount"]), (26, 4))
+        for amount in (24, 26, 4):
+            self.assertFalse(receipt_match_evidence({**transaction, "amount": amount}, merged).exact_amount)
+        self.assertTrue(receipt_match_evidence({**transaction, "amount": 30}, merged).exact_amount)
+
+    def test_card_charge_repeated_in_components_does_not_make_an_fx_conflict(self):
+        scanned = _merge_pages([{
+            **_RECEIPT, "currency": "EUR", "total_amount": 16.25,
+            "card_charged_amount": 18.50, "card_charged_currency": "USD", "card_charge_label": "Card charged",
+            "card_payments": [{"amount": 18.50, "currency": "USD", "label": "Card charged"}],
+        }])
+        transaction = {"merchant_name": "Sample Cafe", "transaction_date": "2026-03-19", "currency": "USD", "amount": 18.50}
+        self.assertTrue(receipt_match_evidence(transaction, scanned).exact_amount)
+        self.assertEqual(scanned["card_payments"], [])
+
     def test_conflicting_pages_leave_total_blank_for_review(self):
         merged = _merge_pages([_RECEIPT, {**_RECEIPT, "total_amount": 25.50}])
         self.assertEqual(merged["receipt_date"], "2026-03-19")

@@ -7,10 +7,14 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import LOCAL_MODEL_NAME, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalScanCancelled, local_reader
+from matching.payments import (
+    CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
+)
 from matching.receipt_dates import printed_purchase_date, read_printed_date
 from receipt_previews import PDF_RENDERER
 
@@ -20,37 +24,50 @@ _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
 _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp"}
-_CARD_LABEL = (
-    r"(?:card (?:charge(?:d)?|payment)|(?:amount )?charged to (?:the |your )?card|"
-    r"(?:paid|payment) (?:by|with) (?:credit |debit )?card|"
-    r"pago con tarjeta|importe (?:cargado|cobrado) a (?:la )?tarjeta)"
-)
-_ACTUAL_CARD_LABEL = re.compile(_CARD_LABEL, re.IGNORECASE)
 _PRINTED_MONEY = r"-?(?:\d{1,3}(?:[., ']\d{3})+|\d{1,12})(?:[.,]\d{1,2})?"
 _PRINTED_CARD_CHARGE = re.compile(
-    rf"^[ \t]*{_CARD_LABEL}[ \t]*:?[ \t]*(?:\n[ \t]*)?"
+    rf"^[ \t]*{CARD_CHARGE_LABEL}[ \t]*:?[ \t]*(?:\n[ \t]*)?"
     rf"(?:([A-Z]{{3}})[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}))[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+_PRINTED_TOTAL = re.compile(
+    rf"^[ \t]*(?:final (?:card )?total|grand total|total(?: (?:paid|pagado|a pagar))?)[ \t]*:?[ \t]*"
+    rf"(?:([A-Z]{{3}})[ \t]*({_PRINTED_MONEY})|({_PRINTED_MONEY})[ \t]*([A-Z]{{3}}))[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+ReceiptRegion = Literal["header", "payment"]
 
 
-def _pdf_images(path: Path) -> Iterator[Image.Image]:
+def _region(height: int, region: ReceiptRegion | None) -> tuple[int, int]:
+    if region == "header":
+        return 0, (height * 3 + 4) // 5
+    if region == "payment":
+        return height * 2 // 5, height
+    return 0, height
+
+
+def _pdf_images(path: Path, region: ReceiptRegion | None) -> Iterator[Image.Image]:
     import pymupdf
 
     with pymupdf.open(path) as document:
         if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
             raise RuntimeError(f"{path.name} must be an unlocked PDF with 1 to {_MAX_PAGES} pages.")
         for page in document:
-            scale = min(3.0, _PIXELS / max(page.rect.width, page.rect.height))
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            box = page.rect
+            clip = box
+            if region and box.height > box.width and box.height > 1:
+                start, end = _region(round(box.height), region)
+                clip = pymupdf.Rect(box.x0, box.y0 + start, box.x1, min(box.y0 + end, box.y1))
+            scale = min(3.0, _PIXELS / max(clip.width, clip.height))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False)
             yield Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
 
-def _images(path: Path) -> Iterator[Image.Image]:
+def _images(path: Path, region: ReceiptRegion | None = None) -> Iterator[Image.Image]:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise RuntimeError(f"{path.name} is too large for local scanning (limit: 64 MiB).")
     if path.suffix.lower() == ".pdf":
-        pages = _pdf_images(path)
+        pages = _pdf_images(path, region)
         try:
             # Release the PDF worker between pages, including while the model runs.
             while (image := PDF_RENDERER.submit(next, pages, None).result()) is not None:
@@ -68,8 +85,12 @@ def _images(path: Path) -> Iterator[Image.Image]:
             # Phone JPEGs can contain a secondary image; frame zero is the visible photo.
             if is_primary_jpeg:
                 image.seek(0)
-            image.thumbnail((_PIXELS, _PIXELS))
-            yield ImageOps.exif_transpose(image).convert("RGB")
+            upright = ImageOps.exif_transpose(image)
+            if region and upright.height > max(upright.width, _PIXELS):
+                start, end = _region(upright.height, region)
+                upright = upright.crop((0, start, upright.width, end))
+            upright.thumbnail((_PIXELS, _PIXELS))
+            yield upright.convert("RGB")
     except (UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise RuntimeError(f"Could not read {path.name} locally. Try a JPEG, PNG or PDF.") from exc
 
@@ -78,9 +99,9 @@ def _text(value: object) -> str:
     return value.strip()[:160] if isinstance(value, str) else ""
 
 
-def _printed_card_charges(text: str) -> set[tuple[float, str]]:
+def _printed_amounts(text: str, pattern: re.Pattern[str]) -> set[tuple[float, str]]:
     result: set[tuple[float, str]] = set()
-    for prefix, first, second, suffix in _PRINTED_CARD_CHARGE.findall(text):
+    for prefix, first, second, suffix in pattern.findall(text):
         token = first or second
         decimal = re.search(r"[.,]\d{1,2}$", token)
         integral = token[:decimal.start()] if decimal else token
@@ -161,7 +182,7 @@ def _currency(value: object) -> str:
 def _amount(value: object) -> float | None:
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not -10**12 < value < 10**12:
         return None
-    return round(float(value), 2)
+    return round(float(value), 6)
 
 
 def _only(values: set):
@@ -199,7 +220,7 @@ def _merge_pages(pages: list[dict]) -> dict:
         (amount, currency) for page in pages
         if (amount := _amount(page.get("card_charged_amount"))) is not None
         and (currency := _currency(page.get("card_charged_currency")))
-        and _ACTUAL_CARD_LABEL.fullmatch(_text(page.get("card_charge_label")).rstrip(":"))
+        and is_explicit_card_label(page.get("card_charge_label"))
     }
     total = _only({amount for amount, _ in totals})
     currency = _only({cur for _, cur in totals if cur}) if total is not None else None
@@ -210,10 +231,22 @@ def _merge_pages(pages: list[dict]) -> dict:
         "matched_amount": total,
         "currency": currency or "",
     }
+    for field in ("subtotal", "tax", "tip_amount", "pre_tip_amount"):
+        if (value := _only({amount for page in pages if (amount := _amount(page.get(field))) is not None})) is not None:
+            result[field] = value
+    components: list[dict] = []
+    for page in pages:
+        rows = page.get("card_payments")
+        if isinstance(rows, list):
+            for item in rows[:MAX_CARD_PAYMENTS + 1]:
+                if isinstance(item, dict) and item not in components:
+                    components.append(item)
+    result["card_payments"] = components
     charge = _only(charge_pairs)
     if charge:
         result.update(card_charged_amount=charge[0], card_charged_currency=charge[1], explicit_card_charge=True)
-    elif len(charge_pairs) > 1:
+    normalize_card_payments(result)
+    if len(charge_pairs) > 1 and not result["card_payments"]:
         result["card_charge_conflict"] = True
     locations = {
         (city, _text(page.get("merchant_region")), _text(page.get("merchant_country")))
@@ -230,11 +263,18 @@ def _merge_pages(pages: list[dict]) -> dict:
 def _with_printed_facts(path: Path, result: dict, text: str) -> dict:
     if (day := printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")) is not None:
         result["receipt_date"] = day
-    if charges := _printed_card_charges(text):
+    if final := _only(_printed_amounts(text, _PRINTED_TOTAL)):
+        if result.get("total_amount") in (None, final[0]) and result.get("currency") in ("", final[1]):
+            result.update(total_amount=final[0], matched_amount=final[0], currency=final[1], printed_total_verified=True)
+    if charges := _printed_amounts(text, _PRINTED_CARD_CHARGE):
         result.pop("card_charged_amount", None)
         result.pop("card_charged_currency", None)
         result.pop("explicit_card_charge", None)
-        if not result.get("card_charge_conflict") and (charge := _only(charges)):
+        if payments := separate_card_payments(result):
+            supported = {(float(p.amount), p.currency) for p in payments}
+            if not charges <= supported:
+                result["card_charge_conflict"] = True
+        elif not result.get("card_charge_conflict") and (charge := _only(charges)):
             result.update(card_charged_amount=charge[0], card_charged_currency=charge[1], explicit_card_charge=True)
         else:
             result["card_charge_conflict"] = True
@@ -244,10 +284,10 @@ def _with_printed_facts(path: Path, result: dict, text: str) -> dict:
 
 def _read_pages(
     path: Path, picture: Path, reader: Callable[[Path, Callable[[], bool]], dict],
-    cancel_check: Callable[[], bool],
+    cancel_check: Callable[[], bool], *, region: ReceiptRegion | None = None,
 ) -> list[dict]:
     pages = []
-    for image in _images(path):
+    for image in _images(path, region):
         if cancel_check():
             raise LocalScanCancelled()
         image.save(picture, quality=91)
@@ -266,9 +306,17 @@ def read_receipt_details_locally(
 
 
 def reread_receipt_for_matching(
-    path: Path, app_dir: Path, cancel_check: Callable[[], bool], *, receipt_text: str = "",
+    path: Path, app_dir: Path, cancel_check: Callable[[], bool], *,
+    receipt_text: str = "", region: ReceiptRegion = "header",
 ) -> dict:
-    pages = read_receipt_details_locally(path, app_dir, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, cancel_check)
+    focus = (
+        "This view focuses on the seller header and printed purchase date. "
+        if region == "header" else
+        "This view focuses on the payment section. Distinguish the final paid total, tip, and any separate payments. "
+    )
+    reader = local_reader(app_dir, prompt=focus + RECEIPT_SCAN_PROMPT, schema=RECEIPT_SCAN_SCHEMA)
+    with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
+        pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
     return _with_printed_facts(path, _merge_pages(pages), receipt_text)
 
 
@@ -279,6 +327,7 @@ def analyze_receipts_locally(
     on_status: Callable[[str], None],
     cancel_check: Callable[[], bool],
     on_each: Callable[[dict], None] | None = None,
+    on_start: Callable[[str], None] | None = None,
 ) -> list[dict]:
     if not receipt_paths or cancel_check():
         return []
@@ -289,6 +338,8 @@ def analyze_receipts_locally(
         for source in receipt_paths:
             if cancel_check():
                 break
+            if on_start:
+                on_start(source)
             path = Path(source)
             on_status(f"Scanning on this device with Qwen: {path.name}")
             try:

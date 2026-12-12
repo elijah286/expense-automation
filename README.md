@@ -223,11 +223,11 @@ On macOS, if you previously enabled secure storage, the app asks before trying t
 
 Changing modes keeps existing receipt analyses and matches. To reprocess receipts with the newly selected provider, select them in **Documents** and choose **Rescan**. If there are no unreviewed receipts or interrupted rescans, **Scan Unreviewed** offers to rescan the available reviewed receipts in the current view. Missing originals can be re-imported separately. Select **What is sent to AI?** for details on cloud processing, and only send data your organization allows you to share.
 
-An activity banner stays at the top while Expense Automator scrapes transactions, scans or matches receipts, prepares a submission in Oracle, or sets up local Qwen. It shows the current step and a percentage when progress can be measured. You can keep using the app; **Open Terminal** returns to the active page or item with Terminal expanded. **Cancel** requests a stop. The banner stays visible until the operation ends, then switches to any work still running. Completed scans are kept.
+An activity banner stays at the top while Expense Automator scrapes transactions, scans or matches receipts, prepares a submission in Oracle, or sets up local Qwen. It shows the current step and a percentage when progress can be measured. You can keep using the app; **Open Status** returns to the active page or item with the **Status** panel expanded. **Cancel** requests a stop. The banner stays visible until the operation ends, then switches to any work still running. Completed scans are kept.
 
 After cancelling a receipt rescan, use **Resume Rescan** in **Documents** to finish the interrupted rescans in the current view. Previous results are kept until each receipt is successfully rescanned. Receipts that have never been scanned are still picked up by **Scan Unreviewed**.
 
-For receipt scans and rescans, **Terminal** lists each file's extracted merchant, purchase date, and total with currency when available. Click a scan result (including **Review Required** results) to open that receipt's preview in **Documents**. Terminal stays open so you can review other results. Terminal flags missing fields for review and summarizes how many files were scanned and how many need review. The saved local run log includes these details, so check it before sharing.
+For receipt scans and rescans, **Status** lists each file's extracted merchant, purchase date, and total with currency when available. Click a scan result (including **Review Required** results) to open that receipt's preview in **Documents**. The panel stays open so you can review other results. It flags missing fields and summarizes how many files were scanned and how many need review. The saved local run log includes these details, so check it before sharing.
 
 Oracle username and password are optional: save them to your local system keychain to sign in automatically for transaction scraping and report submission. Enable **Secure storage** first if prompted, then click **Save Oracle Settings** in the Oracle card. Oracle credentials are never saved in a plain-text settings file; a keychain failure is reported rather than falling back to a file.
 
@@ -237,7 +237,7 @@ After **Scrape Transactions**, the Transactions page shows when Chromium is open
 
 If Chromium opens but the Oracle page does not load, Expense Automator retries opening the portal before attempting sign-in. If it still cannot load, check your VPN and the portal URL in Settings, then choose **Try Again** in the recovery prompt.
 
-If transaction scraping or report preparation hits an Oracle error, Expense Automator opens its **Terminal** panel and pauses. Review the error, make the correction in Chromium, and choose **Try Again** to continue in the same browser or **Cancel Operation** to stop. If the approver name is wrong, select the correct approver in Chromium or save the exact Oracle display name in **Settings** before retrying. A cancelled report is not submitted; any Oracle draft changes already saved remain in Oracle.
+If transaction scraping or report preparation hits an Oracle error, Expense Automator opens its **Status** panel and pauses. Review the error, make the correction in Chromium, and choose **Try Again** to continue in the same browser or **Cancel Operation** to stop. If the approver name is wrong, select the correct approver in Chromium or save the exact Oracle display name in **Settings** before retrying. A cancelled report is not submitted; any Oracle draft changes already saved remain in Oracle.
 
 If Oracle rejects the saved login, reports an expired password, or locks the account, the app notifies you and pauses automatic sign-in across launches to avoid repeated bad-password attempts. You can finish signing in manually for the current run. After corporate password rotation, enter the current password in **Settings** and save to re-enable automatic login. A blank password keeps the existing one for the same account and portal; changing either requires a new password. **Forget saved sign-in** removes the Oracle credentials without affecting your API key. Factory reset removes both.
 
@@ -269,7 +269,8 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. **Auto-Match** and **Rescan selected** check locally shortlisted candidates for remaining transactions. Both Qwen and OpenAI score those candidates even when the evidence is not enough to link them. An **XX% Review** score is an estimate, not an attachment; open **Review possible receipts** to see the ranked scores and choose the right receipt manually. Missing or conflicting evidence and unresolved ties still block automatic linking. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. A guessed exchange rate does not establish a match. **Rescan selected** can fill missing expense details; unapprove a match first if you want to reconsider the receipt link.
    Matching recognizes Square and Toast card descriptors even when Oracle omits the asterisk. Pixel-identical photos count as one when the matching evidence agrees, even if scans describe the merchant or line items differently or report the amount before versus after an itemized tip. Scan conflicts that cannot be reconciled are not merged, and distinct receipts with tied evidence still need review. No files are removed. **Rescan selected** reports the total checked, rule-based links, transactions scored by the model, and transactions with no qualifying receipt candidates.
    When on-device matching finds a likely receipt with a missing date, it checks the original searchable PDF or, on macOS, uses built-in text recognition on the photo. It never uses the file creation date to make a match. Use **Possible Receipts** when the evidence is still incomplete or tied.
-   Local matching ranks near misses by merchant spelling and branch similarity, purchase-date proximity, the stated charge in the transaction currency, and compatible merchant locations when available. It re-checks up to six of the strongest originals per unmatched transaction without changing saved scan fields. A similar name is not proof: a link still requires corroborated merchant, date, and charge and no unresolved competition. **Possible Receipts** shows the ranked suggestions, and the match details explain what could not be verified. The Auto-Match run log distinguishes re-read originals, shortlists sent to Qwen, and links made.
+   Both providers can score near misses with supporting merchant spelling, purchase date, amount, or store location. A missing field is not itself a conflict; insufficient evidence stays in **Possible Receipts**. Local matching re-checks up to six promising originals per unmatched transaction. On long receipts it looks more closely at the seller header or payment section, without changing saved scans. A link still requires corroborated merchant, date, and charge, with no unresolved competition. The Auto-Match run log distinguishes re-read originals, shortlists sent to Qwen, and links made.
+   Both scanners distinguish the final total, pre-tip amount, and clearly labeled card payments. One receipt can link to multiple transactions when it states separate payments with distinct amounts in its currency that reconcile to the total (for example, a ride and separately charged tip). Each payment can be used once; a subtotal or itemized tip alone does not establish a separate charge. Rescan older documents to extract these details. Ambiguous splits stay in review.
    Local matching can also verify a billing descriptor split across the printed seller and outlet lines, including receipts with dates like `19 Nov '26`. It still requires a matching charge and an independently readable purchase date. A run that makes no new links reports how many existing links it kept.
    On-device scans keep separately printed card payments even when they use the receipt's currency. They use searchable PDF text or macOS photo text recognition to check printed purchase dates and explicit card payments. A numbered reprint marker after a purchase timestamp does not hide an otherwise clear date. Dates with a written month or an unambiguous numeric format can be read regardless of currency. When numbers alone are ambiguous, the app looks for a printed date format, an agreeing purchase date, or a reliable seller locale. Mexican seller RFC and address details are one such clue, not a requirement. The app never uses currency, device locale, or the transaction date to decide date order. Ambiguous or conflicting dates stay blank for review; it does not infer calendar conversions or exchange rates.
    Local matching can break an otherwise equal tie using a printed seller city plus region or country when Oracle includes those merchant fields. It can also corroborate explicitly supplied Oracle merchant coordinates with a photo taken near the merchant on the printed purchase day. Location never replaces merchant, date, or charge evidence. GPS is read only for local ties and is not saved to receipt scans or passed to a model. Review location-assisted matches before accepting them.
@@ -300,10 +301,13 @@ visible receipts, after search and report filters. Each transaction counts once.
 Unmatched receipts don't contribute, and linked transactions without a usable USD
 amount are flagged rather than converted or estimated.
 
-Receipt details in the list remain visible while previews load. Scans refresh
-affected rows without rebuilding the list or resetting its scroll position.
-The **Scanned** column shows a green check for receipts with saved scan results.
-Click its header to sort scanned and unscanned receipts.
+Receipt details in the list remain visible while previews load. Rows in an
+active scan are marked **Queued** or **Scanning**. Each row shows the new
+details as soon as its result is saved, without rebuilding unrelated rows.
+The **Scanned** column beside each thumbnail shows a green check for receipts
+with saved scan results. Click its header to sort scanned and unscanned receipts.
+**Matching** shows the same check beside linked receipt thumbnails, independently
+of whether the match has been accepted.
 
 Pinch or use Ctrl/Command + scroll to zoom an image or PDF preview in the
 Documents right rail. Drag or scroll with two fingers to pan the zoomed receipt.
@@ -313,7 +317,8 @@ want the full-screen viewer instead.
 Use **Clear Scan Data** in **Documents** to reset extracted details and edits for
 all receipts, regardless of search or report filters. After you confirm, the
 receipt files, transaction matches, and report assignments stay in place.
-Use **Scan Unreviewed** to scan the receipts again.
+To clear just some receipts, select them and choose **Clear Scan Data** from the
+selection toolbar instead. Use **Scan Unreviewed** to scan the receipts again.
 
 In **Transactions**, check the first row, then Shift-click another checkbox to
 select all visible rows between them, including both endpoints. This follows the
@@ -331,9 +336,11 @@ the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
 On narrow windows, scroll the receipt list sideways to see more columns; the
 headers and rows scroll together.
 
-The **Documents** and **Matching** side panels keep their title and close button
-visible while you scroll through details and actions. Use **Widen panel** in
-Matching for more room; the panel stays within the window on narrow screens.
+The **Documents** and **Matching** side panels resize the table instead of covering
+it. Drag the divider to resize the panel, or focus it and use the Left and Right
+arrow keys. **Widen panel** in Matching gives the preview more room. On narrow
+windows, details open above the table rather than beside it. The title and close
+button stay visible while you scroll through the panel.
 
 In the Matching receipt panel, outlined **Accept** and **Reject** buttons are actions,
 not selected states. Accepting changes the button to **Accepted** and updates approval

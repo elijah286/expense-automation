@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 import httpx
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from matching.payments import is_explicit_card_label, normalize_card_payments
 from matching.receipt_details import purchase_facts
-from receipt_ai import json_object_schema, structured_json_format
+from receipt_ai import CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, json_object_schema, structured_json_format
 
 if TYPE_CHECKING:
     from openai import OpenAI
@@ -308,6 +309,8 @@ def _normalize_receipt_card_charge(parsed: dict) -> None:
     if famt is not None and cur:
         parsed["card_charged_amount"] = famt
         parsed["card_charged_currency"] = cur
+        if is_explicit_card_label(parsed.get("card_charge_label")):
+            parsed["explicit_card_charge"] = True
     else:
         parsed.pop("card_charged_amount", None)
         parsed.pop("card_charged_currency", None)
@@ -511,11 +514,14 @@ _RECEIPT_SCAN_FORMAT = structured_json_format("receipt_scan", {
     "currency": {"type": ["string", "null"]},
     "subtotal": {"type": ["number", "null"]},
     "tax": {"type": ["number", "null"]},
+    "tip_amount": {"type": ["number", "null"]},
+    "pre_tip_amount": {"type": ["number", "null"]},
     "total_amount": {"type": ["number", "null"]},
     "payable_total_label": {"type": ["string", "null"]},
     "card_charged_amount": {"type": ["number", "null"]},
     "card_charged_currency": {"type": ["string", "null"]},
     "card_charge_label": {"type": ["string", "null"]},
+    "card_payments": CARD_PAYMENTS_SCHEMA,
     "line_items": {"type": "array", "items": json_object_schema({
         "amount": {"type": "number"},
         "description": {"type": "string"},
@@ -535,6 +541,8 @@ def analyze_receipts_with_llm(
     http_verify_preferred: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_each: Callable[[dict], None] | None = None,
+    *,
+    on_start: Callable[[str], None] | None = None,
 ) -> list[dict]:
     """Scan receipts, delegating result reporting to on_each when provided."""
     if not receipt_paths:
@@ -553,6 +561,8 @@ def analyze_receipts_with_llm(
             if on_status:
                 on_status("Cancelled by user")
             break
+        if on_start:
+            on_start(path_str)
         path_obj = Path(path_str)
         if on_status:
             on_status(f"LLM: waiting for model to read receipt {path_obj.name}…")
@@ -573,6 +583,8 @@ def analyze_receipts_with_llm(
             "such as an explicit dynamic currency conversion. Copy its label into card_charge_label. "
             "A displayed exchange rate or a conversion offered but not charged does not count. "
             "Never compute an FX conversion or invent values. Use null for unreadable, ambiguous or absent fields. "
+            "Copy a stated tip and pre-tip amount separately from the final total, even if handwritten. "
+            f"{CARD_PAYMENTS_PROMPT}"
             "Include separately charged fare, tip, or other explicitly itemized payable components in line_items; "
             "do not invent splits or return ordinary merchandise rows as separate charges. "
             "Use [] if none and null for a line currency inherited from the receipt. "
@@ -595,6 +607,7 @@ def analyze_receipts_with_llm(
         _normalize_receipt_currency_root(parsed)
         _normalize_receipt_line_items(parsed)
         _normalize_receipt_card_charge(parsed)
+        normalize_card_payments(parsed)
         parsed["purchase_facts"] = purchase_facts(parsed.get("purchase_facts"))
         parsed.pop("estimated_usd_total", None)
         parsed.pop("estimated_usd_fx_note", None)

@@ -1,5 +1,6 @@
 import unittest
 
+from matching.payments import normalize_card_payments
 from matching.pipeline import approved_merchant_aliases, match_transactions_to_receipts
 
 
@@ -70,6 +71,25 @@ class MerchantEvidenceTests(unittest.TestCase):
             self.assertIsNone(result["receipt_id"])
         lines = [self.transaction, {**self.transaction, "line_id": "line-2"}]
         self.assertTrue(all(not row["receipt_id"] for row in match_transactions_to_receipts(lines, [self.receipt])))
+
+    def test_only_distinct_settled_payments_can_share_the_same_receipt(self):
+        lines = [
+            {**self.transaction, "line_id": str(i), "amount": amount}
+            for i, amount in enumerate(("15.00", "3.50", "18.50", "15.02"))
+        ]
+        fare = {"amount": 15, "currency": "USD", "label": "Fare charged"}
+        tip = {"amount": 3.5, "currency": "USD", "label": "Tip charged"}
+        for second in (tip, {**tip, "label": "Tip"}, {**tip, "currency": "EUR"}, {**tip, "amount": 4}):
+            with self.subTest(second=second):
+                scanned = {**self.receipt, "card_payments": [fare, second]}
+                normalize_card_payments(scanned)
+                result = match_transactions_to_receipts(lines, [scanned])
+                linked = [row for row in result if row["receipt_id"]]
+                if second == tip:
+                    self.assertEqual([row["transaction_id"] for row in linked], ["0", "1"])
+                    self.assertEqual({row["receipt_payment"] for row in linked}, {"USD:15", "USD:3.5"})
+                else:
+                    self.assertEqual(linked, [])
 
     def test_only_unambiguous_approved_merchant_aliases_are_used(self):
         original = {**self.transaction, "merchant_name": "Billing Alias"}

@@ -1,0 +1,163 @@
+"""Identify separately settled card payments without inferring a split from item prices."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Mapping, Set
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+
+_PAID = re.compile(r"\b(?:paid|charged|charge|payment|debited|pago|cobrad[oa]|cargad[oa]|paye|debite|bezahlt|belastet)\b")
+_NOT_PAID = re.compile(r"\b(?:authorization|authorisation|pre.tip|subtotal|pending|estimate\w*|quote|total)\b")
+MAX_CARD_PAYMENTS = 4
+CARD_CHARGE_LABEL = (
+    r"(?:(?:actual |final )?card (?:charge(?:d)?|payment)|(?:amount )?charged to (?:the |your )?card|"
+    r"(?:paid|payment) (?:by|with) (?:credit |debit )?card|"
+    r"pago con tarjeta|importe (?:cargado|cobrado) a (?:la )?tarjeta)"
+)
+_CARD_LABEL = re.compile(CARD_CHARGE_LABEL, re.IGNORECASE)
+
+
+def is_explicit_card_label(value: object) -> bool:
+    return isinstance(value, str) and _CARD_LABEL.fullmatch(value.strip().rstrip(":")) is not None
+
+
+@dataclass(frozen=True)
+class CardPayment:
+    amount: Decimal
+    currency: str
+    label: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.currency}:{self.amount.normalize():f}"
+
+
+def _number(value: object) -> Decimal | None:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not amount.is_finite() or amount.copy_abs() >= 10**12 or amount.quantize(Decimal("0.000001")) != amount:
+        return None
+    return amount
+
+
+def _label_key(label: str) -> str:
+    normal = unicodedata.normalize("NFKD", label.casefold())
+    return " ".join("".join(c for c in normal if not unicodedata.combining(c)).split())
+
+
+def _paid_label(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    label = " ".join(value.split())
+    key = _label_key(label)
+    if len(label) <= 60 and not re.search(r"\d{2,}", label) and _PAID.search(key) and not _NOT_PAID.search(key):
+        return label
+    return ""
+
+
+def separate_card_payments(receipt: dict[str, Any]) -> tuple[CardPayment, ...]:
+    """Require distinct paid labels and amounts that reconcile to the stated total."""
+    raw = receipt.get("card_payments")
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_CARD_PAYMENTS:
+        return ()
+    total = _number(receipt.get("total_amount"))
+    currency = str(receipt.get("currency") or "").strip().upper()
+    if total is None or total == 0 or not re.fullmatch(r"[A-Z]{3}", currency):
+        return ()
+    payments = []
+    labels = set()
+    for row in raw:
+        if not isinstance(row, dict) or str(row.get("currency") or "").strip().upper() != currency:
+            return ()
+        label = _paid_label(row.get("label"))
+        key = _label_key(label)
+        amount = _number(row.get("amount"))
+        if (
+            not label or key in labels or amount is None or amount == 0 or amount.is_signed() != total.is_signed()
+        ):
+            return ()
+        labels.add(key)
+        payments.append(CardPayment(amount, currency, label))
+    if len({p.amount for p in payments}) != len(payments) or sum(p.amount for p in payments) != total:
+        return ()
+    return tuple(sorted(payments, key=lambda p: p.amount))
+
+
+def normalize_card_payments(receipt: dict[str, Any]) -> None:
+    raw = receipt.get("card_payments")
+    reported = [
+        row for row in raw if isinstance(row, dict) and _paid_label(row.get("label"))
+    ] if isinstance(raw, list) else []
+    receipt["card_payments"] = reported
+    payments = separate_card_payments(receipt)
+    if len(reported) == 1:
+        charge = reported[0]
+        amount = _number(charge.get("amount"))
+        currency = str(charge.get("currency") or "").strip().upper()
+        known = _number(receipt.get("card_charged_amount"))
+        known_currency = str(receipt.get("card_charged_currency") or "").strip().upper()
+        final = _number(receipt.get("total_amount"))
+        native = str(receipt.get("currency") or "").strip().upper()
+        if amount is not None and (
+            (amount, currency) == (known, known_currency) or (amount, currency) == (final, native)
+        ):
+            reported = []
+        elif amount is not None and known is None and re.fullmatch(r"[A-Z]{3}", currency) and is_explicit_card_label(charge.get("label")):
+            receipt.update(card_charged_amount=float(amount), card_charged_currency=currency, explicit_card_charge=True)
+            reported = []
+    if reported and not payments:
+        receipt["card_charge_conflict"] = True
+    receipt["card_payments"] = [
+        {"amount": float(payment.amount), "currency": payment.currency, "label": payment.label}
+        for payment in payments
+    ]
+
+
+def payment_is_reserved(reservations: Mapping[str, Set[str]], path: str, payment: str) -> bool:
+    used = reservations.get(path)
+    return bool(used and (not payment or "" in used or payment in used))
+
+
+def payment_reference(match: dict[str, Any]) -> dict[str, str]:
+    payment = match.get("receipt_payment")
+    return {"receipt_payment": payment} if isinstance(payment, str) and payment else {}
+
+
+def receipt_reservations(
+    analyses: list[dict[str, Any]], approved: dict[str, dict[str, Any]], matches: dict[str, dict[str, Any]],
+    *, excluding: str = "",
+) -> dict[str, set[str]]:
+    """Reserve the whole file when the saved payment no longer has matching evidence."""
+    by_path = {str(receipt.get("source_file") or "").strip(): receipt for receipt in analyses}
+    available_payments: dict[str, set[str]] = {}
+    reserved: dict[str, set[str]] = {}
+    for entries, field in ((approved, "source_file"), (matches, "best_receipt")):
+        for lid, match in entries.items():
+            path = str(match.get(field) or "").strip()
+            if not path or lid == excluding:
+                continue
+            if field == "best_receipt":
+                try:
+                    if not float(match.get("confidence") or 0) >= 0.60:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            payment = payment_reference(match).get("receipt_payment", "")
+            if payment:
+                if path not in available_payments:
+                    scan = by_path.get(path, {})
+                    available_payments[path] = (
+                        set() if scan.get("card_charge_conflict") else {p.key for p in separate_card_payments(scan)}
+                    )
+                if payment not in available_payments[path]:
+                    payment = ""
+            reserved.setdefault(path, set()).add(payment)
+    return reserved

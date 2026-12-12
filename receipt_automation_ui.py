@@ -102,11 +102,13 @@ from llm_query_cache import (
     llm_pending_file,
 )
 from classification.service import classify_transactions
+from matching.payments import payment_is_reserved, payment_reference, receipt_reservations
 from matching.pipeline import approved_merchant_aliases, match_transactions_to_receipts
 from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
 from receipt_ai import ReceiptAIConfig
 from receipt_matching import (
     REVIEW_CONFIDENCE_THRESHOLD,
+    distinct_matching_photos,
     match_one_expense_line_to_receipts,
 )
 
@@ -756,7 +758,7 @@ class ReceiptAutomationUI:
             m = matches.get(lid, {})
             best = str(m.get("best_receipt") or "").strip()
             if best and Path(best).expanduser().is_file():
-                approved[lid] = {"source_file": best, "approved": True}
+                approved[lid] = {"source_file": best, "approved": True, **payment_reference(matches.get(lid, {}))}
             else:
                 missing_receipt.append(lid)
 
@@ -5675,12 +5677,21 @@ class ReceiptAutomationUI:
                 n_total = len(line_list)
                 out_path = receipt_line_match_path(APP_DIR)
                 aliases = approved_merchant_aliases(line_list_full, analyses_src, approved_prev)
+                targets = {str(line.get("line_id") or "").strip() for line in line_list}
+                other_matches = {lid: match for lid, match in existing_m.items() if lid not in targets}
+                reservations = receipt_reservations(analyses_src, approved_prev, other_matches)
+                reserved_files = {path for path, payments in reservations.items() if "" in payments}
+                available = distinct_matching_photos(
+                    line_list, analyses_src, aliases, reserved_files, partially_reserved=reservations.keys() - reserved_files,
+                    on_warning=lambda message: self._schedule_log_event("warn", message), cancelled=lambda: False,
+                )
                 deterministic_rows = match_transactions_to_receipts(
                     line_list,
-                    analyses_src,
+                    available,
                     amount_tolerance=0.5,
                     date_window_days=3,
                     merchant_aliases=aliases,
+                    reservations=reservations,
                 )
                 deterministic_by_line = {
                     str(row.get("transaction_id", "") or "").strip(): row
@@ -5706,11 +5717,16 @@ class ReceiptAutomationUI:
                         seed_conf = float(seed.get("confidence") or 0.0)
                     except (TypeError, ValueError):
                         seed_conf = 0.0
-                    if seed_receipt and seed_conf >= 0.90 and Path(seed_receipt).expanduser().is_file():
+                    used = receipt_reservations(analyses_src, approved_prev, {**other_matches, **accumulated}, excluding=lid)
+                    if (
+                        seed_receipt and seed_conf >= 0.90 and Path(seed_receipt).expanduser().is_file()
+                        and not payment_is_reserved(used, seed_receipt, payment_reference(seed).get("receipt_payment", ""))
+                    ):
                         deterministic_auto_count += 1
                         result = {
                             "best_receipt": seed_receipt,
                             "confidence": seed_conf,
+                            **payment_reference(seed),
                             "reason": (
                                 "Deterministic high-confidence match "
                                 "(amount/date/merchant) accepted without LLM."
@@ -5724,9 +5740,10 @@ class ReceiptAutomationUI:
                         result = match_one_expense_line_to_receipts(
                             ai=ReceiptAIConfig(self.settings.openai_model, api_key),
                             line=line,
-                            analyses=analyses_src,
+                            analyses=available,
                             transactions=line_list_full,
                             merchant_aliases=aliases,
+                            reservations=used,
                             http_verify_preferred=self.settings.openai_http_verify,
                             on_status=_status,
                         )

@@ -805,6 +805,79 @@ class ReceiptMatchingTests(unittest.TestCase):
                     )
                     self.assertEqual(result, scans if change else [original])
 
+    def test_selected_rescan_can_use_the_other_payment_but_not_a_reserved_photo_copy(self):
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                original, copy = root / "ride.png", root / "copy.png"
+                Image.new("RGB", (180, 120), "white").save(original)
+                copy.write_bytes(original.read_bytes())
+                line = {**LINE, "merchant_name": "Example Rides", "transaction_date": "2026-03-10", "amount": "18.50"}
+                scan = {
+                    **RECEIPT, "source_file": str(original), "vendor": line["merchant_name"], "total_amount": 22.50,
+                    "card_payments": [
+                        {"amount": 18.5, "currency": "USD", "label": "Fare charged"},
+                        {"amount": 4, "currency": "USD", "label": "Tip charged"},
+                    ],
+                }
+                svc = ExpenseService(root)
+                save_expense_lines_cache(root, [line])
+                save_analyses_snapshot(root, [scan])
+                self.assertEqual(svc.run_full_matching_pipeline(ai=ai)["deterministic_updated"], 1)
+                svc.approve_match(line["line_id"])
+                tip = {**line, "line_id": "tip", "amount": "4.00"}
+                duplicate = {**line, "line_id": "another-fare"}
+                save_expense_lines_cache(root, [line, tip, duplicate])
+                save_analyses_snapshot(root, [{**scan, "source_file": str(copy)}, scan])
+                reopened = ExpenseService(root)
+                self.assertEqual(reopened.rescan_lines_for_match(["tip", "another-fare"], ai=ai)["deterministic_updated"], 1)
+                matches = load_receipt_line_matches(root)
+                self.assertEqual(matches["tip"]["best_receipt"], str(original))
+                self.assertEqual(matches["tip"]["receipt_payment"], "USD:4")
+                self.assertFalse(matches["another-fare"]["best_receipt"])
+                approval = load_approved_matches(root)[line["line_id"]]
+                self.assertEqual(approval["receipt_payment"], "USD:18.5")
+                with self.assertRaisesRegex(ValueError, "already linked"):
+                    reopened.set_manual_match("another-fare", str(original))
+        self.build.assert_not_called()
+
+    def test_near_amount_and_similar_merchant_reach_both_scorers_without_a_date(self):
+        place = {"city": "Riverton", "region": "UT"}
+        line = {**LINE, "merchant_location": place}
+        scan = {**RECEIPT, "vendor": "Rvier Caffe", "receipt_date": "", "total_amount": 18.70, "merchant_location": place}
+        self._respond("match", "r1")
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), patch("local_qwen.local_reader") as local:
+                self._respond_locally(local)
+                result = match_one_expense_line_to_receipts(ai=ai, line=line, analyses=[scan], app_dir=Path("/sample"))
+                self.assertIsNone(result["best_receipt"])
+                self.assertEqual(result["review_receipt_scores"], {scan["source_file"]: 94})
+                request = (
+                    local.call_args.kwargs["prompt"] if ai.mode == "local" else self.responses.create.call_args.kwargs["input"]
+                )
+                details = json.loads(request.split("\n\n", 1)[1])["receipts"]["r1"]
+                self.assertTrue(details["merchant_place_agrees"])
+                self.assertTrue(details["review_only"])
+                self.assertNotIn("Riverton", request)
+
+    def test_payment_reread_can_confirm_an_exact_final_charge_without_guessing_from_the_transaction(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "receipt.pdf"
+            with pymupdf.open() as pdf:
+                pdf.new_page().insert_text((45, 50), "RIVER CAFE\nPurchase date: 2026-03-15\nFinal total: USD 18.50")
+                pdf.save(path)
+            stale = {**RECEIPT, "source_file": str(path), "receipt_date": LINE["transaction_date"], "total_amount": 15}
+            with patch("local_receipts.local_reader") as vision, patch("local_qwen.local_reader") as scoring:
+                vision.return_value.return_value = {"vendor": "", "receipt_date": "", "total_amount": None}
+                self._respond_locally(scoring)
+                linked = match_one_expense_line_to_receipts(ai=LOCAL_AI, line=LINE, analyses=[stale], app_dir=root)
+                self.assertEqual(linked["best_receipt"], str(path))
+                self.assertIn("focuses on the payment section", vision.call_args.kwargs["prompt"])
+        self.build.assert_not_called()
+
     def test_rescan_counts_transactions_without_model_candidates_in_progress_and_summary(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

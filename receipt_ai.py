@@ -35,6 +35,21 @@ def json_object_schema(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+CARD_PAYMENTS_SCHEMA = {
+    "type": "array", "items": json_object_schema({
+        "amount": {"type": "number"},
+        "currency": {"type": "string"},
+        "label": {"type": "string"},
+    }),
+}
+CARD_PAYMENTS_PROMPT = (
+    "Set card_payments to [] unless the receipt explicitly documents two to four separate, completed card "
+    "payments in the same currency. For each, copy the amount, ISO currency, and short printed payment label "
+    "(such as Fare charged or Tip charged). Omit card numbers and references. A tip shown in the total, "
+    "item prices, split tender estimates, pre-tip authorizations, and currency conversions are not separate payments. "
+)
+
+
 def structured_json_format(name: str, properties: dict[str, Any]) -> ResponseTextConfigParam:
     return {
         "format": {

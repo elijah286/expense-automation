@@ -22,6 +22,8 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
+from receipt_ai import CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA
+
 
 LOCAL_MODEL_NAME = "Qwen3-VL-2B-Instruct"
 _LLAMA_VERSION = "b13171"
@@ -62,15 +64,20 @@ _RUNTIMES = {
                             "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef"),
 }
 _FIELDS = (
-    "vendor", "receipt_date", "total_amount", "currency", "card_charged_amount", "card_charged_currency",
+    "vendor", "receipt_date", "subtotal", "tax", "tip_amount", "pre_tip_amount",
+    "total_amount", "currency", "card_charged_amount", "card_charged_currency",
     "card_charge_label", "merchant_city", "merchant_region", "merchant_country",
 )
 RECEIPT_SCAN_SCHEMA = {
     "type": "object",
     "properties": {
-        key: {"type": ["number" if key.endswith("_amount") else "string", "null"]} for key in _FIELDS
+        **{
+            key: {"type": ["number" if key.endswith("_amount") or key in ("subtotal", "tax") else "string", "null"]}
+            for key in _FIELDS
+        },
+        "card_payments": CARD_PAYMENTS_SCHEMA,
     },
-    "required": list(_FIELDS),
+    "required": [*_FIELDS, "card_payments"],
     "additionalProperties": False,
 }
 RECEIPT_SCAN_PROMPT = (
@@ -84,7 +91,9 @@ RECEIPT_SCAN_PROMPT = (
     "a dollar sign alone is ambiguous. If a separately stated amount was actually paid by card, copy its "
     "amount, currency, and short printed label into the card charge fields, even if the currency is the same. "
     "Never report a quote, exchange rate, authorization hold, or estimated conversion as a charge. "
-    "Use null for unverified fields."
+    "Copy the printed subtotal, tax, tip_amount, and pre_tip_amount only when shown. Keep a pre-tip amount "
+    "separate from the final total, including when a tip or final total is handwritten. Do not calculate missing amounts. "
+    f"{CARD_PAYMENTS_PROMPT}Use null for unverified fields."
 )
 
 
@@ -295,7 +304,8 @@ def _read_image(
         "--mmproj", str(folder / _WEIGHTS[1].filename),
         "--json-schema", json.dumps(schema),
         "-ngl", "99" if accelerated else "0",
-        "-t", str(min(4, os.cpu_count() or 1)), "-c", "4096", "-n", "200", "--temp", "0", "--seed", "42",
+        "-t", str(min(4, os.cpu_count() or 1)), "-c", "4096",
+        "-n", "450" if "card_payments" in schema["properties"] else "200", "--temp", "0", "--seed", "42",
     ]
     chat_input = None
     if picture is None:

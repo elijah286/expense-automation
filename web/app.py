@@ -70,7 +70,7 @@ from web.service import (
     ReportReadiness,
     TransactionRow,
 )
-from web.activity_log import LogEntry, activity_log
+from web.activity_log import LogEntry, ReceiptScanState, activity_log
 from web.manual_expenses import ManualExpenseStore
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
 from web.history_ui import history_screen
@@ -707,7 +707,7 @@ _TERMINAL_HTML = """\
   <div class="terminal-resize" id="terminal-resize"></div>
   <div class="terminal-header" id="terminal-header">
     <span class="material-icons terminal-icon">terminal</span>
-    <span class="terminal-title">Terminal</span>
+    <span class="terminal-title">Status</span>
     <span class="terminal-badge" id="terminal-badge">
       <span class="terminal-badge-dot"></span>
       <span id="terminal-badge-text"></span>
@@ -724,7 +724,7 @@ _TERMINAL_HTML = """\
             title="Clear log">delete_outline</span>
       <span class="material-icons terminal-action-btn terminal-toggle"
             id="terminal-toggle-icon"
-            title="Toggle terminal">expand_less</span>
+            title="Toggle Status panel">expand_less</span>
     </div>
   </div>
   <div class="terminal-content" id="terminal-content"></div>
@@ -993,7 +993,7 @@ def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
             ui.label("Oracle automation paused").classes("text-lg font-bold")
             ui.label(f"{task_name} — {step}").classes("font-semibold")
             ui.label(
-                "Review the error in the Terminal below. Correct it in Chromium or Settings, "
+                "Review the error in the Status panel below. Correct it in Chromium or Settings, "
                 "then choose Try Again to resume, or Cancel Operation to stop."
             )
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1203,21 +1203,78 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
     display: flex;
     flex-direction: column;
 }
-.q-drawer--right {
-    max-width: 100%;
-    background: var(--bg-card);
+.detail-workspace-shell {
+    width: 100%;
+    container: detail-workspace / inline-size;
 }
-.q-drawer--right.q-drawer--bordered { border-left-color: var(--border-default); }
-/* NiceGUI applies drawer classes to the content element, not the Quasar aside. */
-.q-drawer__content.detail-side-drawer {
+.nicegui-content:has(> .detail-workspace-shell) { gap: 0; }
+.nicegui-content:has(> .detail-workspace-shell) > .report-header-bar {
+    width: 100%;
+    flex-wrap: wrap;
+    padding-inline: clamp(12px, 2vw, 24px);
+}
+.detail-workspace {
+    --detail-list-min: 480px;
+    --detail-rail-min: 320px;
+    display: flex;
+    align-items: flex-start;
+}
+.detail-workspace > .page-container {
+    flex: 1 1 0;
+    max-width: none;
+    padding-inline: clamp(12px, 2vw, 24px);
+}
+.detail-side-drawer {
     --detail-rail-gutter: clamp(14px, 4vw, 20px);
+    flex: none;
+    order: 1;
+    position: sticky;
+    top: var(--detail-header-offset, 0px);
+    width: clamp(var(--detail-rail-min), var(--detail-rail-width, 440px), calc(100% - var(--detail-list-min)));
+    /* The page clearance includes 24px beyond the fixed Status panel. */
+    height: max(48px, calc(100dvh - var(--detail-header-offset, 0px) - var(--terminal-clearance, 64px) + 24px));
+    box-sizing: border-box;
+    border-inline-start: 1px solid var(--border-default);
+    background: var(--bg-card);
     display: flex;
     flex-direction: column;
-    align-items: stretch;
-    gap: 0;
-    padding: 0;
-    overflow: hidden !important;
     color: var(--text-primary);
+}
+.detail-rail-resize {
+    position: absolute;
+    inset: 0 auto 0 -8px;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+}
+.detail-rail-resize::before {
+    content: "";
+    width: 4px;
+    height: 32px;
+    border-radius: 4px;
+    background: var(--text-muted);
+}
+.detail-rail-resize:is(:hover, :active, :focus-visible)::before { background: #3b82f6; }
+.detail-rail-resize:focus-visible { outline: 2px solid #3b82f6; outline-offset: -2px; }
+.detail-side-drawer:not(.detail-rail-expanded) .detail-rail-contract,
+.detail-rail-expanded .detail-rail-expand { display: none; }
+@container detail-workspace (max-width: 820px) {
+    .detail-workspace { flex-direction: column; overflow-anchor: none; }
+    .detail-workspace > .page-container { flex: none; }
+    .detail-side-drawer {
+        order: 0;
+        position: relative;
+        top: auto;
+        width: 100%;
+        border-inline-start: none;
+        border-bottom: 1px solid var(--border-default);
+        scroll-margin-top: var(--detail-header-offset, 0px);
+    }
+    .detail-rail-resize, .detail-rail-width-button { display: none !important; }
 }
 .detail-rail-toolbar {
     display: flex;
@@ -1386,15 +1443,17 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .badge-low { background: var(--badge-low-bg); color: var(--badge-low-color); }
 .badge-unmatched { background: var(--badge-unmatched-bg); color: var(--badge-unmatched-color); }
 
+.data-table-scroll { width: 100%; min-width: 0; overflow-x: auto; }
 .receipt-grid {
     display: grid;
-    grid-template-columns: 28px 72px minmax(0, 1fr) 120px 110px 100px 80px 90px 110px 40px;
+    grid-template-columns: 28px 64px 70px minmax(128px, 4fr) minmax(96px, 1fr)
+        minmax(100px, 1fr) minmax(100px, 1fr) minmax(66px, .65fr) minmax(110px, 1fr) 36px;
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
 .receipt-selection-toolbar {
     position: sticky;
-    top: 0;
+    top: var(--detail-header-offset, 0px);
     z-index: 11;
     display: flex;
     flex-wrap: wrap;
@@ -1409,7 +1468,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-selection-toolbar .q-btn { min-height: 32px; }
 .receipt-selection-toolbar .receipt-selection-remove { color: var(--badge-low-color); }
 .receipt-list-header,
-.receipt-list-rows { min-width: 820px; }
+.receipt-list-rows { min-width: 801px; }
 .receipt-list-header {
     padding: 8px 0;
     font-size: 0.7rem;
@@ -1450,8 +1509,8 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-card .remove-doc { opacity: 0; }
 .receipt-card:hover .remove-doc { opacity: 1; color: #94a3b8; }
 .receipt-card:hover .remove-doc:hover { color: #ef4444; background: #fef2f2; }
-.receipt-card .receipt-thumbnail {
-    width: 72px;
+.receipt-thumbnail {
+    min-width: 0;
     height: 56px;
     position: relative;
     overflow: hidden;
@@ -1472,16 +1531,19 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .receipt-cells { display: contents; }
 .receipt-cells > div { padding-block: 8px; }
 .receipt-cells > div,
-.receipt-list-header > .sortable-header { padding-inline: 12px; }
+.receipt-list-header > .sortable-header { padding-inline: 8px; }
 .receipt-grid .receipt-vendor { padding-inline: 16px; }
 .receipt-grid .receipt-scanned {
     display: flex;
     align-items: center;
     justify-content: center;
+    gap: 4px;
     padding-inline: 0;
     white-space: nowrap;
 }
-.receipt-scanned .material-icons { font-size: 1.125rem; color: var(--badge-high-color); }
+.receipt-scan-check { font-size: 1.125rem; color: var(--badge-high-color); }
+.receipt-scan-progress { font-size: 1.125rem; color: var(--text-muted); }
+.receipt-scan-progress.is-scanning { color: var(--text-primary); }
 .receipt-grid .receipt-status { padding-inline: 8px; }
 .receipt-cells > .receipt-vendor { overflow: hidden; }
 .receipt-vendor > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1504,15 +1566,27 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     overflow: hidden;
 }
 
-.matching-layout, .documents-layout {
+.match-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 420px);
-    gap: 24px;
-    align-items: start;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
+    grid-template-columns: 28px 24px minmax(112px, 1.5fr) minmax(92px, .8fr)
+        minmax(80px, .8fr) minmax(102px, 1fr) minmax(88px, 1fr)
+        minmax(148px, 2fr) minmax(152px, 1.5fr) 32px;
+    min-width: 882px;
+    padding-inline: 12px;
+    align-items: center;
+}
+.match-list {
+    background: var(--bg-card);
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+}
+.match-list-toolbar { position: sticky; left: 0; }
+.match-receipt-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.match-receipt-cell .receipt-thumbnail { flex: 0 0 32px; height: 28px; border-radius: 4px; }
+.match-receipt-cell .receipt-thumbnail .q-icon { font-size: 1rem; }
+.match-receipt-preview {
+    aspect-ratio: 1;
+    max-height: 620px;
 }
 
 .doc-detail-table {
@@ -2313,7 +2387,7 @@ def shared_header(nav_drawer=None, *, report_id: str = "") -> Callable[[dict[str
                             local_tag = ui.label("Local Qwen").classes("activity-banner-detail text-xs")
                         task_detail = ui.label("").classes("activity-banner-detail text-xs")
                 with ui.row().classes("ml-auto items-center flex-nowrap gap-1"):
-                    ui.button("Open Terminal", icon="terminal", on_click=open_active_work, color=None).props(
+                    ui.button("Open Status", icon="terminal", on_click=open_active_work, color=None).props(
                         "flat dense no-caps"
                     ).classes("activity-banner-open")
                     cancel_button = ui.button("Cancel", on_click=cancel_active_work, color=None).props(
@@ -2862,29 +2936,138 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     return report_select
 
 
-_DETAIL_RAIL_WIDTH = 440
+_DETAIL_RAIL_JS = """
+(() => {
+    const workspace = getHtmlElement(__WORKSPACE_ID__);
+    const rail = workspace.querySelector(".detail-side-drawer");
+    const grip = rail.querySelector(".detail-rail-resize");
+    const widthButton = rail.querySelector(".detail-rail-width-button");
+    const header = document.querySelector(".ea-header");
+    const reportHeader = document.querySelector(".report-header-bar");
+    const style = getComputedStyle(workspace);
+    const minWidth = parseFloat(style.getPropertyValue("--detail-rail-min"));
+    const listMin = parseFloat(style.getPropertyValue("--detail-list-min"));
+    const maxWidth = () => Math.max(minWidth, workspace.clientWidth - listMin);
+    const stacked = () => getComputedStyle(grip).display === "none";
+    let restoreWidth;
+    let listScroll;
+
+    grip.setAttribute("aria-controls", rail.id);
+    grip.setAttribute("aria-valuemin", minWidth);
+
+    function updateWidth() {
+        if (stacked() || !rail.offsetWidth) return;
+        const width = rail.offsetWidth;
+        grip.setAttribute("aria-valuemax", maxWidth());
+        grip.setAttribute("aria-valuenow", width);
+        if (widthButton) widthButton.disabled = restoreWidth === undefined && width >= Math.min(820, maxWidth());
+    }
+
+    function syncLayout() {
+        const headerHeight = header?.getBoundingClientRect().height ?? 0;
+        const reportHeight = reportHeader?.getBoundingClientRect().height ?? 0;
+        if (reportHeader) reportHeader.style.top = `${headerHeight}px`;
+        workspace.style.setProperty("--detail-header-offset", `${headerHeight + reportHeight}px`);
+        const open = rail.getClientRects().length > 0;
+        if (stacked() && open) {
+            if (listScroll === undefined) {
+                listScroll = window.scrollY;
+                rail.scrollIntoView({block: "start", inline: "nearest"});
+                if (!rail.contains(document.activeElement)) {
+                    rail.querySelector(".detail-rail-title").focus({preventScroll: true});
+                }
+            }
+        } else if (listScroll !== undefined) {
+            window.scrollTo(0, listScroll);
+            listScroll = undefined;
+            if (!open && (document.activeElement === document.body || rail.contains(document.activeElement))) {
+                workspace.querySelector(".data-table-scroll")?.focus({preventScroll: true});
+            }
+        }
+        updateWidth();
+    }
+
+    function setWidth(width) {
+        const value = Math.max(minWidth, Math.min(maxWidth(), width));
+        rail.style.setProperty("--detail-rail-width", `${value}px`);
+        if (widthButton) {
+            const expanded = restoreWidth !== undefined;
+            const label = expanded ? "Narrow panel" : "Widen panel";
+            rail.classList.toggle("detail-rail-expanded", expanded);
+            widthButton.setAttribute("aria-label", label);
+            widthButton.title = label;
+        }
+        updateWidth();
+    }
+
+    let startX, startWidth;
+    grip.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        grip.focus({preventScroll: true});
+        grip.setPointerCapture(event.pointerId);
+        startX = event.clientX;
+        startWidth = rail.offsetWidth;
+    });
+    grip.addEventListener("pointermove", event => {
+        if (!grip.hasPointerCapture(event.pointerId)) return;
+        restoreWidth = undefined;
+        setWidth(startWidth + startX - event.clientX);
+    });
+    grip.addEventListener("keydown", event => {
+        const widths = {
+            ArrowLeft: rail.offsetWidth + 24, ArrowRight: rail.offsetWidth - 24,
+            Home: minWidth, End: maxWidth(),
+        };
+        if (!Object.hasOwn(widths, event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        restoreWidth = undefined;
+        setWidth(widths[event.key]);
+    });
+    widthButton?.addEventListener("click", () => {
+        const width = restoreWidth ?? 820;
+        restoreWidth = restoreWidth === undefined ? rail.offsetWidth : undefined;
+        setWidth(width);
+    });
+
+    const resizeObserver = new ResizeObserver(() => requestAnimationFrame(syncLayout));
+    resizeObserver.observe(workspace);
+    if (header) resizeObserver.observe(header);
+    if (reportHeader) resizeObserver.observe(reportHeader);
+    new MutationObserver(syncLayout).observe(rail, {attributes: true, attributeFilter: ["class"]});
+    syncLayout();
+})();
+"""
 
 
 def _detail_rail(
-    title: str, *, on_close: Callable[[], None], on_toggle_width: Callable[[], None] | None = None,
-) -> tuple[ui.right_drawer, ui.element, ui.button | None]:
-    drawer = ui.right_drawer(value=False, fixed=True, bordered=True, elevated=True).classes(
-        "detail-side-drawer"
-    ).props(f"overlay width={_DETAIL_RAIL_WIDTH}")
-    width_button = None
-    with drawer:
-        with ui.element("header").classes("detail-rail-toolbar"):
-            ui.html(escape(title), tag="h2").classes("detail-rail-title")
-            with ui.row().classes("items-center gap-1 flex-nowrap"):
-                if on_toggle_width is not None:
-                    width_button = ui.button(
-                        icon="open_in_full", color=None, on_click=on_toggle_width,
-                    ).props('flat dense round aria-label="Widen panel" title="Widen panel"')
-                ui.button(icon="close", color=None, on_click=on_close).props(
-                    'flat dense round aria-label="Close panel" title="Close panel"'
-                )
-        content = ui.element("div").classes("detail-rail-scroll").props("tabindex=0")
-    return drawer, content, width_button
+    title: str, *, on_close: Callable[[], None], can_widen: bool = False,
+) -> tuple[ui.element, ui.element, ui.element]:
+    with ui.element("div").classes("detail-workspace-shell"), ui.element("div").classes(
+        "detail-workspace"
+    ) as workspace:
+        with ui.element("aside").classes("detail-side-drawer").props(f'aria-label="{escape(title)}"') as rail:
+            ui.element("div").classes("detail-rail-resize").props(
+                'role=separator tabindex=0 aria-orientation=vertical aria-label="Resize detail panel"'
+            )
+            with ui.element("header").classes("detail-rail-toolbar"):
+                ui.html(escape(title), tag="h2").classes("detail-rail-title").props("tabindex=-1")
+                with ui.row().classes("items-center gap-1 flex-nowrap"):
+                    if can_widen:
+                        with ui.button(color=None).props(
+                            'flat dense round aria-label="Widen panel" title="Widen panel"'
+                        ).classes("detail-rail-width-button"):
+                            ui.icon("open_in_full").classes("detail-rail-expand").props("aria-hidden=true")
+                            ui.icon("close_fullscreen").classes("detail-rail-contract").props("aria-hidden=true")
+                    ui.button(icon="close", color=None, on_click=on_close).props(
+                        'flat dense round aria-label="Close panel" title="Close panel"'
+                    )
+            content = ui.element("div").classes("detail-rail-scroll").props("tabindex=0")
+        rail.set_visibility(False)
+        page = ui.element("div").classes("page-container")
+    ui.run_javascript(_DETAIL_RAIL_JS.replace("__WORKSPACE_ID__", str(workspace.id)))
+    return page, rail, content
 
 
 def _open_update_check_dialog():
@@ -3589,7 +3772,7 @@ def _receipt_activity_key(path: str) -> str:
 
 
 # Set src near the viewport rather than relying on WebKit's native lazy loading.
-_DOCUMENT_PREVIEWS_JS = """
+_RECEIPT_LIST_PREVIEWS_JS = """
 (() => {
     const list = getHtmlElement(__LIST_ID__);
     const selector = "img[data-receipt-preview]";
@@ -3633,11 +3816,11 @@ async def page_documents(request: Request):
     page_frame("Documents", report_filter_id)
     ui.add_head_html(_CARD_ZOOM_JS)
 
-    doc_detail_drawer, doc_detail_slot, _ = _detail_rail(
+    page, doc_detail_rail, doc_detail_slot = _detail_rail(
         "Receipt preview", on_close=lambda: _clear_selection(),
     )
 
-    with ui.element("div").classes("page-container"):
+    with page:
 
         state: dict[str, Any] = {
             "selected": set(), "sort_col": None, "sort_asc": True, "search": "",
@@ -3656,7 +3839,10 @@ async def page_documents(request: Request):
         summary_state = None
         report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
-        def _read_document_snapshot() -> tuple[dict[str, ReceiptDoc], dict[str, Decimal | None], bool, list[str]]:
+        def _read_document_snapshot() -> tuple[
+            dict[str, ReceiptDoc], dict[str, Decimal | None], bool, list[str], dict[str, ReceiptScanState],
+        ]:
+            scans = activity_log.get_receipt_scans()
             receipts = svc.get_receipts()
             has_scans = any(r.analyzed for r in receipts)
             if report_scope is not None:
@@ -3675,12 +3861,13 @@ async def page_documents(request: Request):
                 svc.get_usd_transaction_amounts(line_ids, report_id=report_scope),
                 has_scans,
                 svc.get_unavailable_receipt_files(),
+                scans,
             )
 
         initial_snapshot = await run.io_bound(_read_document_snapshot)
         if initial_snapshot is None:
             return
-        receipt_snapshot, usd_amounts, has_scans, missing_receipts = initial_snapshot
+        receipt_snapshot, usd_amounts, has_scans, missing_receipts, receipt_scans = initial_snapshot
         refresh_lock = asyncio.Lock()
 
         @ui.refreshable
@@ -3702,19 +3889,21 @@ async def page_documents(request: Request):
                             ui.label(Path(path).name)
 
         async def _refresh_documents():
-            nonlocal receipt_snapshot, usd_amounts, has_scans, missing_receipts
+            nonlocal receipt_snapshot, usd_amounts, has_scans, missing_receipts, receipt_scans
             async with refresh_lock:
                 snapshot = await run.io_bound(_read_document_snapshot)
                 if snapshot is None or results_container.is_deleted:
                     return
-                receipts, amounts, any_scans, unavailable = snapshot
+                receipts, amounts, any_scans, unavailable, scans = snapshot
                 if unavailable != missing_receipts:
                     missing_receipts = unavailable
                     _render_unavailable_receipts.refresh()
-                if receipts == receipt_snapshot and amounts == usd_amounts and any_scans == has_scans:
+                if (receipts == receipt_snapshot and amounts == usd_amounts
+                        and any_scans == has_scans and scans == receipt_scans):
                     return
                 usd_amounts = amounts
                 has_scans = any_scans
+                receipt_scans = scans
                 # Rescans can reorder the persisted records. Keep the user's unsorted list in place.
                 receipt_snapshot = {
                     path: receipts[path] for path in receipt_snapshot if path in receipts
@@ -3730,15 +3919,11 @@ async def page_documents(request: Request):
         async def _analysis_poll():
             nonlocal was_scanning
             scanning = _receipt_work_running()
-            if scanning:
-                was_scanning = True
-                if _is_task_running("Receipt Analysis") or _is_task_running("Scan & Match"):
-                    await _refresh_documents()
-            elif was_scanning:
+            if scanning or was_scanning:
                 await _refresh_documents()
-                was_scanning = _receipt_work_running()
+                was_scanning = scanning or _receipt_work_running()
 
-        ui.timer(2.0, _analysis_poll)
+        ui.timer(1.0, _analysis_poll)
 
         def _doc_toggle_sort(col: str):
             if state["sort_col"] == col:
@@ -3787,9 +3972,10 @@ async def page_documents(request: Request):
 
             selection_count.set_text(f"{len(selected)} selected")
             selection_toolbar.set_visibility(bool(selected))
+            clear_selected_scans.set_enabled(any(receipt_snapshot[path].analyzed for path in selected))
             table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
             select_all.set_value(_select_all_value())
-            _sync_doc_detail_drawer()
+            _sync_doc_detail_rail()
 
         def _toggle_select_all_docs(e):
             if e.value == _select_all_value():
@@ -3907,7 +4093,8 @@ async def page_documents(request: Request):
                 )
 
         def _pending_rescan_paths() -> list[str]:
-            return [path for path in displayed_paths if receipt_snapshot[path].rescan_pending]
+            return [path for path in displayed_paths
+                    if receipt_snapshot[path].rescan_pending and path not in receipt_scans]
 
         async def _resume_rescan():
             if _receipt_work_running():
@@ -3949,7 +4136,7 @@ async def page_documents(request: Request):
             )
 
         async def _confirm_rescan_selected():
-            paths = list(state["selected"])
+            paths = [path for path in displayed_paths if path in state["selected"]]
             n = len(paths)
             if not n:
                 return
@@ -3997,6 +4184,7 @@ async def page_documents(request: Request):
             path = r.source_file
             row_selection_controls[path] = _receipt_row(
                 r,
+                scan_state=receipt_scans.get(path),
                 selected=path in state["selected"],
                 focused=state["selected_doc"] == path,
                 on_row_click=lambda e: _select_doc(path, shift=e.args["shiftKey"]),
@@ -4087,11 +4275,12 @@ async def page_documents(request: Request):
                         r.vendor, r.filename, f"{r.currency} {r.total}" if r.total else "",
                         r.date, r.date_added, "not reviewed" if not r.analyzed else "",
                         "used" if r.used else "",
+                        receipt_scans.get(r.source_file, ""),
                     ]).lower()
                     return query in haystack
 
                 receipts = [r for r in receipts if _matches(r)]
-            pending_rescan_count = sum(r.rescan_pending for r in receipts)
+            pending_rescan_count = sum(r.rescan_pending and r.source_file not in receipt_scans for r in receipts)
             resume_rescan_button.set_text(f"Resume Rescan ({pending_rescan_count})")
             resume_rescan_button.set_visibility(bool(pending_rescan_count))
             if total_count:
@@ -4129,6 +4318,7 @@ async def page_documents(request: Request):
                     r.filename, r.vendor, r.total, r.currency, r.date, r.date_added,
                     r.confidence, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
                     len(r.used_by_line_ids), len(r.matched_line_ids),
+                    r.rescan_pending, receipt_scans.get(path),
                 )
                 if row_signatures.get(path) == signature:
                     continue
@@ -4230,6 +4420,8 @@ async def page_documents(request: Request):
                             )
 
                 with ui.element("div").classes("detail-panel-body"):
+                    if doc.analyzed:
+                        ui.html(_receipt_scan_status_html(True)).classes("mb-2")
                     source = Path(doc.source_file)
                     if source.is_file():
                         if doc.is_image or source.suffix.lower() == ".pdf":
@@ -4352,7 +4544,7 @@ async def page_documents(request: Request):
                             "Rescan", icon="refresh", on_click=_make_rescan_single(doc.source_file),
                         ).props("no-caps outline size=sm").classes("action-btn")
 
-        def _sync_doc_detail_drawer():
+        def _sync_doc_detail_rail():
             nonlocal shown_detail
             detail = receipt_snapshot.get(state["selected_doc"])
             if detail == shown_detail:
@@ -4362,15 +4554,17 @@ async def page_documents(request: Request):
             if detail is not None:
                 with doc_detail_slot:
                     _render_doc_detail_content(detail)
-            doc_detail_drawer.set_value(detail is not None)
+            doc_detail_rail.set_visibility(detail is not None)
 
-        def _on_doc_drawer_value(e):
-            if not e.value and shown_detail is not None:
-                _clear_selection()
+        async def _confirm_clear_selected_scans():
+            paths = [path for path in displayed_paths
+                     if path in state["selected"] and receipt_snapshot[path].analyzed]
+            if not paths:
+                ui.notify("No selected receipts have scan data to clear.", type="info")
+                return
+            await _confirm_clear_scan_data(paths)
 
-        doc_detail_drawer.on_value_change(_on_doc_drawer_value)
-
-        async def _confirm_clear_scan_data():
+        async def _confirm_clear_scan_data(paths: list[str] | None = None):
             busy_message = "Finish or stop the receipt scan before clearing scan data."
             if _receipt_work_running():
                 ui.notify(busy_message, type="warning")
@@ -4378,10 +4572,18 @@ async def page_documents(request: Request):
             with ui.dialog().props('aria-label="Clear receipt scan data"') as dialog, ui.card().classes(
                 "w-full max-w-lg gap-4 rounded-xl p-6"
             ):
-                ui.label("Clear all receipt scan data?").classes("text-lg font-bold")
+                if paths is None:
+                    title = "Clear all receipt scan data?"
+                    scope = "all receipts, including those hidden by search or report filters"
+                    button = "Clear All Scan Data"
+                else:
+                    title = "Clear selected scan data?"
+                    scope = f"{len(paths)} selected receipt{'s' if len(paths) != 1 else ''}"
+                    button = "Clear Selected Scan Data"
+                ui.label(title).classes("text-lg font-bold")
                 ui.label(
-                    "This removes extracted receipt details and any edits to them for all receipts, "
-                    "including those hidden by search or report filters. This cannot be undone."
+                    f"This removes extracted receipt details and any edits to them for {scope}. "
+                    "This cannot be undone."
                 ).classes("text-sm")
                 ui.label(
                     "Receipt files, transaction matches, and report assignments will be kept. "
@@ -4389,7 +4591,7 @@ async def page_documents(request: Request):
                 ).classes("text-sm")
                 with ui.row().classes("w-full justify-end gap-2"):
                     ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
-                    ui.button("Clear All Scan Data", on_click=lambda: dialog.submit(True)).props(
+                    ui.button(button, on_click=lambda: dialog.submit(True)).props(
                         "no-caps unelevated color=negative"
                     ).classes("action-btn")
             try:
@@ -4404,14 +4606,17 @@ async def page_documents(request: Request):
                     ui.notify(busy_message, type="warning")
                     return
                 try:
-                    cleared = await run.io_bound(svc.clear_receipt_analyses)
+                    cleared = await run.io_bound(svc.clear_receipt_analyses, paths)
                 except (OSError, ValueError) as exc:
                     ui.notify(f"Could not clear receipt scan data: {exc}", type="negative")
                     return
             if cleared is None:
                 return
             if cleared:
-                ui.notify("Cleared all receipt scan data.", type="positive")
+                ui.notify(
+                    "Cleared all receipt scan data." if paths is None else "Cleared scan data for selected receipts.",
+                    type="positive",
+                )
             else:
                 ui.notify("There is no receipt scan data to clear.", type="info")
             await _refresh_documents()
@@ -4453,7 +4658,7 @@ async def page_documents(request: Request):
                 )
             with ui.element("div").classes("page-hero-actions"):
                 clear_scans_button = ui.button(
-                    "Clear Scan Data", icon="restart_alt", on_click=_confirm_clear_scan_data,
+                    "Clear Scan Data", icon="restart_alt", on_click=lambda: _confirm_clear_scan_data(),
                 ).props("color=negative no-caps outline").classes("action-btn")
                 remove_used_button = ui.button(
                     "Remove Used", icon="delete_sweep",
@@ -4507,10 +4712,15 @@ async def page_documents(request: Request):
                     ui.button(
                         "Rescan", icon="refresh", color=None, on_click=_confirm_rescan_selected,
                     ).props('flat no-caps size=sm aria-label="Rescan selected"')
+                    clear_selected_scans = ui.button(
+                        "Clear Scan Data", icon="restart_alt", color=None, on_click=_confirm_clear_selected_scans,
+                    ).props('flat no-caps size=sm aria-label="Clear selected scan data"')
                     ui.button(
                         "Remove", icon="delete_outline", color=None, on_click=_confirm_remove_selected,
                     ).props('flat no-caps size=sm aria-label="Remove selected"').classes("receipt-selection-remove")
-            with ui.element("div").style("width:100%;min-width:0;overflow-x:auto") as table_container:
+            with ui.element("div").classes("data-table-scroll").props(
+                'tabindex=0 role=region aria-label="Receipts table"'
+            ) as table_container:
                 sort_labels: dict[str, tuple[str, ui.label]] = {}
                 with ui.element("div").classes("receipt-grid receipt-list-header") as table_header:
                     select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
@@ -4518,8 +4728,8 @@ async def page_documents(request: Request):
                     )
                     ui.element("div")
                     for col, label in [
-                        ("vendor", "Vendor / File"), ("amount", "Amount"), ("date", "Date"),
-                        ("added", "Added"), ("scanned", "Scanned"), ("parse", "Parse"), ("status", "Status"),
+                        ("scanned", "Scanned"), ("vendor", "Vendor / File"), ("amount", "Amount"),
+                        ("date", "Date"), ("added", "Added"), ("parse", "Parse"), ("status", "Status"),
                     ]:
                         element = ui.label(label).classes(
                             f"sortable-header receipt-{col}"
@@ -4551,15 +4761,7 @@ async def page_documents(request: Request):
 
         ui.on("receipt_imported", _reveal_imports)
         _render_documents()
-        # The activity banner can change the height of the fixed header.
-        ui.run_javascript(f"""
-            const header = document.querySelector('.ea-header');
-            const toolbar = getHtmlElement({selection_toolbar.id});
-            const updateTop = () => toolbar.style.top = `${{header.getBoundingClientRect().bottom}}px`;
-            new ResizeObserver(updateTop).observe(header);
-            updateTop();
-        """)
-        ui.run_javascript(_DOCUMENT_PREVIEWS_JS.replace("__LIST_ID__", str(rows_container.id)))
+        ui.run_javascript(_RECEIPT_LIST_PREVIEWS_JS.replace("__LIST_ID__", str(rows_container.id)))
         if initial_receipt:
             for path in displayed_paths:
                 if _receipt_activity_key(path) == initial_receipt:
@@ -4568,8 +4770,11 @@ async def page_documents(request: Request):
                     if not Path(path).is_file():
                         ui.notify("The original receipt file is unavailable.", type="warning")
                     ui.run_javascript(
-                        f"requestAnimationFrame(() => getHtmlElement({row.id})"
-                        '?.scrollIntoView({block: "center", inline: "nearest"}))'
+                        f"""requestAnimationFrame(() => {{
+                            if (getComputedStyle(getHtmlElement({doc_detail_rail.id})).position === "sticky") {{
+                                getHtmlElement({row.id})?.scrollIntoView({{block: "center", inline: "nearest"}});
+                            }}
+                        }})"""
                     )
                     break
             else:
@@ -4577,9 +4782,32 @@ async def page_documents(request: Request):
         ui.run_javascript("window.eaReceiptImport.reveal()")
 
 
+def _receipt_thumbnail(doc: ReceiptDoc) -> ui.element:
+    with ui.element("div").classes("receipt-thumbnail") as thumbnail:
+        ui.icon("image" if doc.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
+        if doc.is_image or Path(doc.source_file).suffix.lower() == ".pdf":
+            url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
+            image = ui.element("img").props(
+                f'data-receipt-preview="{url}&thumbnail=true" decoding=async fetchpriority=low alt=""'
+            )
+            if doc.is_image and doc.rotation:
+                image.style(f"transform:rotate({doc.rotation * 90}deg)")
+    return thumbnail
+
+
+def _receipt_scan_status_html(analyzed: bool) -> str:
+    if analyzed:
+        return (
+            '<span class="material-icons receipt-scan-check" role="img" '
+            'aria-label="Scanned" title="Scanned">check_box</span>'
+        )
+    return '<span class="text-slate-500" role="img" aria-label="Not scanned" title="Not scanned">&mdash;</span>'
+
+
 def _receipt_row(
     r: ReceiptDoc,
     *,
+    scan_state: ReceiptScanState | None,
     selected: bool,
     focused: bool,
     on_row_click: Callable[[events.GenericEventArguments], None],
@@ -4613,17 +4841,8 @@ def _receipt_row(
             ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
             ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
 
-        with ui.element("div").classes("receipt-thumbnail").on("click", on_row_click, ["shiftKey"]):
-            ui.icon("image" if r.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
-            if r.is_image or Path(r.source_file).suffix.lower() == ".pdf":
-                url = _img_url(r.source_file) if r.is_image else _pdf_thumb_url(r.source_file)
-                thumbnail = ui.element("img").props(
-                    f'data-receipt-preview="{url}&thumbnail=true" decoding=async fetchpriority=low alt=""'
-                )
-                if r.is_image and r.rotation:
-                    thumbnail.style(f"transform:rotate({r.rotation * 90}deg)")
-
-        ui.html(_receipt_cells_html(r)).classes("receipt-cells").on("click", on_row_click, ["shiftKey"])
+        _receipt_thumbnail(r).on("click", on_row_click, ["shiftKey"])
+        ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on("click", on_row_click, ["shiftKey"])
         ui.button(icon="close", on_click=on_remove).props(
             "flat dense round size=sm"
         ).classes("remove-doc").style("min-width:0;padding:2px")
@@ -4631,23 +4850,24 @@ def _receipt_row(
     return row_el, checkbox
 
 
-def _receipt_cells_html(r: ReceiptDoc) -> str:
+def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> str:
     vendor = r.vendor or ("Unknown vendor" if r.analyzed else "Not yet reviewed")
     vendor_cls = "text-slate-800" if r.analyzed else "text-slate-400 italic"
     amount = (
         f'<span class="font-semibold text-slate-800 tabular-nums">{escape(f"{r.currency} {r.total}")}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
-    scanned = (
-        '<span class="material-icons" role="img" aria-label="Scanned" title="Scanned">check_box</span>'
-        if r.analyzed else
-        '<span class="text-slate-500" role="img" aria-label="Not scanned" title="Not scanned">&mdash;</span>'
-    )
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:
         level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
         parse = _badge_html(level, r.confidence)
-    if not r.analyzed:
+    if scan_state == "scanning":
+        status, icon, colors = "Scanning", "sync", "background:var(--bg-row-selected);color:var(--text-primary)"
+    elif scan_state == "queued":
+        status, icon, colors = "Queued", "schedule", "background:var(--badge-unmatched-bg);color:var(--text-body)"
+    elif r.rescan_pending:
+        status, icon, colors = "Rescan pending", "pending_actions", "background:var(--badge-medium-bg);color:var(--badge-medium-color)"
+    elif not r.analyzed:
         status, icon, colors = "Not Reviewed", "hourglass_empty", "background:#fef3c7;color:#92400e"
     elif r.used:
         count = len(r.used_by_line_ids)
@@ -4659,14 +4879,21 @@ def _receipt_cells_html(r: ReceiptDoc) -> str:
         icon, colors = "link", "background:#dbeafe;color:#1d4ed8"
     else:
         status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
+    scanned = _receipt_scan_status_html(r.analyzed)
+    if scan_state:
+        progress_class = " is-scanning" if scan_state == "scanning" else ""
+        scanned = (scanned if r.analyzed else "") + (
+            f'<span class="material-icons receipt-scan-progress{progress_class}" role="img" '
+            f'aria-label="{status}" title="{status}">{icon}</span>'
+        )
     return (
+        f'<div class="receipt-scanned">{scanned}</div>'
         '<div class="receipt-vendor">'
         f'<div class="font-semibold text-sm {vendor_cls}">{escape(vendor)}</div>'
         f'<div class="text-xs text-slate-400">{escape(r.filename)}</div></div>'
         f'<div class="text-sm">{amount}</div>'
         f'<div class="text-sm text-slate-600">{escape(r.date) or "&mdash;"}</div>'
         f'<div class="text-sm text-slate-500">{escape(r.date_added) or "&mdash;"}</div>'
-        f'<div class="receipt-scanned">{scanned}</div>'
         f'<div>{parse}</div>'
         f'<div class="receipt-status"><span class="receipt-status-badge" style="{colors}">'
         f'<span class="material-icons">{icon}</span>{status}</span></div>'
@@ -5815,14 +6042,11 @@ def page_matching(request: Request):
                 _empty_state("compare_arrows", "No transactions to match", "Load transactions and receipts first.")
         return
 
-    match_detail_drawer, match_detail_slot, _drawer_expand_btn = _detail_rail(
-        "Match details",
-        on_close=lambda: _clear_match_selection(),
-        on_toggle_width=lambda: _toggle_drawer_width(),
+    page, match_detail_rail, match_detail_slot = _detail_rail(
+        "Match details", on_close=lambda: _clear_match_selection(), can_widen=True,
     )
-    assert _drawer_expand_btn is not None
 
-    with ui.element("div").classes("page-container"):
+    with page:
 
         all_receipts = svc.get_receipts()
         state: dict[str, Any] = {
@@ -5832,7 +6056,6 @@ def page_matching(request: Request):
             "sort_col": None,
             "sort_asc": True,
             "search": "",
-            "drawer_wide": False,
         }
 
         # --- Header row ---
@@ -5927,9 +6150,10 @@ def page_matching(request: Request):
                     q.transaction.rich_description,
                     q.transaction.approved,
                     q.transaction.match_reason,
-                    q.receipt.source_file if q.receipt else "",
-                    q.receipt.vendor if q.receipt else "",
-                    q.receipt.filename if q.receipt else "",
+                    (
+                        q.receipt.source_file, q.receipt.vendor, q.receipt.filename,
+                        q.receipt.analyzed, q.receipt.rotation, q.receipt.is_image,
+                    ) if q.receipt else None,
                     tuple(
                         (receipt.source_file, q.transaction.review_receipt_scores.get(receipt.source_file))
                         for receipt in q.alternatives
@@ -5994,7 +6218,9 @@ def page_matching(request: Request):
         # --- Filter chips ---
         filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
 
-        layout_container = ui.column().classes("w-full")
+        layout_container = ui.element("div").classes("data-table-scroll").props(
+            'tabindex=0 role=region aria-label="Matches table"'
+        )
 
         def _filtered_queue():
             f = state["filter"]
@@ -6063,14 +6289,12 @@ def page_matching(request: Request):
             _render_summary.refresh()
             _render_filter_chips()
             layout_container.clear()
-            with layout_container:
-                with ui.element("div").style("width:100%;min-width:0;overflow-x:auto"):
-                    _render_table()
+            _render_table()
             match_detail_slot.clear()
             with match_detail_slot:
                 _render_detail()
             show = bool(state.get("selected_lid")) or len(state.get("selected_lids", set())) > 1
-            match_detail_drawer.set_value(show)
+            match_detail_rail.set_visibility(show)
 
         def _refresh_approval_state():
             _refresh_queue()
@@ -6179,16 +6403,6 @@ def page_matching(request: Request):
             state["selected_lids"] = set()
             _render_all()
 
-        def _toggle_drawer_width():
-            wide = not state.get("drawer_wide", False)
-            state["drawer_wide"] = wide
-            match_detail_drawer.props(f"width={820 if wide else _DETAIL_RAIL_WIDTH}")
-            label = "Narrow panel" if wide else "Widen panel"
-            _drawer_expand_btn.props(
-                f'icon={"close_fullscreen" if wide else "open_in_full"} aria-label="{label}" title="{label}"'
-            )
-            _render_all()
-
         def _toggle_receipt_missing(lid: str, is_currently_missing: bool):
             if is_currently_missing:
                 svc.unmark_receipt_missing(lid)
@@ -6278,25 +6492,19 @@ def page_matching(request: Request):
             _render_all()
 
 
-        _MATCH_GRID_STYLE = (
-            "display:grid;grid-template-columns:28px 32px 2fr 100px 100px 110px 1fr 2fr 1.5fr 36px;"
-            "gap:0;min-width:1040px;"
-        )
-
         def _render_table():
             items = _filtered_queue()
             if not items:
-                _empty_state("filter_list", "No items match this filter", "Try a different filter.")
+                layout_container.classes(remove="match-list")
+                with layout_container:
+                    _empty_state("filter_list", "No items match this filter", "Try a different filter.")
                 return
 
             _q = state.get("search", "").strip()
             filtered_count = len(items)
 
-            with ui.element("div").style(
-                "background:var(--bg-card);border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,0.08);"
-                "overflow-x:auto;min-width:0"
-            ):
-                with ui.row().classes("items-center gap-4 px-5 pt-3 pb-2"):
+            with layout_container.classes("match-list"):
+                with ui.row().classes("match-list-toolbar items-center gap-x-3 gap-y-2 px-3 py-3"):
                     count_text = (
                         f"{filtered_count} of {total}"
                         if _q else str(total)
@@ -6332,10 +6540,9 @@ def page_matching(request: Request):
                         ).props("no-caps flat size=xs dense").style("font-size:0.7rem;color:#94a3b8")
 
                 sc, sa = state["sort_col"], state["sort_asc"]
-                with ui.element("div").style(
-                    _MATCH_GRID_STYLE
-                    + "padding:8px 20px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
-                    "letter-spacing:0.06em;color:var(--text-muted);align-items:center;"
+                with ui.element("div").classes("match-grid").style(
+                    "padding-block:8px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
+                    "letter-spacing:0.06em;color:var(--text-muted);"
                     "background:var(--bg-surface);border-bottom:2px solid var(--border-default);border-radius:8px 8px 0 0;"
                     "position:sticky;top:0;z-index:10;"
                 ):
@@ -6386,10 +6593,9 @@ def page_matching(request: Request):
                     }
                     left_accent = f"box-shadow:inset 3px 0 0 {status_colors.get(t.match_status, 'var(--border-default)')};"
                     bg = "background:var(--bg-row-selected);" if is_active else ""
-                    row_el = ui.element("div").style(
-                        _MATCH_GRID_STYLE
-                        + "padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
-                        "align-items:center;font-size:0.875rem;color:var(--text-secondary);"
+                    row_el = ui.element("div").classes("match-grid").style(
+                        "padding-block:8px;border-bottom:1px solid var(--border-subtle);"
+                        "font-size:0.875rem;color:var(--text-secondary);"
                         f"cursor:pointer;transition:background 0.1s;user-select:none;{bg}{left_accent}"
                     )
                     row_el.on(
@@ -6455,18 +6661,15 @@ def page_matching(request: Request):
                         if t.rich_description:
                             description.tooltip(t.rich_description)
 
-                        with ui.element("div").style(
-                            "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
-                            "color:var(--text-muted);font-size:0.78rem"
-                        ):
+                        with ui.element("div").classes("match-receipt-cell"):
                             if item.receipt:
-                                approved_icon = ui.icon("verified").style(
-                                    "font-size:0.9rem;color:#16a34a;"
-                                    "vertical-align:middle;margin-right:3px"
-                                ).tooltip("Accepted")
-                                approved_icon.set_visibility(t.approved)
-                                approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
-                                ui.label(item.receipt.vendor or item.receipt.filename)
+                                _receipt_thumbnail(item.receipt)
+                                ui.html(_receipt_scan_status_html(item.receipt.analyzed))
+                                with ui.row().classes("items-center flex-nowrap gap-1 min-w-0 text-xs text-slate-500"):
+                                    approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
+                                    approved_icon.set_visibility(t.approved)
+                                    approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
+                                    ui.label(item.receipt.vendor or item.receipt.filename).classes("truncate")
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
 
@@ -6623,6 +6826,8 @@ def page_matching(request: Request):
                         with ui.row().classes("items-center gap-2 mb-3"):
                             ui.icon("description").classes("text-sm text-slate-400")
                             ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700")
+                            if r.analyzed:
+                                ui.html(_receipt_scan_status_html(True))
                         if r.total:
                             with ui.row().classes("items-center gap-2 mb-2"):
                                 ui.label(f"Receipt: {r.currency} {r.total}").classes("text-xs text-slate-500")
@@ -6630,9 +6835,8 @@ def page_matching(request: Request):
                                     ui.label(f"· {r.date}").classes("text-xs text-slate-400")
 
                         if r.is_image and Path(r.source_file).is_file():
-                            height = "620px" if state.get("drawer_wide") else "380px"
-                            with ui.element("div").classes("receipt-preview-frame").style(
-                                f"height:{height}"
+                            with ui.element("div").classes(
+                                "receipt-preview-frame match-receipt-preview"
                             ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
                                 _render_card_preview(_img_url(r.source_file), r.rotation * 90)
                                 ui.html(
@@ -6644,10 +6848,8 @@ def page_matching(request: Request):
                                     f'</div>'
                                 )
                         elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
-                            with ui.element("div").style(
-                                f"width:100%;height:{'620px' if state.get('drawer_wide') else '380px'};position:relative;"
-                                "border-radius:8px;border:1px solid var(--border-default);overflow:hidden;"
-                                "background:var(--bg-surface);cursor:pointer;"
+                            with ui.element("div").classes(
+                                "receipt-preview-frame match-receipt-preview cursor-pointer"
                             ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
                                 ui.image(_pdf_thumb_url(r.source_file)).style(
                                     "width:100%;height:100%;object-fit:contain;"
@@ -6775,17 +6977,8 @@ def page_matching(request: Request):
                                 "no-caps outline size=sm color=negative"
                             ).classes("action-btn")
 
-        def _on_match_drawer_value(e):
-            if e.value:
-                return
-            if state.get("selected_lid") or len(state.get("selected_lids", set())) > 0:
-                state["selected_lid"] = None
-                state["selected_lids"] = set()
-                _render_all()
-
-        match_detail_drawer.on_value_change(_on_match_drawer_value)
-
         _render_all()
+        ui.run_javascript(_RECEIPT_LIST_PREVIEWS_JS.replace("__LIST_ID__", str(layout_container.id)))
         ui.timer(1.0, _live_match_update)
 
         # Keyboard shortcuts
@@ -6898,7 +7091,10 @@ def _open_manual_pick_dialog(
                                 "display:flex;align-items:center;justify-content:center;"
                             ):
                                 ui.icon("picture_as_pdf").classes("text-3xl text-slate-400")
-                        ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700 mt-2")
+                        with ui.row().classes("items-center gap-2 mt-2"):
+                            ui.label(r.vendor or r.filename).classes("text-sm font-semibold text-slate-700")
+                            if r.analyzed:
+                                ui.html(_receipt_scan_status_html(True))
                         with ui.row().classes("items-center gap-2"):
                             if r.total:
                                 ui.label(f"{r.currency} {r.total}").classes("text-xs text-slate-500")
@@ -7308,7 +7504,7 @@ def page_submit(request: Request):
             activity_log.emit("step", f"Submitting report: {report_name}")
             ui.notify(
                 "Browser automation triggered. The Chromium browser will open and "
-                "navigate through the Oracle wizard. Check the terminal for progress.",
+                "navigate through the Oracle wizard. Check the Status panel for progress.",
                 type="info",
                 timeout=8000,
             )

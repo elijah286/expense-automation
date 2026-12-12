@@ -177,3 +177,27 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(json.JSONDecodeError):
             self.service.clear_receipt_analyses()
         self.assertIn("Tokyo Hotel", {r.vendor for r in self.service.get_receipts()})
+
+    def test_clearing_selected_scans_preserves_other_receipt_data_and_resume_work(self):
+        hotel = self.data_dir / "hotel.png"
+        cafe = self.data_dir / "cafe.png"
+        for path in (hotel, cafe):
+            path.touch()
+        report = self.service.create_expense_report_group("Travel")
+        atomic_write_json(self.data_dir / "state.json", {
+            "receipt_report_assignments": {str(hotel): report.id},
+            "pending_receipt_rescans": [str(hotel), str(cafe)],
+        })
+
+        self.assertTrue(self.service.clear_receipt_analyses([str(hotel)]))
+        self.assertFalse(self.service.clear_receipt_analyses([str(hotel)]))
+
+        reopened = ExpenseService(self.data_dir)
+        receipts = {r.filename: r for r in reopened.get_receipts()}
+        self.assertTrue(hotel.is_file())
+        self.assertFalse(receipts["hotel.png"].analyzed)
+        self.assertFalse(receipts["hotel.png"].rescan_pending)
+        self.assertEqual(receipts["hotel.png"].matched_line_ids, ["hotel", "refund"])
+        self.assertEqual(reopened.get_receipt_report_assignments(), {str(hotel): report.id})
+        self.assertEqual(receipts["cafe.png"].vendor, "Local Cafe")
+        self.assertTrue(receipts["cafe.png"].rescan_pending)
