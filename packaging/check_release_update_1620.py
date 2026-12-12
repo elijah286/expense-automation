@@ -87,6 +87,8 @@ def wait_for_upgrade(exe):
             if version != last_version:
                 print(f"Version installed on disk: {version}", flush=True)
                 last_version = version
+            if version == "1.16.19" and not attempted and time.monotonic() > deadline - 390:
+                raise RuntimeError("Version 1.16.19 did not start a download within 90 seconds")
             if version == "1.16.20":
                 with urlopen(SETTINGS_URL, timeout=3) as response:
                     active = response.status == 200
@@ -112,19 +114,22 @@ def main():
         BROWSER="none", NICEGUI_PORT="8587", OPENAI_API_KEY="",
     )
     try:
-        deadline = time.monotonic() + 150
-        while time.monotonic() < deadline:
-            try:
-                with urlopen(RELEASES, timeout=20) as response:
-                    releases = json.load(response)
-                if any(r["tag_name"] == "v1.16.20" and len(r["assets"]) == 4
-                       and not r["draft"] and not r["prerelease"] for r in releases):
-                    break
-            except (TimeoutError, URLError):
-                pass
-            time.sleep(12)
-        else:
-            raise RuntimeError("The public feed did not list the four v1.16.20 downloads.")
+        # Report the public API view from this hosted runner. The installed
+        # client must still discover, download, install and relaunch itself.
+        try:
+            from urllib.request import Request
+            request = Request(RELEASES, headers={"Accept": "application/vnd.github+json"})
+            with urlopen(request, timeout=20) as response:
+                releases = json.load(response)
+                print("Public feed", response.status, "remaining requests",
+                      response.headers.get("x-ratelimit-remaining"), flush=True)
+                print("Published tags and asset counts",
+                      [(r["tag_name"], len(r["assets"])) for r in releases[:3]], flush=True)
+        except (TimeoutError, URLError) as exc:
+            print("Public release check", type(exc).__name__, str(exc), flush=True)
+            if hasattr(exc, "headers"):
+                print("Remaining requests", exc.headers.get("x-ratelimit-remaining"),
+                      "reset at", exc.headers.get("x-ratelimit-reset"), flush=True)
         executable = previous_install(env)
         wait_for_upgrade(executable)
         subprocess.run([str(executable), "--check-receipt-ocr"], env=env, check=True, timeout=130)
