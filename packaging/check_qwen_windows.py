@@ -10,7 +10,33 @@ from urllib.request import urlopen
 
 import psutil
 from PIL import Image, ImageDraw, ImageFont
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
+
+
+def _verify_qwen_setup(page: Page) -> None:
+    warning = page.get_by_role("dialog", name="Local model: performance and battery")
+    install = page.get_by_role("button", name="Install local Qwen", exact=False)
+    progress = page.get_by_role("region", name="Background activity").filter(has_text="Qwen setup")
+    success = page.get_by_text("Local Qwen installed. Test scan:", exact=False)
+    failures = page.locator("#terminal-content").get_by_text("Qwen setup failed:", exact=False)
+    deadline = time.monotonic() + 720
+
+    for attempt in range(2):
+        failure = failures.nth(failures.count())
+        outcome = success.or_(failure)
+        install.click(timeout=60000)
+        expect(warning.get_by_text("Setup may download", exact=False)).to_be_visible()
+        warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
+        outcome.or_(progress).first.wait_for(state="attached", timeout=30000)
+        outcome.first.wait_for(state="attached", timeout=max(1, (deadline - time.monotonic()) * 1000))
+        if success.count():
+            expect(success).to_be_visible()
+            return
+        message = failure.inner_text()
+        if attempt or "Could not download Qwen. Check your connection and try again." not in message:
+            raise RuntimeError(message)
+        print(f"{message} Retrying Qwen setup once.", flush=True)
+        expect(progress).to_be_hidden()
 
 
 def main() -> None:
@@ -67,10 +93,7 @@ def main() -> None:
                 expect(page.get_by_text("Local model with Qwen", exact=True)).to_be_visible(timeout=60000)
                 warning = page.get_by_role("dialog", name="Local model: performance and battery")
                 proceed = warning.get_by_role("button", name="Continue with Qwen", exact=True)
-                page.get_by_role("button", name="Install local Qwen", exact=False).click(timeout=60000)
-                expect(warning.get_by_text("Setup may download", exact=False)).to_be_visible()
-                proceed.click()
-                expect(page.get_by_text("Local Qwen installed. Test scan:", exact=False)).to_be_visible(timeout=720000)
+                _verify_qwen_setup(page)
                 print("Verified bundled llama.cpp, pinned Qwen weights, and first-install scan", flush=True)
                 page.goto(base + "/documents", wait_until="domcontentloaded")
                 scan = page.get_by_role("button", name="Scan Unreviewed (1)", exact=True)
@@ -106,9 +129,10 @@ def main() -> None:
             assert row["vendor"].casefold() == "sample market", row
             print("Native installed app read the expected synthetic receipt fields without an OpenAI key.")
         except Exception:
-            for log in (root / "install.log", app_dir / "crash.log"):
+            for log in (root / "install.log", app_dir / "crash.log",
+                        *sorted((app_dir / "automation-logs").glob("*.log"))):
                 if log.is_file():
-                    print(log.read_text(encoding="utf-8-sig", errors="replace")[-5000:])
+                    print(f"\n--- {log.name} ---\n{log.read_text(encoding='utf-8-sig', errors='replace')[-5000:]}")
             raise
 
 

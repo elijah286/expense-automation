@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import subprocess
 import sys
@@ -41,6 +42,11 @@ module.svc.save_settings(oracle_url="https://oracle.example.test/login", approve
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
 def install_local_qwen(app_dir, *, on_status, cancel_check):
+    failure = app_dir / "test-qwen-setup-failure"
+    if failure.is_file():
+        message = failure.read_text()
+        failure.unlink()
+        raise RuntimeError(message)
     on_status("Running a test scan on this computer...")
     (app_dir / "test-qwen-installed").touch()
     return 0.1
@@ -426,8 +432,15 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         model_warning.get_by_role("button", name="Cancel", exact=True).click()
                         expect(model_warning).to_have_count(0)
                         expect(ai_card.get_by_text("Local Qwen not installed.", exact=True)).to_be_visible()
-                        install.click()
-                        model_warning.get_by_role("button", name="Continue with Qwen", exact=True).click()
+                        verify_setup = runpy.run_path(str(root / "packaging" / "check_qwen_windows.py"))["_verify_qwen_setup"]
+                        setup_failure = Path(temp) / "test-qwen-setup-failure"
+                        setup_failure.write_text("The bundled Qwen runtime is damaged.")
+                        with self.assertRaisesRegex(RuntimeError, "The bundled Qwen runtime is damaged"):
+                            verify_setup(page)
+                        expect(banner).to_be_hidden()
+                        expect(ai_card.get_by_text("Local Qwen not installed.", exact=True)).to_be_visible()
+                        setup_failure.write_text("Could not download Qwen. Check your connection and try again.")
+                        verify_setup(page)
                         expect(ai_card.get_by_text("Local Qwen installed. Test scan:", exact=False)).to_be_visible()
                         save_ai.click()
                         expect(ai_card.get_by_role("button", name="Repair local Qwen")).to_be_visible()

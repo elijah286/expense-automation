@@ -72,6 +72,8 @@ Outputs:
 
 Published releases include the stable download filename `ExpenseAutomator_Setup.exe` alongside the versioned installer.
 
+The **Release** workflow tests a fresh Windows install, including Qwen setup and a synthetic receipt, before publishing either installer. The smoke test retries a failed model download once within its existing setup deadline and prints application run logs if it fails. To check Windows ahead of a release without publishing, run `gh workflow run Release -f windows_smoke_only=true`.
+
 Build the Windows artifacts **on a Windows machine** (PyInstaller targets the host OS). macOS cannot produce a Windows `.exe`.
 
 ## Data and config

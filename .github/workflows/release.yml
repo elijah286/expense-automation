@@ -10,6 +10,11 @@ on:
       - VERSION
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      windows_smoke_only:
+        description: "Build and smoke-test Windows without publishing installers"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +40,7 @@ jobs:
 
   build-macos:
     needs: release-info
+    if: inputs.windows_smoke_only != true
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,6 +96,7 @@ jobs:
 
   publish:
     needs: [release-info, build-macos, build-windows]
+    if: inputs.windows_smoke_only != true
     runs-on: ubuntu-latest
     permissions:
       contents: write
