@@ -1174,22 +1174,34 @@ class ReportSubmitter(TransactionScraper):
 }
 """
 
+    # Read the same values while scanning and immediately before editing.
+    # Oracle headings can contain <br> and hidden sort controls, and the
+    # Date cell contains an input alongside a calendar icon.
+    _STEP3_CELL_READERS_JS = r"""
+  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const heading = cell => clean(cell.getAttribute('colheadertxt') || cell.innerText).toLowerCase();
+  const dateValue = cell => {
+    const field = cell?.querySelector('input:not([type]), input[type="text"], input[type="date"]');
+    return clean(field ? field.value : cell?.innerText);
+  };
+"""
+
     _APPLY_EXPENSE_TYPE_JS = r"""
 ([row, label, description, descriptionOverridden]) => {
-  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+""" + _STEP3_CELL_READERS_JS + r"""
   const table = document.querySelectorAll('table')[row.tableIndex];
   if (!table || !table.rows[0]) return null;
-  const headers = Array.from(table.rows[0].cells, c => clean(c.textContent).toLowerCase());
+  const headers = Array.from(table.rows[0].cells, heading);
   const cells = table.rows[row.rowIndex + 1]?.cells;
   const text = (idx) => clean(cells?.[idx]?.innerText);
   if (Number(text(row.lineColumn)) !== row.lineNo || text(row.merchantColumn) !== row.merchant ||
-      text(row.amountColumn) !== row.amount || text(row.dateColumn) !== row.date ||
+      text(row.amountColumn) !== row.amount || dateValue(cells?.[row.dateColumn]) !== row.date ||
       text(row.currencyColumn) !== row.currency) return null;
 
   const ei = headers.findIndex(t => t.includes('expense type'));
   const ji = headers.findIndex(t => t.includes('justification'));
   const select = cells?.[ei]?.querySelector('select');
-  const input = cells?.[ji]?.querySelector('input, textarea');
+  const input = cells?.[ji]?.querySelector('input:not([type]), input[type="text"], textarea');
   if (!select || !input || select.disabled) return null;
   const options = Array.from(select.options).filter(
     o => !o.disabled && !o.closest('optgroup')?.disabled && clean(o.textContent) === label
@@ -1386,22 +1398,21 @@ class ReportSubmitter(TransactionScraper):
 
     _STEP3_LINE_NUMBERS_JS = """
 () => {
-  const clean = (v) => (v || '').replace(/\\s+/g, ' ').trim();
-  const norm = (v) => clean(v).toLowerCase();
+""" + _STEP3_CELL_READERS_JS + """
   const tables = Array.from(document.querySelectorAll('table'));
   const results = [];
   for (let ti = 0; ti < tables.length; ti++) {
     const table = tables[ti];
     const hr = table.rows[0];
     if (!hr || !table.getClientRects().length || getComputedStyle(table).visibility === 'hidden') continue;
-    const hc = Array.from(hr.cells, c => norm(c.textContent));
+    const hc = Array.from(hr.cells, heading);
     const mi = hc.findIndex(t => t.includes('merchant'));
     let li = hc.findIndex(t => {
       if (t === 'line' || t === 'line #' || t === 'ln') return true;
       if (t.includes('airline') || t.includes('deadline')) return false;
       return /^line\\b/.test(t);
     });
-    let ai = hc.findIndex(t => /^(original|receipt|transaction|expense) amount\\b/.test(t));
+    let ai = hc.findIndex(t => /^(original|receipt|transaction|expense)\\s*amount\\b/.test(t));
     if (ai < 0) ai = hc.findIndex(t => t === 'amount');
     const di = hc.findIndex(t => t === 'date' || /^(receipt|transaction|expense) date\\b/.test(t));
     const ci = hc.findIndex(t => t === 'currency' || /^(receipt|transaction|expense) currency\\b/.test(t));
@@ -1409,11 +1420,13 @@ class ReportSubmitter(TransactionScraper):
     const bodyRows = Array.from(table.rows).slice(1);
     for (let ri = 0; ri < bodyRows.length; ri++) {
       const cells = bodyRows[ri].cells;
+      // The Total row spans columns, so its amount can occupy the Line cell index.
+      if (cells[0]?.colSpan > 1 || !bodyRows[ri].getClientRects().length) continue;
       const text = (idx) => clean(cells[idx]?.innerText);
       const lineNo = Number(text(li));
       if (!Number.isInteger(lineNo) || lineNo < 1) continue;
       results.push({
-        lineNo, merchant: text(mi), amount: text(ai), date: text(di), currency: text(ci),
+        lineNo, merchant: text(mi), amount: text(ai), date: dateValue(cells[di]), currency: text(ci),
         tableIndex: ti, rowIndex: ri, lineColumn: li, merchantColumn: mi,
         amountColumn: ai, dateColumn: di, currencyColumn: ci
       });
@@ -1497,11 +1510,15 @@ class ReportSubmitter(TransactionScraper):
 
         all_lines: list[dict] = []
         seen: set[int] = set()
-        for _ in range(80):
+        for page_number in range(1, 81):
             _, rows = self._step3_visible_lines()
             numbers = {row["lineNo"] for row in rows}
-            if not rows or len(numbers) != len(rows) or seen & numbers:
-                raise RuntimeError("Could not read unique Oracle Business Expenses rows. Check the browser.")
+            if not rows:
+                raise RuntimeError(f"Could not read any Oracle Business Expenses rows on page {page_number}.")
+            if len(numbers) != len(rows):
+                raise RuntimeError(f"Duplicate Oracle Business Expenses line numbers on page {page_number}.")
+            if seen & numbers:
+                raise RuntimeError(f"Oracle Business Expenses page {page_number} repeated earlier line numbers.")
             if any(not row["merchant"] or not row["amount"] for row in rows):
                 raise RuntimeError("An Oracle Business Expenses row is missing its merchant or transaction amount.")
             seen.update(numbers)

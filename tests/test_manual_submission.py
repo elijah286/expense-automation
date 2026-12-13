@@ -321,6 +321,9 @@ class ManualEntryBrowserTests(unittest.TestCase):
         submitter = ReportSubmitter(on_status=self.status.append)
         submitter.browser_page = self.page
         submitter._wait_for_oracle_page_stable = Mock()
+        # The fixture renders synchronously, including its pagination links.
+        previous = submitter.click_expense_table_pagination_previous_in_any_frame
+        submitter.click_expense_table_pagination_previous_in_any_frame = lambda: previous(retry_rounds=1)
         return submitter
 
     def test_card_details_follow_exact_transactions_not_merchant_or_row_order(self):
@@ -345,6 +348,71 @@ class ManualEntryBrowserTests(unittest.TestCase):
         corrected = replace(dinner, description="Team dinner", description_overridden=True)
         _, applied = self.card_submitter()._apply_expense_types_step3([corrected, hotel])
         self.assertEqual(applied["dinner"]["description"], "Team dinner")
+
+    def test_card_details_across_oracle_pages_with_editable_dates_and_missing_receipts(self):
+        self.page.set_content("""
+          <div id="expenses"></div>
+          <script>
+          function show(start) {
+            let html = start > 1 ? `<a href="#" onclick="show(${start-10});return false">Previous 10</a>` : '';
+            if (start < 21) html += `<a href="#" onclick="show(${start+10});return false">Next 10</a>`;
+            html += `<table><tr><th></th><th>Line</th><th>Date</th>
+              <th>Receipt<br>Amount</th><th>Expense Type</th><th>Merchant Name</th>
+              <th>Justification</th><th>Reimbursable Amount (USD)</th><th>Details</th></tr>`;
+            for (let n = start; n < start+10 && n <= 25; n++) {
+              html += `<tr><td><input type="checkbox"></td><td><a href="#">${n}</a></td>
+                <td><input value="${n}-Jul-2026"><a href="#">📅</a></td>
+                <td>${n === 1 ? '(12.00)' : '12.00'} USD</td>
+                <td><select><option></option><option>Meals</option></select></td>
+                <td>Example Cafe</td><td><input type="hidden"><input></td><td>10.00</td><td>Details</td></tr>`;
+            }
+            document.getElementById('expenses').innerHTML = html +
+              '<tr><th colspan="7">Total</th><td>100</td><td></td></tr></table>';
+          }
+          show(1);
+          </script>
+        """)
+        lines = [
+            SubmissionLine(str(n), "Example Cafe", f"2026-07-{n:02}", "-12" if n == 1 else "12", "USD",
+                           "Meals", receipt_missing=n <= 5, description="" if n <= 5 else f"Lunch {n}")
+            for n in range(25, 0, -1)
+        ]
+        assignments, applied = self.card_submitter()._apply_expense_types_step3(lines)
+        self.assertEqual(len(assignments), 25)
+        for n in range(1, 26):
+            self.assertEqual(assignments[n].line_id, str(n))
+            self.assertEqual(applied[str(n)], {
+                "expense_type": "Meals", "description": "Meals" if n <= 5 else f"Lunch {n}",
+            })
+        self.assertEqual(self.page.locator('td input:not([type])').last.input_value(), "Lunch 25")
+
+    def test_card_details_recheck_live_date_before_writing(self):
+        self.page.set_content(
+            CARD_FIXTURE.replace("Original Amount", 'Original Amount<span hidden>Sort</span>')
+            .replace("<th>Receipt Date</th>", '<th colheadertxt="Receipt Date">Date 📅</th>')
+            .replace("12-Jul-2026", '<input value="12-Jul-2026">')
+        )
+        submitter = self.card_submitter()
+        frame, rows = submitter._step3_visible_lines()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["date"], "12-Jul-2026")
+        self.page.locator("input").fill("14-Jul-2026")
+        line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging")
+        with self.assertRaisesRegex(RuntimeError, "Could not verify"):
+            submitter._apply_step3_card_details(frame, rows[0], line)
+        self.assertEqual(self.page.locator("select").first.input_value(), "Select")
+
+    def test_card_scan_distinguishes_unreadable_duplicate_and_repeated_pages(self):
+        for html, message in (
+            (CARD_FIXTURE.replace("Original Amount", "Reimbursable Amount"), "any .* rows on page 1"),
+            (CARD_FIXTURE.replace("<td>2</td>", "<td>1</td>"), "Duplicate .* on page 1"),
+            (CARD_FIXTURE + '<a href="#">Next 10</a>', "page 2 repeated"),
+        ):
+            with self.subTest(message=message):
+                self.page.set_content(html)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.card_submitter()._step3_scan_line_numbers()
+                self.assertEqual(self.page.locator("select").first.input_value(), "Select")
 
     def test_card_details_refuse_ambiguous_rows_and_nonexact_options(self):
         line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging")
