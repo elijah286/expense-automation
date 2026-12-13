@@ -187,7 +187,9 @@ class DocumentImportBrowserTests(unittest.TestCase):
             expect(row).to_have_css("background-color", "rgb(239, 246, 255)")
             expect(row).to_be_in_viewport(ratio=0.9)
 
-    def test_drop_from_transactions_keeps_report_and_reveals_imported_batch(self):
+    def test_drop_from_transactions_keeps_report_context_without_assigning_receipts(self):
+        service = ExpenseService(self.data_dir)
+        assignments = service.get_receipt_report_assignments()
         self.page.goto(f"{self.base}/transactions?report={self.report_id}")
         self._drop_files("dropped-a.png", "dropped-b.png", "not-a-receipt.txt")
 
@@ -198,6 +200,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
         expect(self.page.get_by_text("dropped-a.png", exact=True)).to_be_visible()
         expect(self.page.get_by_text("dropped-b.png", exact=True)).to_be_visible()
         expect(self.page.locator(".receipt-import-highlight")).to_have_count(0)
+        self.assertEqual(service.get_receipt_report_assignments(), assignments)
 
     def test_picker_reveals_the_new_copy_not_an_existing_document_with_the_same_name(self):
         self.page.goto(f"{self.base}/documents?report={self.report_id}")
@@ -223,7 +226,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
 
         self.page.goto(self.base + "/documents?report=__uncategorized__")
         self._drop_files("uncategorized.png")
-        expect(self.page).to_have_url(self.base + "/documents")
+        expect(self.page).to_have_url(self.base + "/documents?report=__uncategorized__")
         self._expect_highlighted("uncategorized.png")
 
     def test_html_can_be_picked_or_dropped_and_previewed_without_loading_the_page(self):

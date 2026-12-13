@@ -95,17 +95,6 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.search("unmatched.png")
         self.assertIn("· USD transaction total: $0.00", self.labels())
 
-    async def test_empty_report_scope_does_not_claim_the_library_is_empty(self):
-        report = self.service.create_expense_report_group("Empty report")
-        await self.render(report.id)
-        text = " ".join(element.content for element in self.client.elements.values() if isinstance(element, ui.html))
-        self.assertIn("No receipts in this view", text)
-        self.assertNotIn("No receipts imported", text)
-        self.assertTrue(any(
-            isinstance(element, ui.link) and element.text == "Show all documents"
-            for element in self.client.elements.values()
-        ))
-
     def test_photo_taken_day_is_labeled_without_setting_the_purchase_date(self):
         path = self.data_dir / "airport.jpg"
         exif = Image.Exif()
@@ -149,16 +138,26 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("$18.5", cells)
         self.assertNotIn("USD", cells)
 
-    async def test_total_follows_search_and_report_scope(self):
-        report = self.service.create_expense_report_group("Travel")
-        self.service.assign_transactions_to_report(["hotel", "cafe", "unlinked"], report.id)
-        await self.render(report.id)
-        self.assertIn("· USD transaction total: $1,020.55", self.labels())
-        self.search("hotel")
-        self.assertIn("1 of 2 receipts", self.labels())
-        self.assertIn("· USD transaction total: $1,000.30", self.labels())
-        await self.render("__uncategorized__")
-        self.assertIn("· USD transaction total: -$0.20", self.labels())
+    async def test_report_context_does_not_limit_documents_or_linked_transaction_total(self):
+        travel = self.service.create_expense_report_group("Travel")
+        meals = self.service.create_expense_report_group("Meals")
+        empty = self.service.create_expense_report_group("Empty")
+        self.service.assign_transactions_to_report(["hotel", "unlinked"], travel.id)
+        self.service.assign_transactions_to_report(["cafe"], meals.id)
+        self.service.assign_receipts_to_report([str(self.data_dir / "duplicate.png")], meals.id)
+
+        for report in (empty.id, travel.id, "__uncategorized__"):
+            with self.subTest(report=report):
+                await self.render(report)
+                rows = "\n".join(e.content for e in self.client.elements.values()
+                                 if isinstance(e, ui.html) and "receipt-cells" in e.classes)
+                for name in ("hotel.png", "cafe.png", "duplicate.png", "used.png", "unmatched.png"):
+                    self.assertIn(name, rows)
+                self.assertIn("5 receipts", self.labels())
+                self.assertIn("· USD transaction total: $1,022.85", self.labels())
+                self.search("hotel")
+                self.assertIn("1 of 5 receipts", self.labels())
+                self.assertIn("· USD transaction total: $1,000.10", self.labels())
 
     async def test_manually_linked_receipt_counts_before_it_is_scanned(self):
         path = self.data_dir / "manual.png"
@@ -194,7 +193,8 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
             "receipt_paths": [str(path) for path in (missing, archived, pending, available)],
         })
 
-        await self.render()
+        report = self.service.create_expense_report_group("Travel")
+        await self.render(report.id)
 
         self.assertIn("1 receipt original unavailable", self.labels())
         rows = "\n".join(e.content for e in self.client.elements.values()

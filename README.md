@@ -309,7 +309,7 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
    When a receipt shows a month and day without a year, **Documents** can suggest the year from a nearby original capture date or a dated screenshot filename. It labels the estimate and keeps the month and day visible even when the year is unknown. A photo date can also help distinguish two possible readings of a numeric date when one agrees exactly. Check the explanation in the preview, then select **Confirm date** or edit the field. These suggestions stay below the high-confidence threshold. Items marked canceled require manual linking. Check whether the card was charged before attaching one.
 
    You can also drop exported **.eml** messages. The app uses supported attachments first and removes identical copies within each message. Otherwise it creates a text-only PDF from the body on this device. It never loads remote images. Check the resulting document before scanning, particularly for forwarded messages. Body text can include personal details. With OpenAI selected, the resulting documents are sent to OpenAI for scanning. Choose Local model to keep scanning on this device. The imported document is also the file available for attachment to an expense report.
-   A report filter shows only receipts assigned to or linked to that report. Choose **Show all documents** from an empty report view to see the full library. Originals no longer at their saved paths are marked **Unavailable**. Removing selected documents discards their extracted data and unfinished scans. Choose whether to keep or permanently delete their files; **History** is not deleted. Removing deleted or unavailable documents also clears their stale matches. Re-imports start **Not reviewed**, even with the same filename.
+   **Documents** shows the shared receipt library for all reports. Originals no longer at their saved paths are marked **Unavailable**. Removing selected documents discards their extracted data and unfinished scans. Choose whether to keep or permanently delete their files; **History** is not deleted. Removing deleted or unavailable documents also clears their stale matches. Re-imports start **Not reviewed**, even with the same filename.
 3. **Match & review** — the rule-based pass checks merchant, date, and an amount stated in the same currency. It recognizes billing-name variants when the amount closely agrees, and remembers aliases from approved matches, including archived reports. **Auto-Match** and **Rescan selected** offer to scan unreviewed documents first; otherwise they use only existing scans. **Not scanned** means the transaction hasn't been checked. On the Matching page, **Unmatched** means there is no linked receipt or scored suggestion to display. **No Receipt Link** also includes transactions with suggestions. Use **Choose receipt** to attach one manually. The selected model also categorizes the charge after matching. Cloud matching sends extracted fields and temporary candidate IDs, not receipt files or paths; Qwen keeps both on your device. A guessed exchange rate does not establish a match. Unapprove a match first if you want to reconsider its receipt.
    **Approve** on selected rows accepts the receipt shown for each row, linking the displayed suggestion if needed. Rows without an available receipt or with an unresolved payment assignment are skipped and reported. Review suggestions before selecting them. In **Match details**, change **Expense type** or **Description** and click **Save details**. These edits stay with the transaction through rematching and carry through to Oracle, including for transactions marked **Receipt Missing**.
    Matching recognizes Square and Toast card descriptors even when Oracle omits the asterisk. Pixel-identical photos count as one when the matching evidence agrees, even if scans describe the merchant or line items differently or report the amount before versus after an itemized tip. Scans with conflicting evidence stay separate. If multiple originals qualify for one transaction, matching links the highest-confidence receipt. Ties use a consistent file order. You can switch originals with **Choose receipt** before accepting. No files are removed. **Rescan selected** reports the total checked, rule-based links, transactions scored by the model, and transactions with no qualifying receipt candidates.
@@ -355,8 +355,8 @@ shared across reports, and matching respects existing payment reservations.
 Drop receipt images, PDFs, HTML documents (`.html` or `.htm`), or exported
 email (`.eml`) onto any app tab, or use **Add Files** in
 **Documents**. After importing, the app opens **Documents**, highlights the new
-receipts, and scrolls to the first one. If you're viewing a specific report,
-the new receipts are added to that report.
+receipts, and scrolls to the first one. **Documents** is a shared receipt
+library: selecting a report does not change the list or assign new imports.
 
 Saved HTML receipts are read as static text without running scripts or loading
 images or other resources. The app keeps the original HTML and attaches a
@@ -364,7 +364,7 @@ text-only PDF copy in Oracle. If receipt details are only available online or
 stored as images inside the HTML, save the receipt as a PDF or image before adding it.
 
 **Documents** shows one USD total from the Oracle transactions linked to the
-visible receipts, after search and report filters. Each transaction counts once.
+visible receipts. Each transaction counts once.
 Unmatched receipts don't contribute, and linked transactions without a usable USD
 amount are flagged rather than converted or estimated.
 
@@ -391,7 +391,7 @@ Double-click or choose **Fit receipt** to reset. Use the expand button if you
 want the full-screen viewer instead.
 
 Use **Clear Scan Data** in **Documents** to reset extracted details and edits for
-all receipts, regardless of search or report filters. After you confirm, the
+all receipts, regardless of search. After you confirm, the
 receipt files, transaction matches, and report assignments stay in place.
 To clear just some receipts, select them and choose **Clear Scan Data** from the
 selection toolbar instead. Use **Scan Unreviewed** to scan active receipts again.
@@ -410,7 +410,7 @@ In **Documents**, click a receipt to open its preview, or use its checkbox to
 select it without opening the preview. Shift-click a receipt or checkbox to
 select the range from the last selected receipt in the current view without
 losing your other selections. The table header checkbox selects all receipts
-in the current view, including when a search or report filter is active. Use
+in the current view, even when you search or show only unavailable receipts. Use
 the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
 **Matching** and **Transactions** put their bulk actions in the same place;
 the side panel is reserved for an individual preview. Selecting or clearing

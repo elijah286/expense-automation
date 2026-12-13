@@ -751,16 +751,8 @@ class ExpenseService:
             ))
         return rows
 
-    def get_usd_transaction_amounts(
-        self, line_ids: set[str], *, report_id: str | None = None,
-    ) -> dict[str, Decimal | None]:
-        """Return posted USD amounts for in-scope lines, or None for an unavailable amount.
-
-        None includes all reports; an empty ID selects unassigned transactions.
-        """
-        if report_id is not None and line_ids:
-            grouped = self.get_grouped_line_ids()
-            line_ids = {lid for lid in line_ids if grouped.get(lid, "") == report_id}
+    def get_usd_transaction_amounts(self, line_ids: set[str]) -> dict[str, Decimal | None]:
+        """Return each line's posted USD amount, or None if unavailable."""
         if not line_ids:
             return {}
 
@@ -3134,7 +3126,7 @@ class ExpenseService:
         return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
 
     def assign_receipts_to_report(self, source_files: list[str], report_id: str) -> None:
-        """Directly assign receipt files to a report so they appear under that report's filter."""
+        """Associate receipt files with a report for its History snapshot."""
         if not source_files or not report_id:
             return
         def _assign(state: dict) -> None:

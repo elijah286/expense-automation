@@ -1308,8 +1308,7 @@ ALLOWED_EXTENSIONS = {
 
 
 @app.post("/api/upload")
-async def api_upload(request: Request, files: list[UploadFile]) -> JSONResponse:
-    report_id = (request.query_params.get("report") or "").strip()
+async def api_upload(files: list[UploadFile]) -> JSONResponse:
     imported: list[str] = []
     accepted = 0
     for f in files:
@@ -1324,8 +1323,6 @@ async def api_upload(request: Request, files: list[UploadFile]) -> JSONResponse:
         elif dest := svc.import_uploaded_content(filename, await f.read()):
             imported.append(dest)
             accepted += 1
-    if report_id and imported:
-        svc.assign_receipts_to_report(imported, report_id)
     return JSONResponse({"imported": imported, "count": len(imported), "accepted": accepted})
 
 
@@ -3962,17 +3959,13 @@ async def page_dashboard():
 
 def _receipt_import_html(report_id: str) -> str:
     """Share the receipt upload flow between file drops and the picker."""
-    # Uncategorized only shows receipts matched to unassigned transactions.
-    report_query = (
-        "?" + urllib.parse.urlencode({"report": report_id})
-        if report_id and report_id != "__uncategorized__" else ""
-    )
+    documents_url = _activity_target("/documents", report_id)
     return (
         """
 <script>
 (function () {
     if (window.eaReceiptImport) return;
-    const reportQuery = __REPORT_QUERY__;
+    const documentsUrl = __DOCUMENTS_URL__;
     const extensions = __ALLOWED_EXTENSIONS__;
     const storageKey = "ea-receipt-import";
     const overlayId = "ea-doc-drop-overlay";
@@ -4040,7 +4033,7 @@ def _receipt_import_html(report_id: str) -> str:
             "ongoing", {timeout: 0, group: false},
         );
         try {
-            const response = await fetch("/api/upload" + reportQuery, {method: "POST", body: form});
+            const response = await fetch("/api/upload", {method: "POST", body: form});
             if (!response.ok) throw new Error(`Upload returned HTTP ${response.status}`);
             const {imported, accepted} = await response.json();
             if (!Array.isArray(imported) || !imported.every(path => typeof path === "string")) {
@@ -4053,7 +4046,7 @@ def _receipt_import_html(report_id: str) -> str:
             sessionStorage.setItem(storageKey, JSON.stringify({
                 imported, skipped: dropped.length - (accepted ?? imported.length),
             }));
-            location.assign("/documents" + reportQuery);
+            location.assign(documentsUrl);
         } catch (error) {
             console.error("Receipt import failed:", error);
             notify("Could not finish importing. Check Documents before trying again.", "negative");
@@ -4128,7 +4121,7 @@ def _receipt_import_html(report_id: str) -> str:
 })();
 </script>
 """
-    ).replace("__REPORT_QUERY__", json.dumps(report_query)).replace(
+    ).replace("__DOCUMENTS_URL__", json.dumps(documents_url)).replace(
         "__ALLOWED_EXTENSIONS__", json.dumps(sorted(ALLOWED_EXTENSIONS)),
     )
 
@@ -4185,10 +4178,10 @@ _DOCUMENT_COLUMNS = (
 
 @ui.page("/documents")
 async def page_documents(request: Request):
-    report_filter_id = (request.query_params.get("report") or "").strip()
+    report_id = (request.query_params.get("report") or "").strip()
     initial_receipt = request.query_params.get("receipt", "")
     unavailable_only = request.query_params.get("filter") == "unavailable"
-    page_frame("Documents", report_filter_id)
+    page_frame("Documents", report_id)
     ui.add_head_html(_CARD_ZOOM_JS)
 
     page, doc_detail_rail, doc_detail_slot = _detail_rail(
@@ -4212,7 +4205,6 @@ async def page_documents(request: Request):
         displayed_paths: list[str] = []
         shown_detail: ReceiptDoc | None = None
         summary_state = None
-        report_scope = "" if report_filter_id == "__uncategorized__" else report_filter_id or None
 
         def _read_document_snapshot() -> tuple[
             dict[str, ReceiptDoc], dict[str, Decimal | None], bool, int, dict[str, ReceiptScanState],
@@ -4221,20 +4213,12 @@ async def page_documents(request: Request):
             receipts = svc.get_receipts()
             has_scans = any(r.analyzed for r in receipts)
             unavailable_count = sum(not r.available for r in receipts)
-            if report_scope is not None:
-                groups = svc.get_grouped_line_ids()
-                assigned = svc.get_receipt_report_assignments() if report_scope else {}
-                receipts = [
-                    r for r in receipts
-                    if assigned.get(r.source_file) == report_scope
-                    or any(groups.get(lid, "") == report_scope for lid in r.matched_line_ids)
-                ]
             line_ids = {
                 lid for r in receipts if r.available for lid in (*r.matched_line_ids, *r.used_by_line_ids)
             }
             return (
                 {r.source_file: r for r in receipts},
-                svc.get_usd_transaction_amounts(line_ids, report_id=report_scope),
+                svc.get_usd_transaction_amounts(line_ids),
                 has_scans,
                 unavailable_count,
                 scans,
@@ -4261,7 +4245,7 @@ async def page_documents(request: Request):
                 if unavailable_only:
                     if unavailable_count:
                         ui.label("Select unavailable entries and choose Remove above the list.").classes("text-sm")
-                    ui.link("Show all receipts", _activity_target("/documents", report_filter_id))
+                    ui.link("Show all receipts", _activity_target("/documents", report_id))
                 else:
                     ui.link("Show unavailable receipts", _UNAVAILABLE_RECEIPTS_URL)
 
@@ -4435,7 +4419,7 @@ async def page_documents(request: Request):
                 ),
                 use="scan",
                 details=details,
-                target=_activity_target("/documents", report_filter_id, receipt=receipt),
+                target=_activity_target("/documents", report_id, receipt=receipt),
                 on_started=on_started,
                 displayed_default=displayed_default,
             )
@@ -4523,7 +4507,7 @@ async def page_documents(request: Request):
                 "scan unreviewed receipts",
                 lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai, on_receipt_status=on_status),
                 use="scan",
-                target=_activity_target("/documents", report_filter_id),
+                target=_activity_target("/documents", report_id),
                 on_started=on_started,
                 displayed_default=displayed_default,
             )
@@ -5094,7 +5078,7 @@ async def page_documents(request: Request):
             ):
                 if paths is None:
                     title = "Clear all receipt scan data?"
-                    scope = "all receipts, including those hidden by search or report filters"
+                    scope = "all receipts, including those hidden by search"
                     button = "Clear All Scan Data"
                 else:
                     title = "Clear selected scan data?"
@@ -5178,7 +5162,7 @@ async def page_documents(request: Request):
                 ui.html('<div class="section-title">Documents</div>')
                 ui.html(
                     '<div class="section-subtitle" style="margin-bottom:0">'
-                    "Imported receipts and their extracted data</div>"
+                    "Shared library of imported receipts and their extracted data</div>"
                 )
             with ui.element("div").classes("page-hero-actions"):
                 clear_scans_button = ui.button(
@@ -5224,12 +5208,6 @@ async def page_documents(request: Request):
             with ui.element("div") as empty_receipts:
                 if unavailable_only:
                     _empty_state("check_circle", "No unavailable receipts", "There are no unavailable entries in this view.")
-                elif report_scope is not None:
-                    _empty_state(
-                        "description", "No receipts in this view",
-                        "Only receipts linked or assigned to this report are shown here.",
-                    )
-                    ui.link("Show all documents", "/documents").classes("text-sm")
                 else:
                     _empty_state(
                         "description", "No receipts imported", "Drag receipts here, or use Add Files, to get started.",
