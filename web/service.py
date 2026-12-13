@@ -367,6 +367,10 @@ def purchase_date_review_message(scan: dict) -> str:
         return "Using checkout as a suggested date. Confirm when the card was charged."
     if scan.get("date_basis") == "ride":
         return "The document shows the ride date. Confirm when you paid."
+    if scan.get("date_basis") == "invoice":
+        return "The document shows the invoice date. Confirm when you paid."
+    if scan.get("date_basis") == "document":
+        return "The document shows a date without a payment label. Confirm when you paid."
     if scan.get("date_from_enhanced_ocr"):
         return "Two sharpened views agreed on the date. Please check the original."
     return "Confirm the transcribed purchase date"
@@ -440,7 +444,7 @@ def _receipt_file_exists(path: object) -> bool:
         return False
 
 
-def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
+def _saved_date_evidence(analysis: dict, path: str, taken: str, *, for_matching: bool = False) -> dict:
     """Use legacy transcriptions in Documents and matching without changing the saved scan."""
     if not analysis:
         return analysis
@@ -450,10 +454,10 @@ def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
         "receipt_date", "transaction_date", "date_edited", "date_month_day", "incomplete_pages",
     )):
         return analysis
-    if path.lower().endswith(".pdf") and not analysis.get("transaction_canceled"):
-        from local_receipts import with_saved_ride_date
+    if path and not analysis.get("transaction_canceled"):
+        from local_receipts import with_saved_document_date
 
-        suggested = with_saved_ride_date(Path(path).expanduser(), analysis)
+        suggested = with_saved_document_date(Path(path).expanduser(), analysis, for_matching=for_matching)
         if suggested.get("receipt_date"):
             return suggested
     if (analysis.get("date_source") or not analysis.get("vendor") or not analysis.get("printed_date")
@@ -469,7 +473,7 @@ def _receipt_analysis_with_taken_date(analysis: dict[str, Any], path: str) -> di
     taken = ""
     if not (analysis.get("receipt_date") or analysis.get("transaction_date")):
         taken = photo_taken_date(Path(path).expanduser())
-    analysis = _saved_date_evidence(analysis, path, taken)
+    analysis = _saved_date_evidence(analysis, path, taken, for_matching=True)
     if taken and not analysis.get("receipt_date"):
         return {**analysis, "photo_taken_date": taken}
     if "photo_taken_date" in analysis:

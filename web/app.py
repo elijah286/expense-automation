@@ -5461,7 +5461,9 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         date_label += f'<div class="text-xs text-amber-700">{note}</div>'
     elif r.raw_analysis.get("date_basis") == "ride":
         date_label += '<div class="text-xs text-amber-700">Ride date</div>'
-    elif r.raw_analysis.get("date_basis") in ("photo_order", "payment_stamp"):
+    elif r.raw_analysis.get("date_basis") == "invoice":
+        date_label += '<div class="text-xs text-amber-700">Invoice date</div>'
+    elif r.raw_analysis.get("date_basis") in ("photo_order", "payment_stamp", "document"):
         date_label += '<div class="text-xs text-amber-700">Check date</div>'
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:

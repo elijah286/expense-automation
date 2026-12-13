@@ -29,7 +29,7 @@ from matching.receipt_dates import (
     agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, contextual_date_fields, date_from_literal,
     has_explicit_locale, has_possible_printed_date, is_lodging_bill, lodging_bill_date,
     payment_stamp_day, printed_purchase_date, printed_seller_territory, read_printed_date,
-    seller_header_rows, shows_cancellation, suggested_ride_date,
+    seller_header_rows, shows_cancellation, suggested_document_date,
 )
 from matching.receipt_details import purchase_facts
 from matching.structured_receipts import labeled_sellers, structured_receipt
@@ -591,26 +591,41 @@ def _suggest_date(result: dict, day: str, basis: str) -> None:
 
 
 @lru_cache(maxsize=256)
-def _saved_pdf_ride_day(path: Path, modified_ns: int, size: int) -> str:
+def _saved_document_day(path: Path, modified_ns: int, size: int) -> tuple[str, str] | None:
     """Cache only the date. Never start OCR or a model during a Documents refresh."""
     if size > _MAX_FILE_BYTES:
-        return ""
-    pages = list(_on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=True))))
-    if any(not page.strip() or len(page) > 64_000 for page in pages):
-        return ""
-    return suggested_ride_date("\n".join(pages)) or ""
+        return None
+    if path.suffix.lower() in HTML_RECEIPT_EXTENSIONS:
+        text = read_html_receipt_text(path)
+    else:
+        pages = list(_on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=True))))
+        if any(not page.strip() or len(page) > 64_000 for page in pages):
+            return None
+        text = "\n".join(pages)
+    if shows_cancellation(text, []):
+        return None
+    day = printed_purchase_date(text, allow_timestamp=False)
+    if day is not None:
+        return day, "original"
+    return lodging_bill_date(text) or suggested_document_date(text)
 
 
-def with_saved_ride_date(path: Path, receipt: dict) -> dict:
+def with_saved_document_date(path: Path, receipt: dict, *, for_matching: bool) -> dict:
+    if path.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS:
+        return receipt
     try:
         stat = path.stat()
-        day = _saved_pdf_ride_day(path, stat.st_mtime_ns, stat.st_size)
+        evidence = _saved_document_day(path, stat.st_mtime_ns, stat.st_size)
     except (ImportError, OSError, RuntimeError, ValueError):
         return receipt
-    if not day:
+    if not evidence or not evidence[0]:
         return receipt
-    updated = dict(receipt)
-    _suggest_date(updated, day, "ride")
+    day, basis = evidence
+    if basis == "original":
+        # Matching persists verified repairs only after checking the merchant and charge.
+        return receipt if for_matching else with_recovered_purchase_date(receipt, day)
+    updated = with_recovered_purchase_date(receipt, day)
+    _suggest_date(updated, day, basis)
     if _text(receipt.get("notes")).startswith("On-device Qwen scan: verify "):
         updated["notes"] = _scan_notes(updated)
     return updated
@@ -618,7 +633,7 @@ def with_saved_ride_date(path: Path, receipt: dict) -> dict:
 
 def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool, needs_total: bool) -> dict:
     """Recheck only independently verifiable fields; never use the transaction as a hint."""
-    if not needs_total and not receipt.get("printed_date"):
+    if not needs_total and not receipt.get("printed_date") and path.suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS:
         day = recover_purchase_date(path)
         return with_recovered_purchase_date(receipt, day) if day else receipt
     text = read_receipt_text(path)
@@ -630,6 +645,10 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
         elif bill := _lodging_date(path, text, printed_seller_territory(text)):
             update = with_recovered_purchase_date(update, bill[0])
             _suggest_date(update, *bill)
+        elif day is None and (suggestion := suggested_document_date(text)):
+            if suggestion[0] and not receipt.get("transaction_canceled") and not receipt.get("incomplete_pages"):
+                update = with_recovered_purchase_date(update, suggestion[0])
+                _suggest_date(update, *suggestion)
         elif day is None and (literal := date_from_literal(receipt.get("printed_date"), text)):
             update = {**with_recovered_purchase_date(update, literal), "date_source": "seller_locale"}
     if not needs_total:
@@ -894,16 +913,17 @@ def _with_printed_facts(
         fallback_day=result["receipt_date"],
         seller_territory=territory if supported or path.suffix.lower() in _PHOTO_EXTENSIONS else "",
     )
-    ride = suggested_ride_date(text) if day is None else None
+    suggestion = suggested_document_date(text) if day is None else None
     if not day and not result.get("incomplete_pages") and (bill := _lodging_date(path, text, territory)):
         _suggest_date(result, *bill)
     elif day is not None:
         result["receipt_date"] = day
         result["date_source"] = "original" if day else "ambiguous"
-    elif ride is not None:
-        if (ride and result["receipt_date"] in (None, "", ride) and not result.get("incomplete_pages")
+    elif suggestion:
+        proposed, basis = suggestion
+        if (proposed and result["receipt_date"] in (None, "", proposed) and not result.get("incomplete_pages")
                 and not result.get("transaction_canceled") and not shows_cancellation("", result.get("purchase_facts"))):
-            _suggest_date(result, ride, "ride")
+            _suggest_date(result, proposed, basis)
         else:
             # A guessed date must not resolve contradictory dates or a missing date order.
             result.update(receipt_date="", date_source="ambiguous")
@@ -936,8 +956,9 @@ def _with_printed_facts(
     if shows_cancellation(text, result.get("purchase_facts")):
         result["transaction_canceled"] = True
     _check_symbol_total(path, result, text)
-    if ride is None and not result["receipt_date"] and not result.get("incomplete_pages") and (
-        result.get("total_amount") is not None or result.get("vendor")
+    if (
+        (not suggestion or suggestion[1] == "document") and not result["receipt_date"]
+        and not result.get("incomplete_pages") and (result.get("total_amount") is not None or result.get("vendor"))
     ):
         hint = contextual_date_fields(
             result.get("printed_date"), text, filename=path.name, capture=result.get("photo_taken_date") or "",

@@ -8,10 +8,11 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
+from matching.date_labels import PURCHASE
 from matching.money import parse_amount
 from matching.payments import MAX_CARD_PAYMENTS, separate_card_payments
 from matching.receipt_dates import (
-    country_codes, printed_purchase_date, printed_seller_territory, read_printed_date, seller_header_rows,
+    DateCells, country_codes, printed_purchase_date, printed_seller_territory, read_printed_date, seller_header_rows,
     shows_cancellation,
 )
 from matching.receipt_place import compatible_symbol, contextual_currency, literal_currency
@@ -48,8 +49,6 @@ _BALANCE = re.compile(r"(?:folio |remaining |account |closing )?balance(?: due)?
 _CARD = re.compile(
     r"(?:payments?\s+)?(?:[a-z][a-z ]{0,22} )?(?:(?:ending (?:in |with )?|[-*x•]+\s*)\d{4}|\(\d{4}\))$", re.I,
 )
-_DATE = r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|[^\W\d_]{3,12}\.? \d{1,2},? \d{4}|\d{1,2} [^\W\d_]{3,12}\.? \d{4})"
-_DATED = re.compile(rf"^({_DATE})\s+(.+)$")
 _UNIT = r"(?:[A-Z]{2}[$¥]|[A-Z]{3}|[$€£¥￥₹₽₺₩₫])"
 _NUMBER = r"(?:\d{1,3}(?:[.,' ]\d{3})+|\d{1,12})(?:[.,]\d{1,4})?"
 _PRICE = re.compile(
@@ -79,7 +78,7 @@ class _Price:
 def _seller_name(value: str) -> bool:
     return bool(2 <= len(value) <= 100 and any(c.isalpha() for c in value)
                 and not _HEADINGS.fullmatch(value) and not _BUYER.search(value)
-                and not re.fullmatch(_DATE, value)
+                and DateCells().read(value) is None
                 and not re.search(r"@|://|\d{5}|[:$€]|^\d+\s", value))
 
 
@@ -190,7 +189,7 @@ def _seller(rows: list[str]) -> tuple[str, str]:
     if len(candidates) == 1:
         return next(iter(candidates.items()))
     if not candidates and _seller_name(rows[0]) and not _ADDRESS.fullmatch(rows[0]) and any(
-        _HEADINGS.fullmatch(row) or re.match(r"(?i)^(?:purchase|payment|transaction|sale) date\b", row)
+        _HEADINGS.fullmatch(row) or PURCHASE.match(row)
         for row in rows[1:5]
     ):
         return rows[0], ""
@@ -270,15 +269,23 @@ def _item(price: _Price, currency: str) -> dict | None:
     return item
 
 
-def _ledger(prices: list[_Price], territory: str) -> tuple[list[_Price], _Price, str] | None:
+def _dated_entry(value: str, dates: DateCells) -> tuple[str, str] | None:
+    """Split the leading date cell from a ledger description, keeping words in local dates."""
+    for boundary in reversed(list(re.finditer(r"\s+", value[:160]))[:12]):
+        day = dates.read(value[:boundary.start()])
+        if day is not None:
+            return day, value[boundary.end():]
+    return None
+
+
+def _ledger(prices: list[_Price], dates: DateCells) -> tuple[list[_Price], _Price, str] | None:
     """A paid ledger may end in a zero balance. Require the dated charge rows to sum to its payment."""
     debits = []
     for index, p in enumerate(prices):
-        match = _DATED.match(p.label)
-        if not match:
+        entry = _dated_entry(p.label, dates)
+        if not entry:
             return None
-        date, label = match.groups()
-        day = read_printed_date(date, seller_territory=territory)
+        day, label = entry
         if not day:
             return None
         if p.amount < 0:
@@ -289,7 +296,7 @@ def _ledger(prices: list[_Price], territory: str) -> tuple[list[_Price], _Price,
             # Some statements repeat the charges grouped by category before
             # the closing balance. Require a complete, agreeing recap.
             rest = [row for row in prices[index+1:] if not _BALANCE.fullmatch(row.label)]
-            if rest and (any(_DATED.match(row.label) for row in rest)
+            if rest and (any(_dated_entry(row.label, dates) for row in rest)
                          or [row.amount for row in rest if row.amount < 0] != [p.amount]
                          or sum(row.amount for row in rest) != 0):
                 return None
@@ -300,7 +307,7 @@ def _ledger(prices: list[_Price], territory: str) -> tuple[list[_Price], _Price,
     return None
 
 
-_SETTLED_ON = re.compile(rf"(?:amount )?(?:paid|charged|debited) on ({_DATE})(?: to| with)?", re.I)
+_SETTLED_ON = re.compile(r"(?:amount )?(?:paid|charged|debited) on (.{1,160}?)(?: to| with)?", re.I)
 
 
 def _counter_total(rows: list[str], i: int) -> bool:
@@ -316,7 +323,7 @@ def _counter_total(rows: list[str], i: int) -> bool:
     return readings[1] - readings[0] == readings[2]
 
 
-def _card_table(rows: list[str], charges: list[_Price], territory: str) -> tuple[str, list[_Price]] | None:
+def _card_table(rows: list[str], charges: list[_Price], dates: DateCells) -> tuple[str, list[_Price]] | None:
     """A masked reference identifies a payment only in a dated settlement section."""
     if not 1 <= len(charges) <= MAX_CARD_PAYMENTS:
         return None
@@ -331,18 +338,19 @@ def _card_table(rows: list[str], charges: list[_Price], territory: str) -> tuple
             return None
         p = charges[0]
         # On a settled statement the payment offsets the original purchase.
-        day = read_printed_date(match[1], seller_territory=territory, month_language="en")
-        return day, [_Price(first, "Payment", abs(p.amount), p.unit)]
-    if not re.fullmatch(r"(?:card )?payments?(?: history| details)?\s*:?", header, re.I):
+        return dates.read(match[1], "en") or "", [_Price(first, "Payment", abs(p.amount), p.unit)]
+    if not re.fullmatch(r"(?:(?:card )?payments?(?: history| details)?|pagos?|paiements?|zahlungen|pagamentos?|"
+                        r"pagamenti|betalingen|płatności|платежи|付款明细|支払い|결제 내역|المدفوعات)\s*:?", header, re.I):
         return None
+    language = "en" if header.lower().startswith(("payment", "card")) else ""
     days = set()
     for n, p in enumerate(charges):
         end = charges[n+1].index if n+1 < len(charges) else len(rows)
-        stamps = [s for s in rows[p.index+1:min(end, p.index+4)]
-                  if re.fullmatch(rf"{_DATE}(?: \d{{1,2}}:\d{{2}}(?::\d{{2}})?(?: [AP]M)?)?", s, re.I)]
+        stamps = [day for s in rows[p.index+1:min(end, p.index+4)]
+                  if (day := dates.read(s, language)) is not None]
         if len(stamps) != 1:
             return None
-        days.add(read_printed_date(stamps[0], seller_territory=territory, month_language="en"))
+        days.add(stamps[0])
     if len(days) != 1 or "" in days:
         return None
     return days.pop(), charges
@@ -386,11 +394,13 @@ def _purchase(
     if subtotals and (len(subtotals) != 1
                       or sum(p.amount for p in items if p.index < subtotals[0].index) != subtotals[0].amount):
         return None
-    day = printed_purchase_date("\n".join(rows), allow_timestamp=not (charges or masked), seller_territory=territory)
+    text = "\n".join(rows)
+    day = printed_purchase_date(text, allow_timestamp=not (charges or masked), seller_territory=territory)
     if day == "":
         return None
+    dates = DateCells(text, territory)
     if masked:
-        if charges or not (table := _card_table(rows, masked, territory)):
+        if charges or not (table := _card_table(rows, masked, dates)):
             return None
         stamp, payments = table
         if not stamp or (day and day != stamp) or any(p.amount <= 0 for p in payments):
@@ -405,13 +415,14 @@ def _purchase(
     cards = set()
     for i, p in enumerate(charges):
         previous = rows[p.index-1] if p.index else ""
-        if re.fullmatch(_DATE, previous):
-            language = {"zahlung": "de", "paiement": "fr", "pago": "es"}.get(p.label.casefold(), "en")
-            days.add(read_printed_date(previous, seller_territory=territory, month_language=language))
+        language = {"zahlung": "de", "paiement": "fr", "pago": "es"}.get(p.label.casefold(), "en")
+        stamp = dates.read(previous, language)
+        if stamp is not None:
+            days.add(stamp)
         if len(charges) > 1:
             end = charges[i+1].index if i+1 < len(charges) else len(rows)
             refs = [r for r in rows[p.index+1:min(end, p.index+5)] if _CARD.fullmatch(r)]
-            if len(refs) != 1 or not (day or re.fullmatch(_DATE, previous)):
+            if len(refs) != 1 or not (day or stamp):
                 return None
             cards.add(refs[0].casefold())
     if len(cards) > 1 or len(days) != 1 or "" in days:
@@ -427,16 +438,13 @@ def _confirmation(rows: list[str], vendor: str, territory: str) -> tuple[list[_P
     stated = _prices([notices[0][1]])
     if len(stated) != 1 or stated[0].amount <= 0:
         return None
-    days = {
-        read_printed_date(m[1], seller_territory=territory, month_language="en") for row in rows
-        if (m := re.match(rf"^(?:payment date|date paid|paid on|transaction date)\s*:?\s*({_DATE})\b", row, re.I))
-    }
-    if len(days) != 1 or "" in days:
+    day = printed_purchase_date("\n".join(rows), allow_timestamp=False, seller_territory=territory)
+    if not day:
         return None
     items = _prices(rows)
     if not items or sum(item.amount for item in items) != stated[0].amount:
         return None
-    return [_Price(p.index, re.sub(r"^\d+\s+", "", p.label), p.amount, p.unit) for p in items], stated[0], days.pop()
+    return [_Price(p.index, re.sub(r"^\d+\s+", "", p.label), p.amount, p.unit) for p in items], stated[0], day
 
 
 def _rows(text: str) -> list[str]:
@@ -546,7 +554,9 @@ def structured_receipt(text: str, layout: str = "", *, links: tuple[str, ...] = 
         if not prices or any(p.amount != 0 and _BALANCE.fullmatch(p.label) for p in prices):
             continue
         payments = []
-        if any(_BALANCE.fullmatch(p.label) for p in prices) and (ledger := _ledger(prices, territory)):
+        if any(_BALANCE.fullmatch(p.label) for p in prices) and (
+            ledger := _ledger(prices, DateCells("\n".join(view), territory))
+        ):
             items, total, day = ledger
             labeled = printed_purchase_date("\n".join(view), allow_timestamp=False, seller_territory=territory)
             if labeled is not None and labeled != day:

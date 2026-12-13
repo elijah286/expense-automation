@@ -75,7 +75,7 @@ def scan(paths, *, on_status, cancel_check, on_start, on_each):
         parsed = {"source_file": path, "vendor": f"Scanned {receipt.stem}", "total_amount": 18.50, "currency": "USD"}
         if receipt.suffix == ".png":
             parsed["receipt_date"] = "2026-03-19"
-        elif sys.argv[11] == "ride":
+        elif sys.argv[11] in ("ride", "invoice"):
             import local_receipts
             parsed.update(receipt_date="", total_amount=None, currency="")
             local_receipts.verify_scanned_receipt(receipt, parsed, on_status)
@@ -118,6 +118,8 @@ for i in range(int(sys.argv[3])):
         path = root / "receipt-001.pdf"
         with pymupdf.open() as pdf:
             heading = "Détails du trajet\\n\\nvendredi 14 novembre 2025 à 11h50" if sys.argv[11] == "ride" else "Synthetic receipt"
+            if sys.argv[11] == "invoice":
+                heading = "Fecha de factura\\n14 de noviembre de 2025 a las 11:50"
             pdf.new_page(width=1200, height=1800).insert_text((72, 72), heading)
             pdf.save(path)
     else:
@@ -230,7 +232,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
-        include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0, ride=False,
+        include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0, date_role="",
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -247,7 +249,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         str(first_receipt_rotation),
                         "hold-matching" if hold_matching else "match",
                         "translated" if include_translations else "untranslated",
-                        "ride" if ride else "partial" if partial_date else "complete",
+                        date_role or ("partial" if partial_date else "complete"),
                         str(extra_transactions),
                     ],
                     cwd=root, stdout=log, stderr=log,
@@ -487,11 +489,17 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(item.get_by_text("USD 2.5", exact=True)).to_be_visible()
 
     def test_ride_date_in_saved_row_preview_and_activity_after_rescan(self):
-        with self._documents_page(count=2, ride=True, scan_mode="local") as page:
+        self._check_date_suggestion("ride", "Ride date")
+
+    def test_invoice_date_in_saved_row_preview_and_activity_after_rescan(self):
+        self._check_date_suggestion("invoice", "Invoice date")
+
+    def _check_date_suggestion(self, role, badge):
+        with self._documents_page(count=2, date_role=role, scan_mode="local") as page:
             row = page.locator(".receipt-card").filter(has_text="receipt-001.pdf")
             cell = row.locator('[data-ea-column="date"]')
             expect(cell).to_contain_text("2025-11-14")
-            expect(cell).to_contain_text("Ride date")
+            expect(cell).to_contain_text(badge)
             row.locator(".receipt-vendor").click()
             rail = page.get_by_role("complementary", name="Receipt preview")
             field = rail.get_by_label("Purchase date")
