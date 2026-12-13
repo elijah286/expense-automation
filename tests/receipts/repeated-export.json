@@ -1,0 +1,13 @@
+{
+  "receipts": {
+    "purchase": {
+      "text": "Sold by: Wildflower Press\nPayment date: 2025-03-18\nPosters GBP 35.60\nGrand Total GBP 35.60\nCard payment GBP 35.60",
+      "copies": 2,
+      "vendor": "Wildflower Press", "date": "2025-03-18", "currency": "GBP", "total": 35.60
+    }
+  },
+  "lines": {
+    "original": {"merchant": "Wildflower Press", "date": "2025-03-18", "currency": "GBP", "amount": "35.60", "expect": "purchase"},
+    "unrelated": {"merchant": "Granite Market", "date": "2025-03-18", "currency": "GBP", "amount": "35.60", "expect": null}
+  }
+}

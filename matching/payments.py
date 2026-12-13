@@ -182,4 +182,13 @@ def receipt_reservations(
                 if payment not in available_payments[path]:
                     payment = ""
             reserved.setdefault(path, set()).add(payment)
+    # Different exports of a reconciled text PDF share the same payment slots.
+    copies: dict[str, list[str]] = {}
+    for source, receipt in by_path.items():
+        if key := receipt.get("document_text_hash"):
+            copies.setdefault(key, []).append(source)
+    for paths in copies.values():
+        if len(paths) > 1 and (used := set().union(*(reserved.get(p, ()) for p in paths))):
+            for path in paths:
+                reserved[path] = used.copy()
     return reserved

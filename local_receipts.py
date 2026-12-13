@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -218,6 +219,50 @@ def _equal_payment_hint(result: dict, text: str) -> None:
     if (len(amounts) == 2 and amounts[0] and amounts[0] == amounts[1] and amounts[0] > 0
             and round(2 * amounts[0], 6) == result.get("total_amount")):
         result["equal_payment_hint"] = {"currency": code, "amount": amounts[0]}
+
+
+_SETTLEMENT = re.compile(
+    rf"^(total charges|total payments|amount due|balance(?: due)?)[ \t]*(?:\(([A-Z]{{3}})?\))?[ \t]*:?[ \t]*"
+    rf"(?:\n[ \t]*)?({_PRINTED_MONEY})[ \t]*$", re.I | re.M,
+)
+
+
+def _settled_pdf_total(path: Path, receipt: dict, text: str) -> dict:
+    """Correct a zero balance only if the charge, offsetting payment and zero due reconcile."""
+    unit = _currency(receipt.get("currency"))
+    if (path.suffix.lower() != ".pdf" or not unit or _amount(receipt.get("total_amount")) != 0
+            or "total payments" not in text.lower() or receipt_scan_conflicts(receipt)
+            or any(receipt.get(k) for k in ("card_payments", "explicit_card_charge", "transaction_canceled",
+                                            "currency_unrecognized", "printed_total_verified"))):
+        return {}
+    # Spatial extraction can concatenate cells from adjacent columns.
+    try:
+        pages = []
+        for page in _on_pdf_worker(_pdf_pages(path, lambda page: page.get_text())):
+            if not page.strip() or len(page) > 64_000:
+                return {}
+            pages.append(page)
+        native = "\n".join(pages)
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    charges, payments, balances = [], [], []
+    for label, code, raw in _SETTLEMENT.findall(native):
+        amount = parse_amount(raw, unit)
+        if amount is None or (code and code.upper() != unit):
+            return {}
+        label = label.lower()
+        if label in ("total charges", "total payments"):
+            if not code:
+                return {}
+            (charges if label == "total charges" else payments).append(amount)
+        else:
+            balances.append(amount)
+    if not charges or not balances or any(balances):
+        return {}
+    paid = charges[0]
+    if paid <= 0 or any(charges[1:]) or payments != [-paid]:
+        return {}
+    return dict(total_amount=paid, matched_amount=paid, printed_total_verified=True)
 
 
 def _verified_tipped_total(receipt: dict, text: str) -> dict:
@@ -653,7 +698,7 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
             update = {**with_recovered_purchase_date(update, literal), "date_source": "seller_locale"}
     if not needs_total:
         return update
-    if money := _verified_tipped_total(receipt, text):
+    if money := _verified_tipped_total(receipt, text) or _settled_pdf_total(path, receipt, text):
         update = {**update, **money}
     return update
 
@@ -1006,6 +1051,7 @@ def _with_printed_facts(
         result.pop("total_amount_conflict", None)
     else:
         _record_original_total(result, totals)
+    result.update(_settled_pdf_total(path, result, text))
     _equal_payment_hint(result, text)
     return result
 
@@ -1099,6 +1145,10 @@ def read_structured_receipt(path: Path, cancelled: Callable[[], bool]) -> dict |
                 layout.append(spatial)
                 links.extend(url for url in urls if isinstance(url, str) and len(url) <= 4096)
             result = structured_receipt("\n".join(native), "\n".join(layout), links=tuple(links))
+            if result:
+                # Fingerprint every native text cell, including references. A regenerated
+                # PDF may differ in its metadata or links while the purchase is unchanged.
+                result["document_text_hash"] = sha256("\f".join(native).encode()).hexdigest()
     except (OSError, RuntimeError, ValueError):
         return None  # Retain the configured scanner's normal file diagnostics.
     if result:

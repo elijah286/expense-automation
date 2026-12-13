@@ -910,9 +910,13 @@ class ExpenseService:
             }
 
         # A single payment cannot be claimed by two transactions, even across reports.
-        counts = Counter((p["best_receipt"], p.get("receipt_payment")) for p in proposals.values())
+        def payment_identity(proposal: dict) -> tuple[str, str | None]:
+            path = proposal["best_receipt"]
+            return library[path].get("document_text_hash") or path, proposal.get("receipt_payment")
+
+        counts = Counter(payment_identity(p) for p in proposals.values())
         for lid, proposal in proposals.items():
-            if counts[proposal["best_receipt"], proposal.get("receipt_payment")] > 1:
+            if counts[payment_identity(proposal)] > 1:
                 issues[lid] = "Multiple transactions suggest the same payment. Choose the correct link."
             else:
                 matches[lid] = proposal
@@ -1820,6 +1824,7 @@ class ExpenseService:
         self, lines: list[dict[str, Any]], analyses: list[dict[str, Any]], reservations: dict[str, set[str]],
         merchant_aliases: dict[str, str], ai: ReceiptAIConfig, on_status: Callable[[str], None] | None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        from matching.pipeline import representative_receipt_copy
         from receipt_matching import distinct_matching_photos
         from web.activity_log import activity_log
 
@@ -1829,6 +1834,22 @@ class ExpenseService:
         if repaired is not analyses:
             analyses = repaired
             available = [r for r in analyses if str(r.get("source_file") or "").strip() not in reserved]
+        # Prefer a stable original across re-exports. Never combine differing
+        # scans or use merchant, date and total alone to identify a copy.
+        exports: dict[str, list[dict]] = {}
+        for scan in available:
+            if key := scan.get("document_text_hash"):
+                exports.setdefault(key, []).append(scan)
+        excluded = set()
+        for copies in exports.values():
+            if len(copies) < 2:
+                continue
+            copies.sort(key=lambda r: r["source_file"])
+            chosen = representative_receipt_copy(copies)
+            if chosen is not None:
+                excluded.update(r["source_file"] for i, r in enumerate(copies) if i != chosen)
+        if excluded:
+            available = [r for r in available if r.get("source_file") not in excluded]
         reread_keys: dict[str, str] = {}
         distinct = distinct_matching_photos(
             lines, available, merchant_aliases, reserved,
