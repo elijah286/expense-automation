@@ -1,0 +1,18 @@
+{
+  "receipts": {
+    "order": {
+      "text": "Sold by: Larkspur Studio\nService date: 2025-06-10\nPayment date: 2025-05-18\n2 x Toner CAD 40.00\nNotebook CAD 10.00\nSubtotal CAD 50.00\nTax CAD 4.75\nGrand Total CAD 54.75\nCard payment CAD 54.75",
+      "copies": 2,
+      "vendor": "Larkspur Studio", "date": "2025-05-18", "currency": "CAD", "total": 54.75
+    },
+    "other": {
+      "text": "Sold by: Solace Paper\nPayment date: 2025-05-18\nCards CAD 54.75\nTotal CAD 54.75",
+      "vendor": "Solace Paper", "date": "2025-05-18", "currency": "CAD", "total": 54.75
+    }
+  },
+  "lines": {
+    "payment": {"merchant": "LARKSPUR STUDIO", "date": "2025-05-18", "currency": "CAD", "amount": "54.75", "expect": "order", "type": "Office Supplies", "description": "toner"},
+    "same-amount": {"merchant": "SOLACE PAPER", "date": "2025-05-18", "currency": "CAD", "amount": "54.75", "expect": "other"},
+    "service-date": {"merchant": "Larkspur Studio", "date": "2025-06-10", "currency": "CAD", "amount": "54.75", "expect": null}
+  }
+}

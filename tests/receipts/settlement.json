@@ -1,0 +1,19 @@
+{
+  "receipts": {
+    "ledger": {
+      "text": "Supplier: Starling Workshop\n2025-05-11 Equipment hire EUR 25.00\n2025-05-12 Tool insurance EUR 4.50\n2025-05-18 Card payment -EUR 29.50\nBalance EUR 0.00",
+      "vendor": "Starling Workshop", "date": "2025-05-18", "currency": "EUR", "total": 29.50
+    },
+    "notice": {
+      "text": "Your payment of GBP 85.50 to Juniper was received.\nJuniper\nPayment date: 2025-05-18\n450100 Calibrating microscope GBP 85.50",
+      "vendor": "Juniper", "date": "2025-05-18", "currency": "GBP", "total": 85.50
+    }
+  },
+  "lines": {
+    "paid": {"merchant": "Starling Workshop", "date": "2025-05-18", "currency": "EUR", "amount": "29.50", "expect": "ledger"},
+    "notification": {"merchant": "JUNIPER", "date": "2025-05-18", "currency": "GBP", "amount": "85.50", "expect": "notice"},
+    "unrelated": {"merchant": "Quartz Hardware", "date": "2025-05-18", "currency": "EUR", "amount": "29.50", "expect": null},
+    "foreign": {"merchant": "Juniper", "date": "2025-05-18", "currency": "USD", "amount": "85.50", "expect": null},
+    "missing": {"merchant": "Granite Cafe", "date": "2025-05-18", "currency": "GBP", "amount": "21.73", "expect": null, "type": "Meals"}
+  }
+}

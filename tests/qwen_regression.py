@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import local_qwen as qwen
 from local_receipts import analyze_receipts_locally, reread_receipt_for_matching
+from matching.pipeline import match_transactions_to_receipts
 
 
 def check_model(app_dir: Path, root: Path) -> None:
@@ -46,6 +47,15 @@ def check_model(app_dir: Path, root: Path) -> None:
         raise RuntimeError(f"Unexpected synthetic payment fields: {receipt}")
     if receipt.get("items_incomplete") or not receipt.get("purchased_items"):
         raise RuntimeError(f"Itemized scan lost the purchase list: {receipt}")
+    # A successful scan must produce usable payment evidence on each native platform.
+    charge = dict(line_id="paid", merchant_name="Sample Market", transaction_date="2026-03-19",
+                  currency="USD", amount="18.50")
+    rows = match_transactions_to_receipts(
+        [charge, dict(charge, line_id="item", amount="12.50")], [receipt],
+    )
+    if (len(rows) != 2 or {row["transaction_id"]: row["receipt_id"] for row in rows}
+            != {"paid": str(path), "item": None}):
+        raise RuntimeError("The scanned payment must match once and the item price must stay unlinked.")
     for region in ("header", "payment"):
         view = reread_receipt_for_matching(path, app_dir, cancelled, region=region, on_status=status)
         if region == "header" and "sample market" not in view.get("vendor", "").casefold():
@@ -83,6 +93,7 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model-dir", type=Path, help="Existing app directory containing local-models")
     source.add_argument("--install", action="store_true", help="Install verified weights in a temporary directory")
+    parser.add_argument("--benchmark", action="store_true", help="Also enforce the multi-image matching baseline")
     parser.add_argument("--hosted-macos", action="store_true", help="Allow slower inference on hosted macOS CI")
     args = parser.parse_args()
     if args.hosted_macos and (sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true"):
@@ -93,3 +104,11 @@ if __name__ == "__main__":
         if args.install:
             qwen.install_local_qwen(root, on_status=print)
         check_model(args.model_dir or root, root)
+        if args.benchmark:
+            from receipt_parity_benchmark import check_local_benchmark, require_baseline
+
+            folder = root / "benchmark"
+            folder.mkdir()
+            result = check_local_benchmark(folder, args.model_dir or root)
+            print(result, flush=True)
+            require_baseline(result)

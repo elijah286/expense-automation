@@ -38,8 +38,12 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  build-macos:
+  receipt-quality:
     needs: release-info
+    uses: ./.github/workflows/receipt-quality.yml
+
+  build-macos:
+    needs: [release-info, receipt-quality]
     if: inputs.windows_smoke_only != true
     runs-on: macos-latest
     steps:
@@ -52,12 +56,12 @@ jobs:
       - name: Build app and disk image
         run: ./packaging/build_macos.sh
       - name: Check local recovery and scan behavior with real Qwen
-        timeout-minutes: 45
+        timeout-minutes: 75
         env:
           OPENAI_API_KEY: ""
         run: |
           .venv-build/bin/python -m unittest discover -s tests -p 'test_qwen_recovery.py'
-          .venv-build/bin/python -u tests/qwen_regression.py --install --hosted-macos
+          .venv-build/bin/python -u tests/qwen_regression.py --install --hosted-macos --benchmark
       - name: Add stable download filename
         run: cp "dist/Expense.Automator.$(cat VERSION).dmg" "dist/Expense.Automator.dmg"
       - name: Upload macOS installers
@@ -68,7 +72,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    needs: release-info
+    needs: [release-info, receipt-quality]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,7 +108,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [release-info, build-macos, build-windows]
+    needs: [release-info, receipt-quality, build-macos, build-windows]
     if: inputs.windows_smoke_only != true
     runs-on: ubuntu-latest
     permissions:

@@ -1,0 +1,48 @@
+name: Receipt quality
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main, 'codex/**']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  receipts:
+    name: Receipt regressions (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      OPENAI_API_KEY: ""
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Protect existing examples and expected outcomes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            git diff --exit-code --name-status --no-renames --diff-filter=MD "$BASE" HEAD -- tests/receipts/
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Prepare verified OCR data
+        run: python packaging/prepare_receipt_ocr.py
+      - name: Replay receipt batches and run regression tests
+        run: python tests/run_receipt_ci.py

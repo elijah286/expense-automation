@@ -1,0 +1,14 @@
+{
+  "receipts": {
+    "workshop": {
+      "text": "Merchant: Copperline Workshop\nDigital printing CAD 13.50\nLaser engraving CAD 32.25\nTotal CAD 45.75\nMay 18, 2025\nPayment Amount\nCAD 32.25\nCard ending in 3534\nMay 18, 2025\nPayment Amount\nCAD 13.50\nCard ending in 3534",
+      "vendor": "Copperline Workshop", "date": "2025-05-18", "currency": "CAD", "total": 45.75,
+      "payments": [13.50, 32.25]
+    }
+  },
+  "lines": {
+    "first": {"merchant": "Copperline Workshop", "date": "2025-05-18", "currency": "CAD", "amount": "32.25", "expect": "workshop", "payment": "CAD:32.25"},
+    "second": {"merchant": "Copperline Workshop", "date": "2025-05-18", "currency": "CAD", "amount": "13.50", "expect": "workshop", "payment": "CAD:13.5"},
+    "do-not-reuse": {"merchant": "Copperline Workshop", "date": "2025-05-18", "currency": "CAD", "amount": "45.75", "expect": null}
+  }
+}

@@ -1,6 +1,7 @@
 """Replay labeled synthetic receipts without using the app's saved receipt or transaction data.
 
-Run with PYTHONPATH=. python tests/receipt_parity_benchmark.py. Add --openai with
+Run with PYTHONPATH=. python tests/receipt_parity_benchmark.py --check to enforce
+the local baseline. Add --openai with
 an authorized OPENAI_API_KEY to send only these synthetic inputs to GPT-4.1 mini.
 """
 
@@ -78,7 +79,10 @@ def _summarize(matches: dict[str, dict], seconds: float) -> dict:
     used = {}
     duplicates = []
     for name, _, _, _, expected, review in _CASES:
-        row = matches.get(name, {})
+        if name not in matches:
+            missed.append(name)
+            continue
+        row = matches[name]
         linked = Path(str(row.get("best_receipt") or "")).stem
         candidates = {Path(path).stem for path in row.get("review_receipts", [])}
         choices = ([linked] if linked else []) + [Path(p).stem for p in row.get("review_receipts", [])]
@@ -132,22 +136,59 @@ def _benchmark(ai: ReceiptAIConfig, folder: Path, model_dir: Path) -> dict:
     with patch("local_qwen.local_reader", side_effect=installed_reader), patch(
         "local_receipts.local_reader", side_effect=installed_reader,
     ):
-        outcome = ExpenseService(data).run_full_matching_pipeline(ai=ai)
+        service = ExpenseService(data)
+        outcome = service.run_full_matching_pipeline(ai=ai)
     if outcome.get("error"):
         raise RuntimeError(outcome["error"])
-    workflow = _summarize(load_receipt_line_matches(data), time.perf_counter() - started)
+    saved = load_receipt_line_matches(data)
+    workflow = _summarize(saved, time.perf_counter() - started)
+    rows = service.get_transactions()
+    # A review-only match is visible in the report but must remain unapproved.
+    # Check the independently labeled file, not whatever the raw matcher chose.
+    report_targets = {name: target or review for name, _, _, _, target, review in _CASES}
+    report_errors = [
+        row.line_id for row in rows
+        if row.approved or row.receipt_unavailable
+        or Path(row.matched_receipt or "").stem != report_targets.get(row.line_id)
+    ]
+    if sorted(row.line_id for row in rows) != sorted(line["line_id"] for line in lines):
+        report_errors.append("transaction list")
     by_name = {Path(r["source_file"]).name: r for r in scans}
     exact = {
         field: sum(by_name.get(Path(r["source_file"]).name, {}).get(field) == r[field] for r in reference)
         for field in ("vendor", "receipt_date", "currency", "total_amount")
     }
     return {"same_extracted_evidence": ranking, "image_to_match": workflow, "scan_seconds": round(scan_seconds, 2),
-            "documents": len(reference), "completed_scans": len(scans), "fields_exact": exact}
+            "report_errors": report_errors, "documents": len(reference), "completed_scans": len(scans), "fields_exact": exact}
+
+
+def require_baseline(result: dict) -> None:
+    """Fail on any changed decision, even if aggregate accuracy is unchanged."""
+    expected = sorted(label for label, *_, target, review in _CASES if target)
+    negatives = sorted(label for label, *_, target, review in _CASES if not target)
+    for stage in ("same_extracted_evidence", "image_to_match"):
+        score = result[stage]
+        if (sorted(score["correct_links"]) != expected or sorted(score["correctly_unlinked"]) != negatives
+                or score["duplicate_payments"] or score["missed"] or score["wrong_links"]):
+            raise RuntimeError(f"Receipt links regressed in {stage}: {score}")
+    if result["report_errors"]:
+        raise RuntimeError(f"Matching and report results differ: {result['report_errors']}")
+    count = len(_FIXTURES)
+    if result["completed_scans"] != count or any(
+        result["fields_exact"][key] != count for key in ("vendor", "receipt_date", "currency", "total_amount")
+    ):
+        raise RuntimeError(f"Receipt extraction regressed: {result['fields_exact']}")
+
+
+def check_local_benchmark(folder: Path, model_dir: Path) -> dict:
+    with patch("socket.socket.connect", side_effect=AssertionError("Qwen benchmark must stay offline")):
+        return _benchmark(ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local"), folder, model_dir)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=APP_DIR, help="App data directory containing the Qwen runtime.")
+    parser.add_argument("--check", action="store_true", help="Fail on any local baseline regression.")
     parser.add_argument("--openai", action="store_true", help="Also test GPT-4.1 mini with synthetic data.")
     args = parser.parse_args()
     key = os.environ.get("OPENAI_API_KEY", "").strip() if args.openai else ""
@@ -159,13 +200,14 @@ def main() -> None:
         folder = Path(temp)
         qwen = folder / "qwen"
         qwen.mkdir()
-        with patch("socket.socket.connect", side_effect=AssertionError("Qwen benchmark must stay offline")):
-            results = {"Qwen 2B": _benchmark(ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local"), qwen, args.model_dir)}
+        results = {"Qwen 2B": check_local_benchmark(qwen, args.model_dir)}
         if args.openai:
             cloud = folder / "openai"
             cloud.mkdir()
             results["GPT-4.1 mini"] = _benchmark(ReceiptAIConfig(DEFAULT_OPENAI_MODEL, key), cloud, args.model_dir)
         print(json.dumps(results, indent=2))
+        if args.check:
+            require_baseline(results["Qwen 2B"])
 
 
 if __name__ == "__main__":
