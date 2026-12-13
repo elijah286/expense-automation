@@ -17,17 +17,17 @@ def check_model(app_dir: Path, root: Path) -> None:
     if not qwen.local_qwen_installed(app_dir):
         raise RuntimeError("Release check requires installed Qwen weights and runtime.")
     path = root / "market.png"
-    image = Image.new("RGB", (1000, 2000), "white")
+    image = Image.new("RGB", (640, 1280), "white")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=50)
+    font = ImageFont.load_default(size=32)
     for y, text in (
-        (80, "SAMPLE MARKET"), (190, "Purchase Date: 2026-03-19"),
-        (820, "Notebook                 USD 12.50"),
-        (950, "Pen                      USD 3.00"),
-        (1080, "Pen                      USD 3.00"),
-        (1400, "TOTAL USD 18.50"),
+        (50, "SAMPLE MARKET"), (120, "Purchase Date: 2026-03-19"),
+        (525, "Notebook                 USD 12.50"),
+        (610, "Pen                      USD 3.00"),
+        (690, "Pen                      USD 3.00"),
+        (900, "TOTAL USD 18.50"),
     ):
-        draw.text((45, y), text, font=font, fill="black")
+        draw.text((30, y), text, font=font, fill="black")
     image.save(path)
     messages = []
 

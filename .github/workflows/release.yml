@@ -57,7 +57,7 @@ jobs:
           OPENAI_API_KEY: ""
         run: |
           .venv-build/bin/python -m unittest discover -s tests -p 'test_qwen_recovery.py'
-          .venv-build/bin/python tests/qwen_regression.py --install
+          .venv-build/bin/python -u tests/qwen_regression.py --install
       - name: Add stable download filename
         run: cp "dist/Expense.Automator.$(cat VERSION).dmg" "dist/Expense.Automator.dmg"
       - name: Upload macOS installers
