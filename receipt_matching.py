@@ -540,7 +540,7 @@ def _linked_result(
     elif selected.analysis.get("date_basis") == "photo_order":
         reason = "Confirm the date order suggested by the photo date."
     elif selected.analysis.get("currency_inferred"):
-        reason = "Check the currency inferred from the seller location before accepting."
+        reason = "Check the currency inferred from printed locations before accepting."
     elif selected.analysis.get("date_source") == "transcription_unverified":
         reason = "Check the transcribed purchase date against the original."
     elif selected.analysis.get("total_from_closeup"):

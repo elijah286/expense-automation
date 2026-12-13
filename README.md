@@ -59,8 +59,15 @@ The reader looks for a seller, purchase or payment date, currency and amounts
 that agree across an itemized receipt, payment confirmation or paid statement.
 For example, a statement with a zero balance can still show a dated payment
 that covers the charges. If the reader cannot verify the document, the
-selected scanner handles it. Currency inferred from a seller address is
-flagged for review.
+selected scanner handles it. When a seller name is unclear, the reader can
+check a printed provider name against the host of a link in the PDF. It
+never opens the link.
+
+For a dated payment, the reader reconciles the receipt total with item prices
+and card payments. A currency symbol can agree with a printed currency code.
+If only a symbol is available, a seller address or two service locations
+in the same country can support a currency inference. Inferred currencies
+are flagged for review.
 
 **Matching** checks abbreviated billing names against printed sellers, amounts,
 currencies and dates. Multiple payments on the same card and day can match

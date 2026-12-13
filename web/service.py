@@ -402,7 +402,7 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
     if parsed.get("items_incomplete"):
         details.append("Shorter on-device scan, check purchased items")
     if parsed.get("currency_inferred"):
-        details.append("Confirm currency inferred from seller location")
+        details.append("Confirm currency inferred from printed locations")
     if parsed.get("date_source") == "transcription_unverified":
         details.append(purchase_date_review_message(parsed))
     if parsed.get("transaction_canceled"):

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from matching.receipt_place import compatible_symbol, literal_currency
+
 
 _PAID = re.compile(r"\b(?:paid|charged|charge|payment|debited|pago|cobrad[oa]|cargad[oa]|paye|debite|bezahlt|belastet)\b")
 _NOT_PAID = re.compile(r"\b(?:authorization|authorisation|pre.tip|subtotal|pending|estimate\w*|quote|total)\b")
@@ -101,18 +103,33 @@ def normalize_card_payments(receipt: dict[str, Any]) -> None:
     reported = [
         row for row in raw if isinstance(row, dict) and _paid_label(row.get("label"))
     ] if isinstance(raw, list) else []
+    # A reader may transcribe the printed symbol on the payment row and an
+    # ISO code on the total. Resolve only against an independently known unit.
+    native = literal_currency(receipt.get("currency"))
+    symbol = receipt.get("currency_symbol")
+    known = _number(receipt.get("card_charged_amount"))
+    known_currency = str(receipt.get("card_charged_currency") or "").strip().upper()
+    if not receipt.get("currency_conflict") and not receipt.get("currency_unrecognized"):
+        for i, row in enumerate(reported):
+            unit = str(row.get("currency") or "").strip()
+            code = literal_currency(unit)
+            if not code and unit:
+                if known is not None and known == _number(row.get("amount")) and compatible_symbol(unit, known_currency):
+                    code = known_currency
+                elif native and compatible_symbol(unit, native):
+                    code = native
+            if code:
+                reported[i] = {**row, "currency": code}
     receipt["card_payments"] = reported
     payments = separate_card_payments(receipt)
     if len(reported) == 1:
         charge = reported[0]
         amount = _number(charge.get("amount"))
         currency = str(charge.get("currency") or "").strip().upper()
-        known = _number(receipt.get("card_charged_amount"))
-        known_currency = str(receipt.get("card_charged_currency") or "").strip().upper()
         final = _number(receipt.get("total_amount"))
-        native = str(receipt.get("currency") or "").strip().upper()
         if amount is not None and (
             (amount, currency) == (known, known_currency) or (amount, currency) == (final, native)
+            or (not native and amount == final and currency == symbol and symbol in ("$", "¥", "￥", "£"))
         ):
             reported = []
         elif amount is not None and known is None and re.fullmatch(r"[A-Z]{3}", currency) and is_explicit_card_label(charge.get("label")):

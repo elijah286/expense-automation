@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from decimal import Decimal
 import re
 import unicodedata
+from urllib.parse import urlsplit
 
 from matching.money import parse_amount
 from matching.payments import MAX_CARD_PAYMENTS, separate_card_payments
 from matching.receipt_dates import (
-    printed_purchase_date, printed_seller_territory, read_printed_date, seller_header_rows, shows_cancellation,
+    country_codes, printed_purchase_date, printed_seller_territory, read_printed_date, seller_header_rows,
+    shows_cancellation,
 )
 from matching.receipt_place import compatible_symbol, contextual_currency, literal_currency
 
@@ -24,10 +26,14 @@ _ADDRESS = re.compile(r"(?:\d{1,6}\s+[^\d]+|[^\d]+\s+\d{1,6})$", re.I)
 _CONFIRMATION = re.compile(
     r"(?:your )?payment (?:of|for) (.+?) to (.{2,100}?) (?:has been |was )?(?:processed|received|completed)\.?", re.I,
 )
-_BUYER = re.compile(r"\b(?:bill(?:ed)? to|ship(?:ped)? to|guest|customer|passenger|cardholder|account|recipient)\b", re.I)
+_BUYER = re.compile(
+    r"\b(?:bill(?:ed)? to|ship(?:ped)? to|guest|customer|passenger|cardholder|account|recipient|renter|address)\b",
+    re.I,
+)
 _HEADINGS = re.compile(
     r"(?:invoice|tax invoice|receipt|order|payment|purchase|summary|credit card receipt|"
-    r"total cost|thank you|date|amount|description|payment details)(?: summary| information)?", re.I,
+    r"total cost|thank you|date|amount|description|payment details|page \d+(?: of \d+)?|"
+    r"origin|destination|pick-?up|return|drop-?off|departure|arrival|location)(?: summary| information)?", re.I,
 )
 _TOTAL = re.compile(
     r"(?:(?:grand|final|invoice|order|sales?|purchase|transaction|net) )?total"
@@ -39,7 +45,9 @@ _PAYMENT = re.compile(
     r"paid by card|amount charged|card charge|pago|paiement|zahlung)", re.I,
 )
 _BALANCE = re.compile(r"(?:folio |remaining |account |closing )?balance(?: due)?|amount due|saldo", re.I)
-_CARD = re.compile(r"(?:payments?\s+)?(?:[a-z][a-z ]{0,22} )?(?:ending (?:in |with )?|[-*x•]+\s*)\d{4}$", re.I)
+_CARD = re.compile(
+    r"(?:payments?\s+)?(?:[a-z][a-z ]{0,22} )?(?:(?:ending (?:in |with )?|[-*x•]+\s*)\d{4}|\(\d{4}\))$", re.I,
+)
 _DATE = r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|[^\W\d_]{3,12}\.? \d{1,2},? \d{4}|\d{1,2} [^\W\d_]{3,12}\.? \d{4})"
 _DATED = re.compile(rf"^({_DATE})\s+(.+)$")
 _UNIT = r"(?:[A-Z]{2}[$¥]|[A-Z]{3}|[$€£¥￥₹₽₺₩₫])"
@@ -71,11 +79,77 @@ class _Price:
 def _seller_name(value: str) -> bool:
     return bool(2 <= len(value) <= 100 and any(c.isalpha() for c in value)
                 and not _HEADINGS.fullmatch(value) and not _BUYER.search(value)
+                and not re.fullmatch(_DATE, value)
                 and not re.search(r"@|://|\d{5}|[:$€]|^\d+\s", value))
 
 
 def labeled_sellers(rows: list[str]) -> set[str]:
     return {m[1].strip() for row in rows if (m := _SELLER.fullmatch(row.strip()))}
+
+
+def _printed_provider(rows: list[str], links: tuple[str, ...]) -> str:
+    """Corroborate a printed provider name with a document host, never open a link."""
+    brands = set()
+    for link in links:
+        try:
+            parsed = urlsplit(link)
+        except ValueError:
+            continue
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            continue
+        labels = parsed.hostname.split(".")
+        if (len(labels) >= 2 and re.fullmatch("[a-z][a-z0-9-]{3,40}", labels[-2])
+                and re.fullmatch("[a-z]{2,24}", labels[-1])):
+            brands.add(labels[-2])
+    if not brands:
+        return ""
+    names = set()
+    for i, row in enumerate(rows):
+        if row.endswith("-") and i+1 < len(rows):
+            row += rows[i+1]
+        if _BUYER.search(row) or re.search(r"(?i)\b(?:pay|paid|payment|powered|processed|financed)\b", row):
+            continue
+        match = re.search(r"(?i)\b(?:with|provided by|supplied by|sold by|from)\s+([^,;.!?]{4,80})(?:[,;.!?]|$)", row)
+        if not match:
+            continue
+        name = match[1].strip()
+        if _seller_name(name) and name.split()[0].casefold() in brands:
+            names.add(name)
+    return names.pop() if len(names) == 1 else ""
+
+
+def _service_country(rows: list[str]) -> str:
+    """For a paid local service require two country-marked service locations in agreement."""
+    starts = [i for i, row in enumerate(rows) if re.fullmatch(
+        r"(?:trip|service|journey|ride|rental|delivery) (?:details|information|locations)", row, re.I,
+    )]
+    if len(starts) != 1:
+        return ""
+    section = rows[starts[0]+1:starts[0]+36]
+    stops = [i for i, row in enumerate(section) if re.fullmatch(
+        r"pickup|pick-up|return|drop-?off|departure|arrival|origin|destination", row, re.I,
+    )]
+    if not stops:
+        stops = [i for i, row in enumerate(section) if re.fullmatch(r"\d{1,2}:\d{2}(?: [AP]M)?", row, re.I)]
+    if len(stops) != 2:
+        return ""
+    codes = set()
+    for start, end in zip(stops, [stops[1], len(section)]):
+        address = []
+        for row in section[start+1:min(start+13, end)]:
+            if _BUYER.search(row):
+                return ""
+            address.append(row)
+            if match := re.search(r"(?:^|, )([A-Z]{2,3})$", row):
+                countries = country_codes(match[1])
+                if len(countries) != 1:
+                    continue
+                if re.search(r"\b\d{4,6}(?:-\d{4})?,? " + match[1] + "$", " ".join(address)):
+                    codes.update(countries)
+                    break
+        else:
+            return ""
+    return codes.pop() if len(codes) == 1 else ""
 
 
 def _seller(rows: list[str]) -> tuple[str, str]:
@@ -142,6 +216,11 @@ def _prices(rows: list[str]) -> list[_Price]:
         if not label and start and (not prices or prices[-1].index != start-1):
             label = rows[start-1]
             start -= 1
+        # Addresses and product codes can end in an uppercase word and
+        # a number. Only a recognized unit can make that a price.
+        if (unit.isalpha() and not literal_currency(unit) and not re.search(r"[.,]", m["n"] or m["m"])
+                and not _TOTAL.fullmatch(label) and not _PAYMENT.fullmatch(label)):
+            continue
         if (m["sign"] == "(") != bool(m["end"]) or (m["sign"] and (m["n"] or "").startswith("-")):
             return []
         number = parse_amount(m["n"] or m["m"], literal_currency(unit))
@@ -154,6 +233,9 @@ def _prices(rows: list[str]) -> list[_Price]:
 
 def _currency(prices: list[_Price], territory: str, text: str) -> tuple[str, bool]:
     codes = {literal_currency(p.unit) for p in prices if p.unit not in ("$", "£", "¥", "￥")}
+    codes.update(literal_currency(code) for code in re.findall(
+        r"^\s*(?:(?:payment|transaction|invoice|billing) )?currency\s*[:=]\s*([A-Z]{3})\s*$", text, re.I | re.M,
+    ))
     symbols = {p.unit for p in prices if p.unit in ("$", "£", "¥", "￥")}
     if "" in codes or len(codes) > 1 or len(symbols) > 1:
         return "", False
@@ -167,6 +249,11 @@ def _currency(prices: list[_Price], territory: str, text: str) -> tuple[str, boo
 
 def _item(price: _Price, currency: str) -> dict | None:
     label = price.label
+    # Keep the product, omit inline unit prices and percentage rates.
+    label = re.sub(rf"\s*\((?:{_UNIT}\s*{_NUMBER}\s*/\s*\w+|{_NUMBER}\s*%)\)$", "", label)
+    label = re.sub(rf"\s+\d+ \w+ (?:at|@) {_UNIT}\s*{_NUMBER}\s*/\s*\w+$", "", label)
+    if re.fullmatch(r"(?:customer|booking) (?:[a-z-]+ )?(?:fee|surcharge|charge)", label, re.I):
+        label = label.split()[-1]
     qty = None
     if m := _QUANTITY.fullmatch(label):
         label = m[2] or m[3]
@@ -213,6 +300,54 @@ def _ledger(prices: list[_Price], territory: str) -> tuple[list[_Price], _Price,
     return None
 
 
+_SETTLED_ON = re.compile(rf"(?:amount )?(?:paid|charged|debited) on ({_DATE})(?: to| with)?", re.I)
+
+
+def _counter_total(rows: list[str], i: int) -> bool:
+    """Distinguish a nonmonetary usage counter from a second financial total."""
+    if i < 2 or not re.fullmatch(r"total:\s*[\d,]+", rows[i], re.I):
+        return False
+    readings = []
+    for label, row in zip(("start(?:ing)?", "end(?:ing)?", "total"), rows[i-2:i+1]):
+        match = re.fullmatch(rf"{label}:\s*(\d{{1,3}}(?:,\d{{3}})+|\d+)", row, re.I)
+        if not match:
+            return False
+        readings.append(int(match[1].replace(",", "")))
+    return readings[1] - readings[0] == readings[2]
+
+
+def _card_table(rows: list[str], charges: list[_Price], territory: str) -> tuple[str, list[_Price]] | None:
+    """A masked reference identifies a payment only in a dated settlement section."""
+    if not 1 <= len(charges) <= MAX_CARD_PAYMENTS:
+        return None
+    if len({p.label.casefold() for p in charges}) != 1:
+        return None
+    first = charges[0].index
+    if not first:
+        return None
+    header = rows[first-1]
+    if match := _SETTLED_ON.fullmatch(header):
+        if len(charges) != 1:
+            return None
+        p = charges[0]
+        # On a settled statement the payment offsets the original purchase.
+        day = read_printed_date(match[1], seller_territory=territory, month_language="en")
+        return day, [_Price(first, "Payment", abs(p.amount), p.unit)]
+    if not re.fullmatch(r"(?:card )?payments?(?: history| details)?\s*:?", header, re.I):
+        return None
+    days = set()
+    for n, p in enumerate(charges):
+        end = charges[n+1].index if n+1 < len(charges) else len(rows)
+        stamps = [s for s in rows[p.index+1:min(end, p.index+4)]
+                  if re.fullmatch(rf"{_DATE}(?: \d{{1,2}}:\d{{2}}(?::\d{{2}})?(?: [AP]M)?)?", s, re.I)]
+        if len(stamps) != 1:
+            return None
+        days.add(read_printed_date(stamps[0], seller_territory=territory, month_language="en"))
+    if len(days) != 1 or "" in days:
+        return None
+    return days.pop(), charges
+
+
 def _purchase(
     rows: list[str], prices: list[_Price], territory: str,
 ) -> tuple[list[_Price], _Price, str, list[_Price]] | None:
@@ -226,14 +361,23 @@ def _purchase(
     if len(totals) != 1:
         return None
     total, = totals
+    masked = [p for p in prices if _CARD.fullmatch(p.label)]
+    if masked and any(p.amount < 0 for p in masked) and not any(
+        p.index > masked[-1].index and p.amount == 0 and _BALANCE.fullmatch(p.label) for p in prices
+    ):
+        return None
     parsed_indices = {p.index for p in [total, *charges]}
+    parsed_indices.update(p.index-1 for p in masked if p.index and _SETTLED_ON.fullmatch(rows[p.index-1]))
     for i, row in enumerate(rows):
+        if masked and _CARD.fullmatch(row) and not any(p.index == i for p in masked):
+            return None
         if i not in parsed_indices and re.match(
             r"^(?:(?:payment amount|card payment|amount charged|amount paid|grand total|"
             r"total(?! cost\b))(?:\s|:|$)|payment\s*[:$€£¥\d])", row, re.I,
-        ):
+        ) and not _counter_total(rows, i):
             return None
-    components = [p for p in prices if p != total and p not in charges and not _BALANCE.fullmatch(p.label)]
+    components = [p for p in prices if p != total and p not in charges
+                  and p not in masked and not _BALANCE.fullmatch(p.label)]
     subtotals = [p for p in components if p.label.lower() in ("subtotal", "sub-total")]
     items = [p for p in components if p not in subtotals]
     if (total.amount <= 0 or not items or len(items) > 100 or sum(p.amount for p in items) != total.amount
@@ -242,11 +386,20 @@ def _purchase(
     if subtotals and (len(subtotals) != 1
                       or sum(p.amount for p in items if p.index < subtotals[0].index) != subtotals[0].amount):
         return None
+    day = printed_purchase_date("\n".join(rows), allow_timestamp=not (charges or masked), seller_territory=territory)
+    if day == "":
+        return None
+    if masked:
+        if charges or not (table := _card_table(rows, masked, territory)):
+            return None
+        stamp, payments = table
+        if not stamp or (day and day != stamp) or any(p.amount <= 0 for p in payments):
+            return None
+        if sum(p.amount for p in payments) != total.amount:
+            return None
+        return items, total, stamp, payments
     if charges and (len(charges) > MAX_CARD_PAYMENTS or any(p.amount <= 0 for p in charges)
                     or sum(p.amount for p in charges) != total.amount):
-        return None
-    day = printed_purchase_date("\n".join(rows), allow_timestamp=not charges, seller_territory=territory)
-    if day == "":
         return None
     days = {day} if day else set()
     cards = set()
@@ -290,7 +443,7 @@ def _rows(text: str) -> list[str]:
     return [" ".join(row.split()) for row in unicodedata.normalize("NFKC", text).splitlines() if row.strip()]
 
 
-def structured_receipt(text: str, layout: str = "") -> dict | None:
+def structured_receipt(text: str, layout: str = "", *, links: tuple[str, ...] = ()) -> dict | None:
     """Return a complete, reconciled reading or let the configured scanner handle the original."""
     if not text or max(len(text), len(layout)) > 256_000 or shows_cancellation(text, []) or _UNSAFE.search(text):
         return None
@@ -298,6 +451,10 @@ def structured_receipt(text: str, layout: str = "") -> dict | None:
     if not rows or len(rows) > 2000 or any(len(r) > 512 for r in rows):
         return None
     vendor, territory = _seller(rows)
+    provider = ""
+    if not vendor and not labeled_sellers(rows) and not any(_CONFIRMATION.fullmatch(row) for row in rows):
+        provider = _printed_provider(rows, links)
+        vendor = provider
     if not vendor:
         return None
     # Native order preserves independent columns. Geometric order rejoins
@@ -326,7 +483,10 @@ def structured_receipt(text: str, layout: str = "") -> dict | None:
         break
     else:
         return None
-    currency, inferred = _currency([*prices, total], territory, text)
+    if provider and not payments:
+        return None
+    service = _service_country(rows) if payments and not territory else ""
+    currency, inferred = _currency([*prices, total], territory or service, text)
     if not currency:
         return None
     goods = [_item(p, currency) for p in items if not _ADJUSTMENT.match(p.label)]
@@ -339,10 +499,12 @@ def structured_receipt(text: str, layout: str = "") -> dict | None:
     }
     if territory:
         result["merchant_location"] = {"country": territory}
-    if not territory and not labeled_sellers(rows) and vendor == rows[0]:
+    if provider or (not territory and not labeled_sellers(rows) and vendor == rows[0]):
         result["vendor_from_header"] = True
     if inferred:
         result.update(currency_symbol=total.unit, currency_inferred=True)
+        if service:
+            result["currency_basis"] = "service_locations"
     if len(payments) > 1:
         # Card suffixes are compared in memory, never stored in the receipt.
         result["card_payments"] = [

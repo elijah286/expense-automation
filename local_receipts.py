@@ -1027,9 +1027,10 @@ def read_structured_receipt(path: Path, cancelled: Callable[[], bool]) -> dict |
         else:
             if path.stat().st_size > _MAX_FILE_BYTES:
                 return None
-            native, layout = [], []
-            for text, spatial in _on_pdf_worker(_pdf_pages(
-                path, lambda page: (page.get_text(sort=False), page.get_text(sort=True)),
+            native, layout, links = [], [], []
+            for text, spatial, urls in _on_pdf_worker(_pdf_pages(
+                path, lambda page: (page.get_text(sort=False), page.get_text(sort=True),
+                                    [link.get("uri") for link in page.get_links()[:64]]),
             )):
                 if cancelled():
                     raise LocalScanCancelled()
@@ -1037,13 +1038,14 @@ def read_structured_receipt(path: Path, cancelled: Callable[[], bool]) -> dict |
                     return None
                 native.append(text)
                 layout.append(spatial)
-            result = structured_receipt("\n".join(native), "\n".join(layout))
+                links.extend(url for url in urls if isinstance(url, str) and len(url) <= 4096)
+            result = structured_receipt("\n".join(native), "\n".join(layout), links=tuple(links))
     except (OSError, RuntimeError, ValueError):
         return None  # Retain the configured scanner's normal file diagnostics.
     if result:
         result.update(analysis_source="local", analysis_model="PDF text" if suffix == ".pdf" else "HTML text",
                       notes="Read from reconciled document text." + (
-                          " Currency inferred from the seller address." if result.get("currency_inferred") else ""
+                          " Currency inferred from printed locations." if result.get("currency_inferred") else ""
                       ))
     return result
 

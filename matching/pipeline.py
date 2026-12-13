@@ -675,7 +675,7 @@ def match_transactions_to_receipts(
                 confirmation[r_key] = (
                     "Check the estimated year against the original." if receipt.get("date_month_day") else
                     "Confirm the date order suggested by the photo date." if receipt.get("date_basis") == "photo_order" else
-                    "Check the currency inferred from the seller location." if receipt.get("currency_inferred") else
+                    "Check the currency inferred from printed locations." if receipt.get("currency_inferred") else
                     "Check the transcribed purchase date against the original." if receipt.get("date_source") == "transcription_unverified" else
                     "Check the total recovered from the close-up." if receipt.get("total_from_closeup") else
                     "Check the tipped total recovered from the printed amounts."

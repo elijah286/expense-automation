@@ -4900,7 +4900,7 @@ async def page_documents(request: Request):
                                     _detail_row("Venue", venue)
                                 unit = currency or ("Unconfirmed ($)" if doc.currency_symbol else "—")
                                 if doc.raw_analysis.get("currency_inferred"):
-                                    unit += " (inferred from seller location, please verify)"
+                                    unit += " (inferred from printed locations, please verify)"
                                 _detail_row("Currency", unit)
                                 if doc.raw_analysis.get("items_incomplete"):
                                     _detail_row("Items", retry_notice(doc.raw_analysis.get("local_retry", "")))
