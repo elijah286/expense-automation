@@ -13,6 +13,8 @@ Automates expense-report entry by driving a real browser against the legacy expe
 
 ### How it works & what it does with your data
 
+Both scan modes first apply camera orientation and check the direction of the printed text on your device. Thumbnails and previews use the same rotation as the scan. The original attachment stays unchanged. If a date is missing or suspect, the scanner can recheck sharpened views locally and ask the selected provider to reread cropped portions. In OpenAI mode this can incur an additional API charge. Local mode keeps all processing on your device. Rescan older photos to refresh their orientation and extracted fields. The installers include [PaddlePaddle's document orientation classifier](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx) under Apache 2.0. A compact index of city and region names derived from [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) helps validate seller locations offline.
+
 This app does **exactly what you would do by hand** — it opens a real browser window, logs into Oracle with your credentials, reads your credit-card transactions, and types values into the expense-report form. You can watch every step happen live on screen.
 
 - **Passwords are stored in your system keychain** (macOS Keychain / Windows Credential Manager) — the same secure vault your OS uses for Wi-Fi passwords and website logins. They are **never** written to plain-text files, logs, or sent anywhere other than the Oracle login page itself.
@@ -174,6 +176,7 @@ Copy and paste the commands for your OS. This creates an isolated environment an
 python3 -m venv .venv-rpa
 source .venv-rpa/bin/activate
 pip install -r requirements.txt
+python packaging/prepare_receipt_ocr.py --orientation-only
 python -m playwright install chromium
 ```
 

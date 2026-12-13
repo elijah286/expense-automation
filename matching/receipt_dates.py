@@ -163,6 +163,8 @@ def _territory_names() -> dict[str, set[str]]:
 def country_codes(name: str) -> set[str]:
     if name.upper() in get_global("territory_languages"):
         return {name.upper()}
+    if len(name) == 3 and (aliases := get_global("territory_aliases").get(name.upper())):
+        return set(aliases)
     return _territory_names().get(name.casefold(), set())
 
 
@@ -201,7 +203,9 @@ def _header_hints(text: str, seller_territory: str = "") -> tuple[set[str], str,
             elif _CANADIAN_SELLER_ADDRESS.fullmatch(address):
                 territory_codes.add("CA")
     header = "\n".join(rows)
-    if _MEXICAN_RFC.search(header) and _MEXICAN_ADDRESS.search(header):
+    if _MEXICAN_ADDRESS.search(header) and (
+        _MEXICAN_RFC.search(header) or re.search(r"\bs\.?\s*a\.?\s+de\s+c\.?\s*v\b", header, re.I)
+    ):
         territory_codes.add("MX")
     locale = next(iter(locales)) if len(locales) == 1 else None
     if len(territory_codes) > 1 or len(locales) > 1 or (
@@ -313,6 +317,8 @@ def _date_candidates(value: str, *, declared: str = "", region: str = "", locale
 def _dates_without_weekday(value: str, declared: str, region: str, locale: Locale | None) -> set[date] | None:
     if match := _EAST_ASIAN_NUMERIC.fullmatch(value):
         return _calendar_date(match[1], int(match[2]), int(match[3]))
+    # Some registers use spaces between fields and a dot only before the year.
+    value = re.sub(r"^(\d{1,2})[ \t]+(\d{1,2})\.[ \t]*(\d{4})$", r"\1.\2.\3", value)
     if match := _NUMERIC.fullmatch(value):
         parts = match[1], match[3], match[4]
 
@@ -344,28 +350,38 @@ def _plausible_purchase_day(dates: set[date]) -> str:
     return next(iter(plausible)).isoformat() if len(plausible) == 1 else ""
 
 
-def read_printed_date(value: object) -> str:
+def read_printed_date(value: object, *, seller_territory: str = "") -> str:
     """Normalize a date when its printed text yields one plausible purchase day."""
-    dates = _date_candidates(_normalized(value.strip()[:160])) if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return ""
+    _, region, locale, _ = _header_hints("", seller_territory)
+    dates = _date_candidates(_normalized(value.strip()[:160]), region=region, locale=locale)
     return _plausible_purchase_day(dates) if dates else ""
 
 
-def date_from_literal(value: object, text: str, *, seller_territory: str = "") -> str:
-    """Revisit an ambiguous transcription only if the original contains it and supplies the locale."""
-    if not isinstance(value, str) or not value.strip() or not text:
+def date_from_literal(
+    value: object, text: str, *, seller_territory: str = "", require_ocr: bool = True,
+) -> str:
+    """Interpret a literal with the printed format or seller locale. Unverified reads require review."""
+    if not isinstance(value, str) or not value.strip() or (not text and require_ocr):
         return ""
     literal = _normalized(value.strip()[:160])
     text = _normalized(text)
     # OCR often splits a timestamp between columns or adds a check number.
     if stamp := _TIMESTAMP.fullmatch(literal):
         literal = stamp["day"]
-    if not re.search(r"(?<!\d)" + re.escape(literal) + r"(?!\d)", text, re.I) or _NON_PURCHASE_DATE.search(text):
+    if require_ocr and (
+        _NON_PURCHASE_DATE.search(text) or not re.search(r"(?<!\d)" + re.escape(literal) + r"(?!\d)", text, re.I)
+    ):
         return ""
     declared, region, locale, _ = _header_hints(text, seller_territory)
     if len(declared) > 1 or not (declared or region or locale):
         return ""
     dates = _date_candidates(literal, declared=next(iter(declared), ""), region=region, locale=locale)
-    return _plausible_purchase_day(dates) if dates else ""
+    day = _plausible_purchase_day(dates) if dates else ""
+    # A footer saying "print name" or describing checkout is not a date.
+    # Reject an unverified value if the same day is labeled as a non-sale.
+    return "" if day and not require_ocr and _matches_non_purchase_day(text, day) else day
 
 
 def has_possible_printed_date(text: str) -> bool:
@@ -391,6 +407,54 @@ def _matches_non_purchase_day(text: str, day: str) -> bool:
             if any(candidate.isoformat() == day for candidate in _date_candidates(value) or ()):
                 return True
     return False
+
+
+_CLOSED = re.compile(r"^[\s*=|.-]*(?:check\s*closed|paid at|payment time|sale completed)\b", re.I)
+_EMBEDDED_STAMP = re.compile(
+    rf"(?<![\d./-])(?P<day>\d{{1,4}}[./-]\d{{1,2}}[./-](?:\d{{4}}|\d{{2}}))[ \t]+{_CLOCK}(?!\d)", re.I,
+)
+_TRANS_DATE = re.compile(r"^trans(?:action)? date\s*:", re.I)
+_ORDERED = re.compile(r"^[\s*=|.-]*ordered\s*:", re.I)
+
+
+def _register_days(
+    text: str, *, order: str, region: str, locale: Locale | None,
+) -> tuple[list[set[date]], list[set[date]]]:
+    """Preserve a legible day even if OCR damaged the adjacent time or split the columns."""
+    closed: list[set[date]] = []
+    ordered: list[set[date]] = []
+    rows = [row.strip() for row in text.splitlines() if row.strip()]
+    for i, row in enumerate(rows):
+        label = _CLOSED.match(row) or _TRANS_DATE.match(row) or _ORDERED.match(row)
+        if not label:
+            continue
+        value = row[label.end():].strip(" :|*=-.")
+        if not value and i + 1 < len(rows):
+            value = rows[i + 1]
+        if _NON_PURCHASE_DATE.search(value) or len(list(_NUMERIC.finditer(value))) != 1:
+            continue
+        if match := _NUMERIC.search(value):
+            if match.start() and not _EMBEDDED_STAMP.search(value):
+                continue
+            days = _date_candidates(match[0], declared=order, region=region, locale=locale)
+            if days:
+                (ordered if label.re is _ORDERED else closed).append(days)
+    return closed, ordered
+
+
+def _embedded_day(value: str) -> str:
+    """Allow OCR column noise without discarding real labels or weekday constraints."""
+    stamp = _EMBEDDED_STAMP.search(value)
+    if not stamp or len(list(_NUMERIC.finditer(value))) != 1:
+        return ""
+    if re.search(r"\b(?:open(?:ed)?|entry|arrival|stay|from|until|valid|expiry)\b", value, re.I):
+        return ""
+    prefix = value[:stamp.start()].strip(" .,:;|*=-")
+    if not prefix or re.search(r"\bclosed\b", prefix, re.I):
+        return stamp["day"]
+    if re.fullmatch(r"[a-zA-Z]{1,2}", prefix) and prefix.casefold() not in _weekdays():
+        return stamp["day"]
+    return ""
 
 
 def printed_purchase_date(
@@ -425,6 +489,11 @@ def printed_purchase_date(
                 _date_candidates(match["value"], declared=order, region=region, locale=month_locale) or set(),
             )
     elif allow_timestamp:
+        # The actual closing time outranks an unlabeled opening timestamp, including
+        # overnight checks. Conflicting payment dates still block automatic selection.
+        closed, ordered = _register_days(text, order=order, region=region, locale=locale)
+        if closed:
+            return _plausible_purchase_day(set.intersection(*closed))
         rows = text.splitlines()
         check_number = any(_CHECK_NUMBER.search(row) for row in rows[:16])
         opened: list[set[date]] = []
@@ -433,24 +502,26 @@ def printed_purchase_date(
                 # A numbered copy mark after the sale time does not identify another date.
                 if evidence and _NUMBERED_REPRINT.fullmatch(row.strip(" \t*-=#|.")):
                     continue
-                evidence.clear()
+                evidence = ordered
                 break
             day = ""
             value = _SALE_TIME_LABEL.sub("", row.strip())
             check_open = check_number and i < 16 and bool(_OPEN_TIME_LABEL.match(value))
             if check_open:
                 value = _OPEN_TIME_LABEL.sub("", value)
-            if stamp := _TIMESTAMP.fullmatch(value):
+            if embedded := _embedded_day(value):
+                day = embedded
+            elif stamp := _TIMESTAMP.fullmatch(value):
                 day = stamp["day"]
             elif (
                 i < min(16, len(rows) - 1) and (header_day := _HEADER_DAY.search(row.strip()))
                 and _HEADER_CLOCK.search(rows[i + 1].strip())
             ):
                 day = header_day[1]
-            if day and (candidates := _date_candidates(day, declared=order, region=region, locale=locale)) is not None:
+            if day and (candidates := _date_candidates(day, declared=order, region=region, locale=locale)):
                 (opened if check_open else evidence).append(candidates)
         else:
-            evidence = evidence or opened
+            evidence = evidence or ordered or opened
     if evidence:
         return _plausible_purchase_day(set.intersection(*evidence))
     return "" if fallback_day and _matches_non_purchase_day(text, fallback_day) else None

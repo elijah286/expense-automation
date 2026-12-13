@@ -22,6 +22,8 @@ python (Join-Path $Root "packaging\generate_icons.py")
 python (Join-Path $Root "packaging\prepare_receipt_ocr.py")
 if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the offline receipt OCR data" }
 
+python -m unittest discover -s tests -p "test_receipt_orientation.py"
+if ($LASTEXITCODE -ne 0) { throw "Receipt orientation failed on Windows" }
 python -m unittest discover -s tests -p "test_receipt_reliability.py"
 if ($LASTEXITCODE -ne 0) { throw "Receipt verification failed on Windows" }
 python -m unittest discover -s tests -p "test_receipt_second_pass.py"

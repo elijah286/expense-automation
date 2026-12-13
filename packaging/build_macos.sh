@@ -35,6 +35,8 @@ source "$VENV/bin/activate"
 python -m pip install -q -U pip
 python -m pip install -q -r requirements.txt -r requirements-build.txt
 
+python "$ROOT/packaging/prepare_receipt_ocr.py" --orientation-only
+python -m unittest discover -s tests -p "test_receipt_orientation.py"
 python "$ROOT/packaging/generate_icons.py"
 python "$ROOT/packaging/generate_dmg_background.py"
 
@@ -49,6 +51,8 @@ if [[ ! -d "$APP" ]]; then
   echo "Expected $APP" >&2
   exit 1
 fi
+
+"$APP/Contents/MacOS/ExpenseAutomator" --check-receipt-ocr
 
 VERSION=$(cat "$ROOT/VERSION")
 DMG="$ROOT/dist/Expense.Automator.${VERSION}.dmg"

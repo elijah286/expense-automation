@@ -16,7 +16,7 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT, scanned_merchant_place
 from matching.payments import is_explicit_card_label
-from matching.receipt_place import literal_currency
+from matching.receipt_place import currency_marker, literal_currency
 from matching.receipt_dates import read_printed_date
 from matching.receipt_details import purchase_facts
 from receipt_ai import (
@@ -271,7 +271,7 @@ def normalize_currency_code(val: object | None) -> str:
 
 
 def _normalize_receipt_currency_root(parsed: dict) -> None:
-    raw = str(parsed.get("currency") or "").strip()
+    raw = currency_marker(parsed.get("currency"))
     if raw in {"$", "¥", "￥", "£"}:
         parsed["currency_symbol"] = raw
     else:
@@ -288,6 +288,8 @@ def _normalize_receipt_currency_root(parsed: dict) -> None:
             parsed["currency_conflict"] = True
         else:
             parsed["currency_unrecognized"] = True
+            if raw.upper() == "C":
+                parsed["possible_tax_code"] = True
     parsed["currency"] = code
 
 
@@ -568,7 +570,6 @@ _RECEIPT_SCAN_FORMAT = structured_json_format("receipt_scan", {
         "english": {"type": ["string", "null"]},
     })},
     "notes": {"type": ["string", "null"]},
-    "display_rotation_quarter_turns": {"type": "integer", "enum": [0, 1, 2, 3]},
 })
 
 
@@ -616,7 +617,8 @@ def analyze_receipts_with_llm(
             "Use vendor_english for the English version. "
             f"{SELLER_PLACE_PROMPT}"
             "Copy the printed purchase or transaction date verbatim into printed_date. Include any timestamp "
-            "on that line. Do not reorder digits, expand a two-digit year, translate a month name, or use "
+            "on that line. Look for check closed, paid, and ordered timestamps, including below the card details. "
+            "Do not reorder digits, expand a two-digit year, translate a month name, or use "
             "a print, receipt-generation, stay, or expiry date. For parking or lodging, prefer the actual "
             "payment or checkout charge timestamp to an entry or arrival date. If the printed purchase date "
             "is unreadable or absent, return null. "
@@ -624,7 +626,7 @@ def analyze_receipts_with_llm(
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
             "payable_total_label if present. Copy the printed ISO code associated with this total, including "
             "a currency in the payment column header. If only a symbol is printed, copy that symbol literally "
-            "in currency. Do not guess a country or treat an ambiguous dollar symbol as USD. "
+            "in currency. Exclude VAT category letters and payment brands. Never assume a dollar sign means USD. "
             "Only use card_charged_amount and card_charged_currency for a separately printed actual card charge, "
             "such as an explicit dynamic currency conversion. Copy its label into card_charge_label. "
             "A displayed exchange rate or a conversion offered but not charged does not count. "
@@ -642,7 +644,6 @@ def analyze_receipts_with_llm(
             "room numbers, contact details, account identifiers and card data. Do not infer business purpose. "
             f"{SCAN_TRANSLATION_INSTRUCTIONS} "
             "Use notes to briefly explain uncertainty in English without copying personal or payment identifiers. "
-            "display_rotation_quarter_turns is the number of clockwise quarter turns needed for upright viewing."
         )
         from openai import BadRequestError
         try:
@@ -669,7 +670,10 @@ def analyze_receipts_with_llm(
         for field in PLACE_FIELDS:
             parsed.pop(f"merchant_{field}", None)
         parsed["matched_amount"] = parsed.get("total_amount")
-        verify_scanned_receipt(path_obj, parsed, on_status or print)
+        verify_scanned_receipt(
+            path_obj, parsed, on_status or print,
+            date_reader=lambda views, prompt: _request_openai_dates(client, model, views, prompt, cancel_check),
+        )
         if cancel_check and cancel_check():
             if on_status:
                 on_status("Cancelled by user")
@@ -694,6 +698,33 @@ def analyze_receipts_with_llm(
     return analyses
 
 
+def _request_openai_dates(client, model: str, views, prompt: str, cancel_check) -> tuple[object, object]:
+    from io import BytesIO
+    from openai import OpenAIError
+
+    if cancel_check and cancel_check():
+        return None, None
+    content = [{"type": "input_text", "text": prompt}]
+    for view in views:
+        with BytesIO() as buffer:
+            view.save(buffer, format="JPEG", quality=94)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"})
+    try:
+        response = client.responses.create(
+            model=model, input=[{"role": "user", "content": content}], store=False,
+            text=structured_json_format("dates", {
+                k: {"type": ["string", "null"]} for k in ("sale_timestamp", "payment_timestamp")
+            }),
+        )
+        fields = json.loads(response.output_text or "{}")
+    except OpenAIError as exc:
+        raise RuntimeError("Could not recheck the printed dates.") from exc
+    if not isinstance(fields, dict):
+        raise ValueError("Invalid date response")
+    return fields.get("sale_timestamp"), fields.get("payment_timestamp")
+
+
 def _request_openai_receipt(client: OpenAI, model: str, prompt: str, path: Path, mime_type: str) -> str:
     uploaded_file_id = None
     file_content: ResponseInputFileParam | ResponseInputImageParam
@@ -702,10 +733,15 @@ def _request_openai_receipt(client: OpenAI, model: str, prompt: str, path: Path,
         uploaded_file_id = uploaded.id
         file_content = {"type": "input_file", "file_id": uploaded.id}
     else:
-        if path.suffix.lower() in {".heic", ".heif", ".tiff", ".tif"}:
-            from receipt_previews import converted_photo
-            image_bytes, mime_type = converted_photo(path), "image/jpeg"
-        else:
+        from PIL import UnidentifiedImageError
+        from receipt_orientation import photo_turns
+        from receipt_previews import converted_photo
+
+        try:
+            image_bytes = converted_photo(path, turns=photo_turns(path))
+            mime_type = "image/jpeg"
+        except UnidentifiedImageError:
+            # Retain support for formats accepted by the provider but unknown to Pillow.
             image_bytes = path.read_bytes()
         encoded = base64.b64encode(image_bytes).decode("ascii")
         file_content = {"type": "input_image", "image_url": f"data:{mime_type};base64,{encoded}"}

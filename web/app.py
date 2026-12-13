@@ -4602,11 +4602,16 @@ async def page_documents(request: Request):
                         date_input.on("keydown.enter", _save_date)
 
                     if isinstance(literal := raw.get("printed_date"), str) and literal.strip() and literal != doc.date:
-                        ui.label(f"Transcribed date: {literal[:160]}").classes("text-xs text-slate-500")
+                        label = "First reading" if raw.get("date_from_enhanced_ocr") else "Transcribed date"
+                        ui.label(f"{label}: {literal[:160]}").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "seller_locale":
                         ui.label("Date order from the printed seller location or format").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "transcription_unverified":
-                        ui.label("Verify the transcribed date against the receipt").classes("text-xs text-slate-500")
+                        message = (
+                            "Two sharpened views agreed on the date. Please check the original."
+                            if raw.get("date_from_enhanced_ocr") else "Verify the transcribed date against the receipt"
+                        )
+                        ui.label(message).classes("text-xs text-slate-500")
                     if doc.photo_taken_date:
                         ui.label(f"Photo taken: {doc.photo_taken_date}").classes("text-xs text-slate-500")
 
@@ -7348,9 +7353,8 @@ def _open_manual_pick_dialog(
                             if hint := (reasons or {}).get(r.source_file):
                                 ui.label(hint).classes("text-xs text-slate-500")
                         if r.is_image and Path(r.source_file).is_file():
-                            ui.image(_img_url(r.source_file)).style(
-                                "width:100%;height:160px;object-fit:cover;border-radius:8px"
-                            )
+                            with ui.element("div").classes("receipt-preview-frame").style("height:160px"):
+                                _render_card_preview(_img_url(r.source_file), r.rotation * 90)
                         elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
                             ui.image(_pdf_thumb_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"

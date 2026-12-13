@@ -524,6 +524,7 @@ def _history_receipt_overlap_count(lines: list[dict[str, Any]], history: list[di
 class ExpenseService:
     def __init__(self, app_dir: Path | None = None):
         self.app_dir = app_dir or APP_DIR
+        self._scan_rotations: dict[str, int] = {}
         self._state_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self.history = ReportHistoryStore(self.app_dir)
@@ -779,7 +780,7 @@ class ExpenseService:
                 total=str(total).strip() if total is not None else "",
                 confidence=_float_safe(a.get("confidence")),
                 notes=str(a.get("notes", "")).strip(),
-                rotation=int(a.get("display_rotation_quarter_turns", 0) or 0),
+                rotation=self._scan_rotations.get(sf, int(a.get("display_rotation_quarter_turns", 0) or 0)),
                 is_image=path.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff"),
                 available=available,
                 analyzed=scan is not None,
@@ -2311,6 +2312,9 @@ class ExpenseService:
         activity_log.set_progress(0.0, f"0/{total} scanned", phase="receipt_scan")
 
         def _on_start(path: str) -> None:
+            from receipt_orientation import photo_turns
+
+            self._scan_rotations[path] = photo_turns(Path(path))
             activity_log.set_receipt_scan_state(path, "scanning")
 
         def _on_scanned(parsed: dict[str, Any]) -> None:
@@ -2343,6 +2347,7 @@ class ExpenseService:
                 cancel_check=activity_log.is_cancel_requested, on_start=_on_start, on_each=_on_scanned,
             )
         finally:
+            self._scan_rotations.clear()
             activity_log.set_receipt_scan_queue([])
             on_status(
                 f"Receipt scan results: {completed}/{total} scanned; "
@@ -2602,6 +2607,7 @@ class ExpenseService:
                     if "vendor" in updates and updates["vendor"] != a.get("vendor"):
                         a.pop("vendor_english", None)
                     if "receipt_date" in updates:
+                        a.pop("date_from_enhanced_ocr", None)
                         day = str(updates["receipt_date"] or "").strip()
                         if day and not _valid_manual_day(day):
                             return False

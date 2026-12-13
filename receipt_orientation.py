@@ -1,0 +1,123 @@
+"""Offline document orientation. All turns are clockwise relative to EXIF display."""
+from __future__ import annotations
+
+from collections.abc import Iterator
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+import sys
+
+from PIL import Image, ImageOps
+
+MODEL = (Path(sys._MEIPASS) if getattr(sys, "frozen", False) else
+         Path(__file__).resolve().parent / "packaging" / "build") / "orientation" / "inference.onnx"
+_LOCK = Lock()
+_TURNS = (None, Image.Transpose.ROTATE_270, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_90)
+
+
+def _blur_direction(image: Image.Image) -> float | None:
+    """Estimate directional camera shake from the weaker axis of central text edges."""
+    if min(image.size) < 1200:
+        return None
+    import cv2
+    import numpy as np
+
+    width, height = image.size
+    patch = image.crop((width // 3, height // 6, width * 2 // 3, height * 5 // 6))
+    gray = np.asarray(patch.convert("L"))
+    dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
+    dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)
+    cross = np.mean(dx * dy)
+    values, axes = np.linalg.eigh([[np.mean(dx * dx), cross], [cross, np.mean(dy * dy)]])
+    if values[1] < 2 * max(1, values[0]) or np.sqrt(values.mean()) > 40:
+        return None
+    angle = np.arctan2(axes[1, 0], axes[0, 0])
+    return round(float(angle) / (np.pi / 8)) * (np.pi / 8)
+
+
+def sharpened_bands(image: Image.Image) -> Iterator[Image.Image]:
+    """Bounded Wiener filtering for a failed date read. Never change the display or original."""
+    angle = _blur_direction(image)
+    if angle is None:
+        return
+    import numpy as np
+
+    w, h = image.size
+    for top, bottom in ((.08, .46), (.55, .92)):
+        band = image.crop((w * .20, h * top, w * .80, h * bottom))
+        # Different blur lengths and scales must agree before accepting a date.
+        for size, fraction in ((1536, .016), (1152, .020)):
+            view = band.copy()
+            view.thumbnail((size, size))
+            gray = np.asarray(view.convert("L"), dtype=np.float32)
+            fx = np.fft.rfftfreq(view.width) * np.cos(angle)
+            fy = np.fft.fftfreq(view.height)[:, None] * np.sin(angle)
+            response = np.sinc((fx + fy) * view.width * fraction)
+            spectrum = np.fft.rfft2(gray) * (response / (response * response + .03))
+            restored = np.fft.irfft2(spectrum, s=gray.shape)
+            yield Image.fromarray(np.clip(restored, 0, 255).astype("uint8"))
+
+
+def rotate(image: Image.Image, turns: int) -> Image.Image:
+    transform = _TURNS[turns % 4]
+    return image if transform is None else image.transpose(transform)
+
+
+@lru_cache(maxsize=1)
+def _network():
+    import cv2
+    import numpy as np
+
+    # Read bytes to support Unicode installation paths on Windows.
+    return cv2.dnn.readNetFromONNX(np.frombuffer(MODEL.read_bytes(), dtype=np.uint8))
+
+
+def document_turns(image: Image.Image) -> int:
+    """Vote across scales so a thin slip isn't overwhelmed by the table behind it."""
+    if min(image.size) < 96 or not MODEL.is_file():
+        return 0
+    import numpy as np
+
+    scores = np.zeros(4)
+    with _LOCK:  # OpenCV's setInput and forward share mutable network state.
+        net = _network()
+        for index, scale in enumerate((0.44, 0.60, 0.875, 0.20, 0.24, 0.30)):
+            if index == 3:
+                if scores.max() > .58 * scores.sum() or not scores.sum():
+                    break
+                # Retry at text scale if the paper is a thin strip across the frame.
+                scores.fill(0)
+            side = int(min(image.size) * scale)
+            left, top = (image.width - side) // 2, (image.height - side) // 2
+            tile = image.resize((224, 224), Image.Resampling.BILINEAR, box=(left, top, left + side, top + side))
+            rgb = np.asarray(tile.convert("RGB"), dtype=np.float32) / 255
+            if rgb.std(axis=(0, 1)).max() < .025:
+                continue
+            pixels = ((rgb - [.485, .456, .406]) / [.229, .224, .225]).astype("float32")
+            # The classifier predicts the printed orientation, not the correction.
+            # Inverse-map a second, inverted view to damp 0/180 degree bias.
+            for k in (0, 2):
+                net.setInput(np.rot90(pixels, k).transpose(2, 0, 1)[None].copy())
+                scores += np.roll(net.forward().ravel(), k)
+    best = int(scores.argmax())
+    return (-best) % 4 if scores[best] > .58 * scores.sum() else 0
+
+
+@lru_cache(maxsize=512)
+def _photo_turns(path: Path, signature: tuple[int, int, int]) -> int:
+    with Image.open(path) as image:
+        if image.width * image.height > 32_000_000:
+            return 0
+        image.thumbnail((1200, 1200))
+        return document_turns(ImageOps.exif_transpose(image))
+
+
+def photo_turns(path: Path) -> int:
+    """Cache only the decision, invalidating it when the original changes."""
+    if path.suffix.lower() == ".pdf":
+        return 0
+    try:
+        stat = path.stat()
+        return _photo_turns(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return 0

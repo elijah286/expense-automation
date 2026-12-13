@@ -1,10 +1,12 @@
 """Exercise the packaged scanner with no app state, model weights or credentials."""
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageDraw, ImageFont
 
 from local_receipts import PDF_RENDERER, verify_scanned_receipt
+from receipt_orientation import MODEL, document_turns, rotate
 
 
 def _mixed_pdf(path: Path, photo: Path) -> None:
@@ -17,7 +19,25 @@ def _mixed_pdf(path: Path, photo: Path) -> None:
         pdf.save(path)
 
 
+def check_orientation() -> None:
+    """Exercise the bundled inference engine, its labels and offline place data."""
+    from matching.receipt_place import transcribed_territory
+
+    page = Image.new("RGB", (810, 1220), "white")
+    ImageDraw.Draw(page).multiline_text(
+        (45, 75), "Market Square Cafe\n" + "Breakfast and coffee      12.50\n" * 14 + "Amount paid     175.00",
+        font=ImageFont.load_default(size=42), fill="black", spacing=20,
+    )
+    for turns in range(4):
+        if document_turns(rotate(page, turns)) != -turns % 4:
+            raise RuntimeError("Offline receipt orientation check failed")
+    if transcribed_territory({"city": "Portland", "region": "OR"}, "Books", "") != "US":
+        raise RuntimeError("Offline receipt city index check failed")
+
+
 def check_ocr() -> None:
+    if getattr(sys, "frozen", False) or MODEL.exists():
+        check_orientation()
     with TemporaryDirectory(prefix="expense-ocr-") as directory:
         photo = Path(directory) / "test receipt.png"
         pdf = photo.with_suffix(".pdf")

@@ -22,6 +22,7 @@ ICON_WIN = ICON_DIR / "ExpenseAutomator.ico"
 datas: list[tuple[str, str]] = [
     (str(PROJECT / ".env.example"), "."),
     (str(PROJECT / "VERSION"), "."),
+    (str(_SPEC_DIR / "build" / "orientation"), "orientation"),
     (str(ICON_DIR / "ExpenseAutomator.ico"), "icons"),
     (str(bundle_runtime(Path(workpath) / "qwen")), BUNDLE_FOLDER),
 ]
