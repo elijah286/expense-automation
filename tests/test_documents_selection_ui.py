@@ -824,8 +824,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             row.get_by_text("Cafe card charge").click()
             rail = page.locator(".detail-side-drawer")
             expect(rail.get_by_text("Suggested receipt · Not linked", exact=True)).to_be_visible()
-            expect(rail.get_by_text("Expense type: Meals", exact=True)).to_be_visible()
-            expect(rail.get_by_text("Two cappuccinos at the airport", exact=True)).to_be_visible()
+            expect(rail.get_by_role("combobox", name="Expense type")).to_have_value("Meals")
+            expect(rail.get_by_role("textbox", name="Description")).to_have_value("Two cappuccinos at the airport")
             expect(rail.get_by_role("button", name="Accept", exact=True)).to_have_count(0)
 
     def test_switching_pdf_suggestions_keeps_match_rows_in_place(self):
@@ -1017,14 +1017,21 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             matched.click()
 
             rail = page.locator(".detail-side-drawer")
-            expect(rail.get_by_text("Suggested description", exact=True)).to_be_visible()
-            expect(rail.get_by_text(description, exact=True)).to_be_in_viewport(ratio=1)
+            editor = rail.get_by_role("textbox", name="Description", exact=True)
+            expect(editor).to_have_value(description)
 
             rail.get_by_role("button", name="Close panel").click()
             search.clear()
             other.click()
             expect(rail.get_by_text("Other card charge", exact=True)).to_be_visible()
-            expect(rail.get_by_text("Suggested description", exact=True)).to_have_count(0)
+            expect(editor).to_have_value("")
+            save = rail.get_by_role("button", name="Save details", exact=True)
+            expect(save).to_be_disabled()
+            editor.fill("Airport garage")
+            save.click()
+            expect(page.get_by_text("Airport garage", exact=True)).to_be_visible()
+            expect(editor).to_have_value("Airport garage")
+            expect(save).to_be_disabled()
 
     def test_select_all_and_deselect_keep_receipt_rows_mounted(self):
         with self._documents_page() as page:

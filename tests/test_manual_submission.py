@@ -342,6 +342,9 @@ class ManualEntryBrowserTests(unittest.TestCase):
         self.page.locator("textarea").nth(1).fill("Existing justification")
         _, applied = self.card_submitter()._apply_expense_types_step3([dinner, hotel])
         self.assertEqual(applied["dinner"]["description"], "Existing justification")
+        corrected = replace(dinner, description="Team dinner", description_overridden=True)
+        _, applied = self.card_submitter()._apply_expense_types_step3([corrected, hotel])
+        self.assertEqual(applied["dinner"]["description"], "Team dinner")
 
     def test_card_details_refuse_ambiguous_rows_and_nonexact_options(self):
         line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging")
@@ -422,6 +425,23 @@ class SubmissionServiceTests(unittest.TestCase):
         self.service._settings_path().write_text(json.dumps(settings))
         self.service.run_submission(self.group.id)
         self.assertEqual(self.submitter.submit.call_args.args[1].lines[0].description, "Hotel stay in Munich")
+
+    def test_manual_details_survive_receipt_changes_and_flow_to_submission(self):
+        settings = json.loads(self.service._settings_path().read_text())
+        settings["portal_expense_types"].append("Parking")
+        self.service._settings_path().write_text(json.dumps(settings))
+        self.service.unmark_receipt_missing("p0:r1")
+        self.service.update_transaction_details("p0:r1", expense_type="Parking", description="Airport garage")
+        self.service.mark_receipt_missing("p0:r1")
+
+        self.assertTrue(self.service.get_report_readiness(self.group.id).ready)
+        self.assertEqual(self.service.prepare_report_for_submission(self.group.id)["classified"], 1)
+        self.service.run_submission(self.group.id)
+        line = self.submitter.submit.call_args.args[1].lines[0]
+        self.assertTrue(line.receipt_missing)
+        self.assertEqual(line.expense_type, "Parking")
+        self.assertEqual(line.description, "Airport garage")
+        self.assertTrue(line.description_overridden)
 
     def test_opt_in_is_independent_and_report_scoped(self):
         for cash, mileage, expected in (

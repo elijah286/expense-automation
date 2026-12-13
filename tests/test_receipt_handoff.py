@@ -84,6 +84,34 @@ class ReportReceiptTests(unittest.TestCase):
         save_receipt_line_matches(self.root, {"one": self.preview})
         self.assertFalse(self.service.get_report_readiness(self.rid).ready)
 
+    def test_explicit_bulk_approval_keeps_the_displayed_receipt_and_skips_stale_or_missing_rows(self):
+        missing = dict(self.line, line_id="missing")
+        save_expense_lines_cache(self.root, [self.line, missing])
+        fallback = str(self.root / "alternate.jpg")
+        Path(fallback).touch()
+        preview = {**self.preview, "review_receipts": [self.path, fallback],
+                   "suggestion_scores": {self.path: 66, fallback: 61}}
+        save_receipt_line_matches(self.root, {
+            "one": preview,
+            "missing": {"reason": "Marked as receipt missing by user."},
+        })
+        save_analyses_snapshot(self.root, [
+            {**self.scan, "total_amount": 40.24},
+            {**self.scan, "source_file": fallback},
+        ])
+
+        self.assertEqual(self.service.approve_matches(["one"]), 0)
+        shown = {"one": self.path}
+        self.assertEqual(self.service.approve_matches(["one", "missing"], displayed_receipts=shown), 1)
+        self.assertEqual(load_approved_matches(self.root), {"one": {"source_file": self.path, "approved": True}})
+        self.assertEqual(load_receipt_line_matches(self.root)["one"]["rich_description"], "Coffee and toast at the hotel")
+
+        self.service.unapprove_matches(["one"])
+        save_receipt_line_matches(self.root, {"one": preview})
+        Path(self.path).unlink()
+        self.assertEqual(self.service.approve_matches(["one"], displayed_receipts=shown), 0)
+        self.assertFalse(load_approved_matches(self.root))
+
     def test_recheck_excludes_conflicts_without_marking_them_missing(self):
         for change in ({"total_amount": 40.24}, {"currency": "EUR"}, {"transaction_canceled": True},
                        {"receipt_date": ""}, {"card_charge_conflict": True}, {"purchase_facts": ["Trip canceled"]}):
@@ -110,6 +138,8 @@ class ReportReceiptTests(unittest.TestCase):
         self.assertTrue(self.service.get_report_readiness(self.rid).ready)
         save_approved_matches(self.root, {"other": {"source_file": self.path, "approved": True}})
         self.assertIn("already linked", self.service.get_report_readiness(self.rid).attention_items[0].issue)
+        self.assertEqual(self.service.approve_matches(["one"], displayed_receipts={"one": self.path}), 0)
+        self.assertEqual(set(load_approved_matches(self.root)), {"other"})
 
     def test_a_manual_choice_remains_authoritative_and_its_type_is_discarded_when_removed(self):
         save_analyses_snapshot(self.root, [dict(self.scan, total_amount=40.24)])

@@ -36,6 +36,7 @@ from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
 from receipt_html import HTML_RECEIPT_EXTENSIONS, RECEIPT_DOCUMENT_EXTENSIONS, HtmlReceiptError, read_html_receipt_text
+from matching.receipt_details import MAX_DESCRIPTION_LENGTH
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_photo, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
@@ -6674,6 +6675,7 @@ def page_matching(request: Request):
         }
 
         # --- Header row ---
+        detail_drafts: dict[str, dict[str, str]] = {}
         with ui.element("div").classes("page-hero-row"):
             with ui.element("div").classes("page-hero-title"):
                 with ui.column().classes("gap-0"):
@@ -6759,7 +6761,7 @@ def page_matching(request: Request):
             n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
             n_missing = sum(1 for q in queue if _needs_receipt_link(q))
 
-        def _match_queue_sig() -> tuple:
+        def _match_queue_sig(*, include_approval: bool = True) -> tuple:
             return tuple(
                 (
                     q.transaction.line_id,
@@ -6769,7 +6771,7 @@ def page_matching(request: Request):
                     q.transaction.receipt_unavailable,
                     q.transaction.expense_type,
                     q.transaction.rich_description,
-                    q.transaction.approved,
+                    q.transaction.approved if include_approval else None,
                     q.transaction.match_reason,
                     (
                         q.receipt.source_file, q.receipt.vendor, q.receipt.vendor_english, q.receipt.filename,
@@ -6947,8 +6949,16 @@ def page_matching(request: Request):
                     detail_approval_update = _render_detail(lid)
             match_detail_rail.set_visibility(lid is not None)
 
-        def _refresh_approval_state():
+        def _refresh_approval_state(*, check_row_changes: bool = False):
+            if check_row_changes:
+                before = _match_queue_sig(include_approval=False), list(row_selection_controls)
             _refresh_queue()
+            if check_row_changes and before != (
+                _match_queue_sig(include_approval=False),
+                [q.transaction.line_id for q in _filtered_queue()],
+            ):
+                _render_all()
+                return
             for q in queue:
                 lid = q.transaction.line_id
                 approved = q.transaction.approved
@@ -7086,16 +7096,29 @@ def page_matching(request: Request):
             _render_all()
 
         def _do_bulk_approve_selected():
-            sel = list(state["selected_lids"])
+            sel = state["selected_lids"].copy()
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            count = svc.approve_matches(sel)
-            if count:
-                ui.notify(f"Approved {count} selected match{'es' if count != 1 else ''}", type="positive")
+            displayed = {
+                q.transaction.line_id: doc.source_file
+                for q in queue if q.transaction.line_id in sel and (doc := q.display_receipt)
+            }
+            count = svc.approve_matches(list(displayed), displayed_receipts=displayed)
+            _refresh_approval_state(check_row_changes=True)
+            skipped = len(sel - {q.transaction.line_id for q in queue if q.transaction.approved})
+            message = f"Approved {count} selected match{'es' if count != 1 else ''}"
+            if skipped:
+                prefix = f"{message}. " if count else ""
+                transactions = "transaction" if skipped == 1 else "transactions"
+                ui.notify(
+                    f"{prefix}Skipped {skipped} selected {transactions}. Review the receipts for those rows.",
+                    type="warning",
+                )
+            elif count:
+                ui.notify(message, type="positive")
             else:
-                ui.notify("No selected items have a receipt to approve", type="info")
-            _refresh_approval_state()
+                ui.notify("All selected matches are already approved", type="info")
 
         def _do_bulk_unapprove_selected():
             sel = list(state["selected_lids"])
@@ -7343,30 +7366,51 @@ def page_matching(request: Request):
                         ).props(
                             'role=status aria-live=polite'
                         )
-                    if t.rich_description:
-                        ui.label("Suggested description").classes("mt-3 text-xs font-semibold text-slate-500")
-                        ui.label(t.rich_description).classes("text-sm text-slate-700")
-
                 with ui.element("div").classes("detail-panel-body"):
-                    options = svc.get_portal_expense_types()
-                    if options and (t.receipt_missing or not item.display_receipt or not t.expense_type):
-                        def _save_type(event):
-                            if not event.value:
-                                return
-                            try:
-                                svc.set_line_expense_type(t.line_id, event.value)
-                            except ValueError as exc:
-                                ui.notify(str(exc), type="negative")
-                            _refresh_queue()
-                            _render_all()
+                    draft = detail_drafts.setdefault(t.line_id, {})
 
-                        ui.select(options, label="Expense type", value=t.expense_type or None, on_change=_save_type).props(
-                            "outlined dense"
-                        ).classes("w-full mb-3")
-                    elif t.expense_type:
-                        ui.label(f"Expense type: {t.expense_type}").classes("text-sm font-semibold text-slate-700 mb-3")
-                    else:
-                        ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-sm mb-3")
+                    def _save_details():
+                        if not draft:
+                            return
+                        try:
+                            svc.update_transaction_details(t.line_id, **draft)
+                        except (OSError, ValueError) as exc:
+                            ui.notify(str(exc), type="negative")
+                            return
+                        detail_drafts.pop(t.line_id, None)
+                        ui.notify("Expense details saved", type="positive")
+                        _refresh_queue()
+                        _render_all()
+
+                    def _edit_detail(field: str, value: str, original: str):
+                        if value == original:
+                            draft.pop(field, None)
+                        else:
+                            draft[field] = value
+                        save_details.set_enabled(bool(draft))
+
+                    with ui.column().classes("w-full gap-2 mb-4"):
+                        options = svc.get_portal_expense_types()
+                        expense_type = draft.get("expense_type", t.expense_type)
+                        type_select = ui.select(
+                            options, label="Expense type", value=expense_type if expense_type in options else None,
+                            with_input=True,
+                        ).props("outlined dense").classes("w-full")
+                        if not options:
+                            type_select.disable()
+                            ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-xs")
+                        description = ui.input(
+                            "Description", value=draft.get("description", t.rich_description),
+                        ).props(f"outlined dense maxlength={MAX_DESCRIPTION_LENGTH}").classes("w-full")
+                        save_details = ui.button("Save details", on_click=_save_details).props(
+                            "no-caps outline size=sm",
+                        ).classes("action-btn self-end").set_enabled(bool(draft))
+                        type_select.on_value_change(
+                            lambda e: _edit_detail("expense_type", e.value or "", t.expense_type),
+                        )
+                        description.on_value_change(
+                            lambda e: _edit_detail("description", e.value or "", t.rich_description),
+                        )
 
                     # Receipt preview
                     if item.receipt:

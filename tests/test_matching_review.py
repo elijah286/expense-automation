@@ -12,6 +12,7 @@ from starlette.requests import Request
 from expense_lines_cache import (
     load_approved_matches,
     load_receipt_line_matches,
+    save_analyses_snapshot,
     save_expense_lines_cache,
     save_receipt_line_matches,
 )
@@ -240,7 +241,7 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('aria-label="Not scanned"', receipt_status())
         self.assertEqual(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"], str(self.receipt_path))
 
-    async def test_displays_model_category_and_city_without_a_category_picker(self):
+    async def test_details_editor_starts_with_model_category_and_description(self):
         atomic_write_json(self.service._settings_path(), {
             "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,
         })
@@ -250,13 +251,33 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         })
         save_receipt_line_matches(self.data_dir, matches)
         self.build_page()
-        labels = {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
-        self.assertIn("Expense type: Employee meals", labels)
-        self.assertIn("Dinner in Munich", labels)
-        self.assertFalse(any(
-            isinstance(e, ui.select) and e._props.get("label") == "Expense type"
-            for e in self.client.elements.values()
-        ))
+        category = next(e for e in self.client.elements.values()
+                        if isinstance(e, ui.select) and e._props.get("label") == "Expense type")
+        description = next(e for e in self.client.elements.values()
+                           if isinstance(e, ui.input) and e._props.get("label") == "Description")
+        self.assertEqual(category.value, "Employee meals")
+        self.assertEqual(description.value, "Dinner in Munich")
+        self.assertFalse(self.button("Save details").enabled)
+
+    async def test_bulk_approve_links_the_shown_suggestion_and_reports_skipped_rows(self):
+        path = str(self.receipt_path)
+        save_receipt_line_matches(self.data_dir, {
+            "one": {"review_receipts": [path], "suggestion_scores": {path: 72}},
+            "two": {"reason": "Marked as receipt missing by user."},
+        })
+        save_analyses_snapshot(self.data_dir, [{"source_file": path, "total_amount": 18.47}])
+        self.build_page(b"report=__uncategorized__")
+        select_all = next(e for e in self.client.elements.values()
+                          if isinstance(e, ui.checkbox) and e._props.get("aria-label") == "Select all matches")
+        with self.client:
+            select_all.set_value(True)
+        self.click(self.button("Approve"))
+        await asyncio.sleep(0)
+        self.assertEqual(load_approved_matches(self.data_dir), {"one": {"source_file": path, "approved": True}})
+        self.notify.assert_called_with(
+            "Approved 1 selected match. Skipped 1 selected transaction. Review the receipts for those rows.",
+            type="warning",
+        )
 
     async def test_unapprove_updates_same_button_without_rebuilding_preview(self):
         preview = self.preview()
@@ -292,6 +313,10 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.navigate.assert_not_called()
 
     async def test_bulk_approval_and_unapproval_preserve_preview(self):
+        save_receipt_line_matches(self.data_dir, {
+            "one": {"best_receipt": str(self.receipt_path), "confidence": 0.81},
+        })
+        self.build_page()
         preview = self.preview()
         self.click(self.button("Approve"))
         await asyncio.sleep(0)

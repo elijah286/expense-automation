@@ -48,6 +48,7 @@ class SubmissionLine:
     page_index: int | None = None
     row_index: int | None = None
     description: str = ""
+    description_overridden: bool = False
 
 
 @dataclass
@@ -1174,7 +1175,7 @@ class ReportSubmitter(TransactionScraper):
 """
 
     _APPLY_EXPENSE_TYPE_JS = r"""
-([row, label, description]) => {
+([row, label, description, descriptionOverridden]) => {
   const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
   const table = document.querySelectorAll('table')[row.tableIndex];
   if (!table || !table.rows[0]) return null;
@@ -1197,7 +1198,8 @@ class ReportSubmitter(TransactionScraper):
   const option = options[0];
   const previous = clean(select.selectedOptions[0]?.textContent);
   const existing = input.value;
-  const preserve = existing.trim() && clean(existing) !== previous && clean(existing) !== label;
+  const preserve = !descriptionOverridden && existing.trim() &&
+    clean(existing) !== previous && clean(existing) !== label;
   const tooLong = Boolean(description && input.maxLength >= 0 && description.length > input.maxLength);
   const wanted = preserve ? existing : (description && !tooLong ? description : label);
   if (wanted !== existing && (input.readOnly || input.disabled ||
@@ -1325,7 +1327,8 @@ class ReportSubmitter(TransactionScraper):
         if not _is_step3_transaction(row, line):
             raise RuntimeError(f"Oracle line {line_no} no longer matches the original transaction.")
         result = frame.evaluate(
-            self._APPLY_EXPENSE_TYPE_JS, [row, line.expense_type, valid_rich_description(line.description)],
+            self._APPLY_EXPENSE_TYPE_JS,
+            [row, line.expense_type, valid_rich_description(line.description), line.description_overridden],
         )
         if not isinstance(result, dict):
             raise RuntimeError(f"Could not verify the expense type and justification on Oracle line {line_no}.")
