@@ -5459,6 +5459,8 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
     if r.raw_analysis.get("date_month_day"):
         note = "Year estimated" if r.date else "Year unknown"
         date_label += f'<div class="text-xs text-amber-700">{note}</div>'
+    elif r.raw_analysis.get("date_basis") == "ride":
+        date_label += '<div class="text-xs text-amber-700">Ride date</div>'
     elif r.raw_analysis.get("date_basis") in ("photo_order", "payment_stamp"):
         date_label += '<div class="text-xs text-amber-700">Check date</div>'
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'

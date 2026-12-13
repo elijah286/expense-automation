@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -28,7 +29,7 @@ from matching.receipt_dates import (
     agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, contextual_date_fields, date_from_literal,
     has_explicit_locale, has_possible_printed_date, is_lodging_bill, lodging_bill_date,
     payment_stamp_day, printed_purchase_date, printed_seller_territory, read_printed_date,
-    seller_header_rows, shows_cancellation,
+    seller_header_rows, shows_cancellation, suggested_ride_date,
 )
 from matching.receipt_details import purchase_facts
 from matching.structured_receipts import labeled_sellers, structured_receipt
@@ -583,10 +584,36 @@ def _lodging_date(path: Path, text: str, territory: str) -> tuple[str, str] | No
     return None
 
 
-def _review_bill_date(result: dict, day: str, basis: str) -> None:
+def _suggest_date(result: dict, day: str, basis: str) -> None:
     # Keep both matchers' existing confidence cap for unverified dates.
     result.update(receipt_date=day, date_source="transcription_unverified", date_basis=basis)
     result.pop("photo_taken_date", None)
+
+
+@lru_cache(maxsize=256)
+def _saved_pdf_ride_day(path: Path, modified_ns: int, size: int) -> str:
+    """Cache only the date. Never start OCR or a model during a Documents refresh."""
+    if size > _MAX_FILE_BYTES:
+        return ""
+    pages = list(_on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=True))))
+    if any(not page.strip() or len(page) > 64_000 for page in pages):
+        return ""
+    return suggested_ride_date("\n".join(pages))
+
+
+def with_saved_ride_date(path: Path, receipt: dict) -> dict:
+    try:
+        stat = path.stat()
+        day = _saved_pdf_ride_day(path, stat.st_mtime_ns, stat.st_size)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return receipt
+    if not day:
+        return receipt
+    updated = dict(receipt)
+    _suggest_date(updated, day, "ride")
+    if _text(receipt.get("notes")).startswith("On-device Qwen scan: verify "):
+        updated["notes"] = _scan_notes(updated)
+    return updated
 
 
 def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool, needs_total: bool) -> dict:
@@ -602,7 +629,7 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
             update = with_recovered_purchase_date(update, day)
         elif bill := _lodging_date(path, text, printed_seller_territory(text)):
             update = with_recovered_purchase_date(update, bill[0])
-            _review_bill_date(update, *bill)
+            _suggest_date(update, *bill)
         elif day is None and (literal := date_from_literal(receipt.get("printed_date"), text)):
             update = {**with_recovered_purchase_date(update, literal), "date_source": "seller_locale"}
     if not needs_total:
@@ -868,10 +895,14 @@ def _with_printed_facts(
         seller_territory=territory if supported or path.suffix.lower() in _PHOTO_EXTENSIONS else "",
     )
     if not day and not result.get("incomplete_pages") and (bill := _lodging_date(path, text, territory)):
-        _review_bill_date(result, *bill)
+        _suggest_date(result, *bill)
     elif day is not None:
         result["receipt_date"] = day
         result["date_source"] = "original" if day else "ambiguous"
+    elif (not result.get("incomplete_pages") and not result.get("transaction_canceled")
+          and not shows_cancellation("", result.get("purchase_facts"))
+          and (ride := suggested_ride_date(text)) and result["receipt_date"] in (None, "", ride)):
+        _suggest_date(result, ride, "ride")
     elif not result["receipt_date"] and supported:
         result.update(receipt_date=supported, date_source="seller_locale")
     elif (

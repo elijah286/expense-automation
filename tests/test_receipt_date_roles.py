@@ -8,8 +8,8 @@ from PIL import Image
 
 import local_receipts as local
 from matching.pipeline import match_transactions_to_receipts
-from matching.receipt_dates import lodging_bill_date
-from web.service import _receipt_scan_outcome
+from matching.receipt_dates import lodging_bill_date, read_printed_date, suggested_ride_date
+from web.service import _receipt_scan_outcome, _saved_date_evidence
 
 
 ACCOUNT = """Guest folio
@@ -31,6 +31,60 @@ def verify(text, literal="2025/04/13"):
 
 
 class ReceiptDateRoleTests(unittest.TestCase):
+    def test_ride_header_is_a_suggestion_even_when_the_model_read_the_same_day(self):
+        for label, stamp, day in (
+            ("Ride info", "2025-11-14, Fri", "2025-11-14"),
+            ("Trip details", "2025-11-12, Wednesday", "2025-11-12"),
+        ):
+            text = f"Transfer company\n{label}\n\n    {stamp}\n11:50 AM"
+            self.assertEqual(read_printed_date(stamp), day)
+            for literal in (None, stamp, day):
+                with self.subTest(label=label, literal=literal):
+                    result = verify(text, literal)
+                    self.assertEqual(result["receipt_date"], day)
+                    self.assertEqual(result["date_basis"], "ride")
+                    message, review = _receipt_scan_outcome(result)
+                    self.assertTrue(review)
+                    self.assertIn(f"Purchase date: {day}", message)
+                    self.assertIn("ride date", message)
+                    txn = dict(line_id="1", amount=300, currency="EUR",
+                               transaction_date=day, merchant_name="Harbour Hotel")
+                    row, = match_transactions_to_receipts([txn], [result])
+                    self.assertLess(row["confidence"], .85)
+
+    def test_ride_date_cannot_override_payment_or_resolve_conflicts(self):
+        ride = "Ride info\n2025-11-14, Fri"
+        paid = verify(ride + "\nPayment date: 2025-11-09", None)
+        self.assertEqual(paid["receipt_date"], "2025-11-09")
+        self.assertNotIn("date_basis", paid)
+        for text in (
+            "2025-11-14, Fri", "Printed\n2025-11-14, Fri", "Ride info\n2025-11-14, Mon",
+            "Ride info\n2025-02-29, Thu", "Ride info\n11/12/25", "Ride info\n2099-01-01",
+            ride + "\nRide info\n2025-11-15, Sat", ride + "\nStatus: Canceled",
+            ride + "\nPayment date: 2025-11-09\nPayment date: 2025-11-10",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(suggested_ride_date(text))
+                self.assertFalse(verify(text, None)["receipt_date"])
+
+    def test_saved_ride_does_not_override_manual_edits_or_keep_stale_pdf_results(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "transfer.pdf"
+            original = {"receipt_date": "", "vendor": "Airport coach", "notes": None}
+            for day in ("2025-05-01", "2025-05-02"):
+                with pymupdf.open() as pdf:
+                    pdf.new_page().insert_text((40, 60), f"Ride info\n{day}")
+                    pdf.save(path)
+                updated = _saved_date_evidence(original, str(path), "")
+                self.assertEqual(updated["receipt_date"], day)
+                self.assertEqual(updated["date_basis"], "ride")
+                self.assertFalse(original["receipt_date"])
+            for change in (dict(date_edited=True), dict(receipt_date="2025-05-09"),
+                           dict(transaction_canceled=True), dict(incomplete_pages=True)):
+                saved = {**original, **change}
+                self.assertEqual(_saved_date_evidence(saved, str(path), ""), saved)
+
     def test_repeated_invoice_day_survives_departure_filter_at_review_confidence(self):
         for literal in ("2025/04/13", "2025-04-13", None):
             with self.subTest(literal=literal):

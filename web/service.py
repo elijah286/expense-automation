@@ -365,6 +365,8 @@ def purchase_date_review_message(scan: dict) -> str:
         return "The bill date agrees with checkout. Confirm when the card was charged."
     if scan.get("date_basis") == "hotel_checkout":
         return "Using checkout as a suggested date. Confirm when the card was charged."
+    if scan.get("date_basis") == "ride":
+        return "The document shows the ride date. Confirm when you paid."
     if scan.get("date_from_enhanced_ocr"):
         return "Two sharpened views agreed on the date. Please check the original."
     return "Confirm the transcribed purchase date"
@@ -444,9 +446,17 @@ def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
         return analysis
     if not analysis.get("transaction_canceled") and shows_cancellation("", analysis.get("purchase_facts")):
         analysis = {**analysis, "transaction_canceled": True}
-    if (not analysis.get("vendor") or not analysis.get("printed_date") or analysis.get("total_amount") is None
-            or any(analysis.get(k) for k in ("receipt_date", "transaction_date", "date_edited", "date_source",
-                                              "date_month_day", "incomplete_pages"))):
+    if any(analysis.get(k) for k in (
+        "receipt_date", "transaction_date", "date_edited", "date_source", "date_month_day", "incomplete_pages",
+    )):
+        return analysis
+    if path.lower().endswith(".pdf") and not analysis.get("transaction_canceled"):
+        from local_receipts import with_saved_ride_date
+
+        suggested = with_saved_ride_date(Path(path).expanduser(), analysis)
+        if suggested.get("receipt_date"):
+            return suggested
+    if not analysis.get("vendor") or not analysis.get("printed_date") or analysis.get("total_amount") is None:
         return analysis
     hint = contextual_date_fields(analysis["printed_date"], "", filename=Path(path).name, capture=taken)
     if hint:

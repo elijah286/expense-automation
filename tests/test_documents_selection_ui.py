@@ -75,6 +75,10 @@ def scan(paths, *, on_status, cancel_check, on_start, on_each):
         parsed = {"source_file": path, "vendor": f"Scanned {receipt.stem}", "total_amount": 18.50, "currency": "USD"}
         if receipt.suffix == ".png":
             parsed["receipt_date"] = "2026-03-19"
+        elif sys.argv[11] == "ride":
+            import local_receipts
+            parsed.update(receipt_date="", total_amount=None, currency="")
+            local_receipts.verify_scanned_receipt(receipt, parsed, on_status)
         on_each(parsed)
         results.append(parsed)
     return results
@@ -113,7 +117,8 @@ for i in range(int(sys.argv[3])):
     elif i == 1:
         path = root / "receipt-001.pdf"
         with pymupdf.open() as pdf:
-            pdf.new_page(width=1200, height=1800).insert_text((72, 72), "Synthetic receipt")
+            heading = "Ride info\\n\\n2025-11-14, Fri\\n11:50 AM" if sys.argv[11] == "ride" else "Synthetic receipt"
+            pdf.new_page(width=1200, height=1800).insert_text((72, 72), heading)
             pdf.save(path)
     else:
         path = root / f"receipt-{i:03d}.png"
@@ -225,7 +230,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
-        include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0,
+        include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0, ride=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -242,7 +247,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         str(first_receipt_rotation),
                         "hold-matching" if hold_matching else "match",
                         "translated" if include_translations else "untranslated",
-                        "partial" if partial_date else "complete",
+                        "ride" if ride else "partial" if partial_date else "complete",
                         str(extra_transactions),
                     ],
                     cwd=root, stdout=log, stderr=log,
@@ -480,6 +485,29 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(item.get_by_text("Tip", exact=True)).to_be_visible()
             rail.get_by_role("button", name="Reset columns").click()
             expect(item.get_by_text("USD 2.5", exact=True)).to_be_visible()
+
+    def test_ride_date_in_saved_row_preview_and_activity_after_rescan(self):
+        with self._documents_page(count=2, ride=True, scan_mode="local") as page:
+            row = page.locator(".receipt-card").filter(has_text="receipt-001.pdf")
+            cell = row.locator('[data-ea-column="date"]')
+            expect(cell).to_contain_text("2025-11-14")
+            expect(cell).to_contain_text("Ride date")
+            row.locator(".receipt-vendor").click()
+            rail = page.get_by_role("complementary", name="Receipt preview")
+            field = rail.get_by_label("Purchase date")
+            expect(field).to_have_value("2025-11-14")
+            expect(rail.get_by_text("Confirm when you paid.", exact=False)).to_be_visible()
+            rail.get_by_role("button", name="Rescan", exact=True).click()
+            page.get_by_role("button", name="Continue with Qwen", exact=True).click()
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(page.locator("#terminal-content")).to_contain_text("Purchase date: 2025-11-14")
+            expect(row).to_contain_text("Scanned receipt-001")
+            expect(cell).to_contain_text("2025-11-14")
+            expect(field).to_have_value("2025-11-14")
+            rail.get_by_role("button", name="Confirm date").click()
+            expect(cell).to_have_text("2025-11-14")
+            page.reload()
+            expect(cell).to_have_text("2025-11-14")
 
     def test_confirm_estimated_year_preserves_cancellation_and_capture(self):
         with self._documents_page(count=1, partial_date=True) as page:

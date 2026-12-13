@@ -295,6 +295,7 @@ def _named_date(value: str, locale: Locale | None) -> set[date] | None:
 
 
 _WEEKDAY = re.compile(r"^([^\W\d_]{2,20}(?:-[^\W\d_]+)?)\.?[,]?\s+(.+)$")
+_ISO_WEEKDAY = re.compile(r"(\d{4}-\d{2}-\d{2}),\s*([^\W\d_]{2,20})\.?")
 
 
 @lru_cache(maxsize=1)
@@ -312,6 +313,9 @@ def _date_candidates(value: str, *, declared: str = "", region: str = "", locale
     value = re.sub(r"[ \t]+hora[.:]?[ \t]*", " ", value.strip(), flags=re.IGNORECASE)
     if match := _TIMESTAMP.fullmatch(value):
         value = match["day"]
+    if suffix := _ISO_WEEKDAY.fullmatch(value):
+        # Use the same weekday consistency check as "Fri, 2025-11-14".
+        value = f"{suffix[2]}, {suffix[1]}"
     # Try the entire date first. Some month abbreviations are weekdays in other languages.
     days = _dates_without_weekday(value, declared, region, locale)
     if days is None and (prefix := _WEEKDAY.fullmatch(value)):
@@ -400,6 +404,25 @@ def shows_cancellation(text: str, facts: object) -> bool:
     if isinstance(facts, list):
         rows.extend(f.get("original") if isinstance(f, dict) else f for f in facts)
     return any(isinstance(row, str) and _CANCELED.search(row.strip()) for row in rows)
+
+
+_RIDE_DAY = re.compile(
+    r"^(?:ride|trip|pick[ -]?up) (?:info(?:rmation)?|details|date)[ \t]*:?[ \t]*"
+    r"(?:\n[ \t]*)?(\d{4}-\d{2}-\d{2}(?:,[ \t]*[^\W\d_]{2,20}\.?)?)[ \t]*$",
+    re.I | re.M,
+)
+
+
+def suggested_ride_date(text: str) -> str:
+    """A date under the ride heading describes the service, not necessarily payment."""
+    if not re.search(r"\b(?:ride|trip|pick[ -]?up)\b", text, re.I):
+        return ""
+    text = "\n".join(row.strip() for row in _normalized(text).splitlines() if row.strip())
+    dates = _RIDE_DAY.findall(text)
+    if not dates or _PURCHASE_LABEL.search(text) or shows_cancellation(text, []):
+        return ""
+    days = {read_printed_date(value) for value in dates}
+    return days.pop() if len(days) == 1 else ""
 
 
 def _month_day(value: str, locale: Locale | None) -> tuple[str, set[int]] | None:
