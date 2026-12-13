@@ -255,7 +255,9 @@ To replace an OpenAI key, click **Replace OpenAI API key**. **Cancel** keeps the
 
 If Qwen runs out of memory or disk space, a message stays open until you dismiss it. It explains the limit and how to retry. Previously saved scans are kept. Close memory-intensive apps or free up disk space as directed, then retry the unfinished documents. If the computer stops Qwen without reporting why, the app flags the uncertainty.
 
-During a document scan, if a page is too long for Qwen to process in one pass or its response is incomplete, the app tries once more on this device without the item list. Check the payment details and items against the original in **Documents**. Cropping blank margins or splitting a long receipt can help.
+If Qwen starts repeating text or its response cuts off, the app stops the scan for that page and retries once on this device. It keeps complete fields and asks only for the missing ones. A full scan can also recheck a blank seller, date, total or currency. If no usable fields came through, the shorter retry skips the item list.
+
+Successful retries appear in **Activity** and the saved run log without opening a dialog. Check **Documents** for missing items or uncertain payment details. Failed scans and resource problems still open a dialog. Cropping blank margins or splitting a long receipt can help.
 
 When **Auto-Match** rechecks a receipt header or payment section, Qwen reads the seller, date, location, payment details and any cancellation status. These checks leave the saved item list unchanged. Use **Rescan** in **Documents** to refresh the items.
 

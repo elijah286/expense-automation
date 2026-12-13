@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -131,6 +132,11 @@ def main() -> None:
             ), row
             assert row["vendor"].casefold() == "sample market", row
             print("Native installed app read the expected synthetic receipt fields without an OpenAI key.")
+            # Reuse the isolated install's verified weights and native CLI.
+            subprocess.run(
+                [sys.executable, str(project / "tests" / "qwen_regression.py"), "--model-dir", str(app_dir)],
+                check=True, env=env, timeout=900,
+            )
         except Exception:
             for log in (root / "install.log", app_dir / "crash.log",
                         *sorted((app_dir / "automation-logs").glob("*.log"))):

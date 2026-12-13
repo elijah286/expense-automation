@@ -57,23 +57,41 @@ Path.write_text = write_text
 @module.ui.page("/test-local-limits")
 def test_local_limits():
     import threading
-    from local_qwen import LOCAL_WARNING_PREFIX, retry_notice
+    from unittest.mock import patch
+    import local_receipts
+    from local_qwen import LOCAL_WARNING_PREFIX
 
     def simulate(condition):
         def run(on_status):
             if condition == "disk":
                 import errno
                 raise OSError(errno.ENOSPC, "simulated full disk")
-            if condition == "partial":
-                on_status(LOCAL_WARNING_PREFIX + "Retried sample.jpg. " + retry_notice("context"))
+            if condition == "failed":
+                on_status(LOCAL_WARNING_PREFIX + "Could not scan sample.jpg. Check the original.")
+                return {"analyzed": 0}
+            if condition == "recovered":
+                payment = {"vendor": "Paper Store", "receipt_date": "March 19, 2026",
+                           "total_amount": 18.50, "currency": "USD"}
+                with patch("local_qwen._read_image", side_effect=[local_qwen._ContextLimit(), payment]), \
+                     patch("local_receipts.read_receipt_text", return_value="Total USD 18.50"):
+                    local_receipts.analyze_receipts_locally(
+                        [str(root / "fixture.png")], root, on_status=on_status, cancel_check=lambda: False,
+                    )
                 return {"analyzed": 1}
             raise MemoryError()
         title = "simulated-full-drive" if condition == "disk" else "Local test"
         module._run_background(title, run, "", cancel_event=threading.Event())
 
+    def refresh():
+        entries, _ = module.activity_log.get_entries_since()
+        output.set_text(" ".join(e.message for e in entries))
+
+    output = module.ui.label()
+    module.ui.timer(0.1, refresh)
     module.ui.button("Test memory failure", on_click=lambda: simulate("memory"))
     module.ui.button("Test disk failure", on_click=lambda: simulate("disk"))
-    module.ui.button("Test shorter scan", on_click=lambda: simulate("partial"))
+    module.ui.button("Test failed scan", on_click=lambda: simulate("failed"))
+    module.ui.button("Test shorter scan", on_click=lambda: simulate("recovered"))
 
 report = module.svc.create_expense_report_group('Travel')
 image = (root / 'fixture.png').read_bytes()
@@ -146,12 +164,12 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.page.route("**/*", lambda route: route.continue_()
                         if route.request.url.startswith(self.base + "/") else route.abort())
 
-    def test_local_resource_error_and_partial_recovery_stay_visible(self):
+    def test_local_resource_errors_and_unrecoverable_scans_stay_visible(self):
         self.page.goto(self.base + "/test-local-limits")
         for button, cause, action in (
             ("Test memory failure", "enough memory for Qwen", "Close other memory-intensive apps"),
             ("Test disk failure", "disk or storage quota", "Free space"),
-            ("Test shorter scan", "sample.jpg", "Verify the payment fields and items"),
+            ("Test failed scan", "sample.jpg", "Check the original"),
         ):
             self.page.get_by_role("button", name=button).click()
             dialog = self.page.get_by_role("dialog")
@@ -162,6 +180,14 @@ class DocumentImportBrowserTests(unittest.TestCase):
             expect(dialog).to_be_visible()
             dialog.get_by_role("button", name="Close").click()
             expect(dialog).not_to_be_visible()
+
+    def test_local_recovery_is_in_activity_without_a_dialog(self):
+        self.page.goto(self.base + "/test-local-limits")
+        self.page.get_by_role("button", name="Test shorter scan").click()
+        expect(self.page.get_by_text("fixture.png · Page 1. Local retry completed", exact=False)).to_be_visible()
+        expect(self.page.get_by_text("skipped the item list", exact=False)).to_be_visible()
+        expect(self.page.get_by_text("Local test complete", exact=False)).to_be_visible()
+        expect(self.page.get_by_role("dialog")).to_have_count(0)
 
     def _drop_files(self, *names, selector=".page-container", content=None):
         transfer = self.page.evaluate_handle(

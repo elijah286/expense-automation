@@ -51,6 +51,13 @@ jobs:
         run: brew install create-dmg
       - name: Build app and disk image
         run: ./packaging/build_macos.sh
+      - name: Check local recovery and scan behavior with real Qwen
+        timeout-minutes: 20
+        env:
+          OPENAI_API_KEY: ""
+        run: |
+          .venv-build/bin/python -m unittest discover -s tests -p 'test_qwen_recovery.py'
+          .venv-build/bin/python tests/qwen_regression.py --install
       - name: Add stable download filename
         run: cp "dist/Expense.Automator.$(cat VERSION).dmg" "dist/Expense.Automator.dmg"
       - name: Upload macOS installers
@@ -74,11 +81,13 @@ jobs:
         run: choco install innosetup -y --no-progress
       - name: Build installer
         run: iscc packaging\ExpenseAutomator.iss
-      - name: Smoke-test installed Qwen on native Windows
-        timeout-minutes: 20
+      - name: Test installed Qwen and field recovery on native Windows
+        timeout-minutes: 35
         shell: pwsh
         run: |
           $python = ".\.venv-build\Scripts\python.exe"
+          & $python -m unittest discover -s tests -p "test_qwen_recovery.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python packaging\check_qwen_windows.py

@@ -976,13 +976,17 @@ def verify_scanned_receipt(
 def _read_pages(
     path: Path, picture: Path, reader: Callable[[Path, Callable[[], bool]], dict],
     cancel_check: Callable[[], bool], *, region: ReceiptRegion | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> list[dict]:
     pages = []
     for image in _images(path, region):
         if cancel_check():
             raise LocalScanCancelled()
         image.save(picture, quality=91)
-        pages.append(reader(picture, cancel_check))
+        page = reader(picture, cancel_check)
+        if on_status and (notice := page.get("_local_recovery")):
+            on_status(f"Local Qwen · {path.name} · Page {len(pages) + 1}. {notice}")
+        pages.append(page)
     return pages
 
 
@@ -1009,7 +1013,7 @@ def reread_receipt_for_matching(
     # A crop verifies a possible match. Itemization belongs to the saved full scan.
     reader = local_reader(app_dir, prompt=focus + RECEIPT_MATCH_PROMPT, schema=RECEIPT_MATCH_SCHEMA)
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
-        pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
+        pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region, on_status=on_status)
     result = _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
     result["notes"] = _scan_notes(result)
     return result
@@ -1076,7 +1080,7 @@ def analyze_receipts_locally(
                     on_status(f"Scanning on this device with Qwen: {path.name}")
                     if reader is None:
                         reader = local_reader(app_dir)
-                    pages = _read_pages(path, picture, reader, cancel_check)
+                    pages = _read_pages(path, picture, reader, cancel_check, on_status=on_status)
                 else:
                     on_status(f"Read the payment table directly from {path.name}.")
             except LocalScanCancelled:
@@ -1104,7 +1108,9 @@ def analyze_receipts_locally(
                     break
                 parsed.update(analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))
             if parsed.get("items_incomplete"):
-                on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(parsed.get('local_retry'))}")
+                # Keep usable scans in Activity and mark the document for review.
+                # Only failed scans should trigger the blocking local warning dialog.
+                on_status(f"REVIEW REQUIRED: {path.name}. {retry_notice(parsed.get('local_retry'))}")
             if cancel_check():
                 break
             parsed.update(source_file=source, analysis_source="local")
