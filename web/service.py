@@ -2314,8 +2314,8 @@ class ExpenseService:
         def _on_start(path: str) -> None:
             from receipt_orientation import photo_turns
 
-            self._scan_rotations[path] = photo_turns(Path(path))
             activity_log.set_receipt_scan_state(path, "scanning")
+            self._scan_rotations[path] = photo_turns(Path(path))
 
         def _on_scanned(parsed: dict[str, Any]) -> None:
             nonlocal completed, needs_review
@@ -2683,11 +2683,11 @@ class ExpenseService:
                 return True
             return state_changed
 
-    def remove_receipts(self, source_files: list[str]) -> int:
+    def remove_receipts(self, source_files: list[str], *, delete_files: bool = False) -> int:
         """Remove specified receipts from the documents view.
 
-        Files are kept on disk. Removing unavailable entries also clears any
-        saved links to their missing originals.
+        Keep files by default. Clear saved links to missing or deleted originals,
+        and leave entries whose files could not be deleted available for retry.
         """
         if not source_files:
             return 0
@@ -2696,18 +2696,47 @@ class ExpenseService:
             state = load_receipt_state(self.app_dir)
             registered = _receipt_state_paths(state, "receipt_paths")
             known = set(registered) | {str(a.get("source_file") or "").strip() for a in analyses}
-            requested = {receipt_path_key(path) for path in source_files if path.strip()}
-            paths_to_remove = {p for p in known if p and receipt_path_key(p) in requested}
+            inactive = inactive_receipt_filter(self.app_dir) if delete_files else None
+            if inactive is not None:
+                active = self._receipt_library(inactive, state=state, analyses=analyses)
+                source_files = [path for path in dict.fromkeys(source_files) if path in active]
+            path_keys = {path: receipt_path_key(path) for path in source_files if path.strip()}
+            removed_keys = set(path_keys.values())
+            paths_to_remove = {p for p in known if p and receipt_path_key(p) in removed_keys}
             if not paths_to_remove:
                 return 0
 
-            removed_keys = {receipt_path_key(path) for path in paths_to_remove}
-            unavailable = {path for path in removed_keys if not _receipt_file_exists(path)}
+            deletion_errors: list[tuple[str, OSError]] = []
+            deleted_keys: set[str] = set()
+            if delete_files:
+                from receipt_matching import decode_receipt_path
+
+                known_keys = {path: receipt_path_key(path) for path in paths_to_remove}
+                for path, key in path_keys.items():
+                    try:
+                        Path(decode_receipt_path(path)).expanduser().unlink(missing_ok=True)
+                    except OSError as exc:
+                        deletion_errors.append((path, exc))
+                    else:
+                        deleted_keys.add(key)
+                removed_keys.difference_update(path_keys[path] for path, _ in deletion_errors)
+                paths_to_remove = {path for path in paths_to_remove if known_keys[path] in removed_keys}
+            if deletion_errors:
+                path, error = deletion_errors[0]
+                message = f"Could not delete {Path(path).name} ({error.strerror or error})."
+                if len(deletion_errors) > 1:
+                    message += f" {len(deletion_errors)} receipt files could not be deleted in total."
+                if not paths_to_remove:
+                    raise OSError(message) from error
+
+            unavailable = (deleted_keys & removed_keys) | {path for path in removed_keys if not _receipt_file_exists(path)}
             if unavailable:
-                inactive = inactive_receipt_filter(self.app_dir)
+                inactive = inactive or inactive_receipt_filter(self.app_dir)
 
                 def missing_removed(path: str) -> bool:
-                    return bool(path and receipt_path_key(path) in unavailable)
+                    return bool(path and (
+                        receipt_path_key(path) in unavailable or (delete_files and path in paths_to_remove)
+                    ))
 
                 matches = load_receipt_line_matches(
                     self.app_dir, inactive_receipt=lambda path: missing_removed(path) or inactive(path),
@@ -2727,7 +2756,7 @@ class ExpenseService:
                 if not isinstance(row, dict):
                     return True
                 path = str(row.get("source_file") or "").strip()
-                return not path or receipt_path_key(path) not in removed_keys
+                return not path or (path not in paths_to_remove and receipt_path_key(path) not in removed_keys)
             kept = [row for row in analyses if keep(row)]
             legacy = state.get("analyses")
             if isinstance(legacy, list):
@@ -2748,6 +2777,9 @@ class ExpenseService:
             atomic_write_json(self.app_dir / "state.json", state, indent=2, ensure_ascii=False)
             if len(kept) < len(analyses):
                 save_analyses_snapshot(self.app_dir, kept)
+
+            if deletion_errors:
+                raise OSError(message) from error
 
         return len(paths_to_remove)
 

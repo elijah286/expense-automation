@@ -786,6 +786,41 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.assertIn("No new receipts were linked. Kept 1 existing receipt link.", outcome["notice"])
             self.assertEqual(load_receipt_line_matches(root)["line-1"], matched)
 
+    def test_delete_receipt_files_clears_links_and_keeps_failed_deletions_for_retry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            deleted = {**RECEIPT, "source_file": service.import_uploaded_content("delete.pdf", b"receipt")}
+            blocked = _available_receipt(root, "blocked.pdf")
+            unregistered = _available_receipt(root, "elsewhere.pdf")
+            save_analyses_snapshot(root, [deleted, blocked])
+            save_receipt_line_matches(root, {
+                "line-1": {"best_receipt": deleted["source_file"], "confidence": 1.0},
+                "line-2": {"best_receipt": blocked["source_file"], "confidence": 1.0},
+            })
+            save_approved_matches(root, {"line-1": {"source_file": deleted["source_file"], "approved": True}})
+            paths = [receipt["source_file"] for receipt in (deleted, blocked, unregistered)]
+            unlink = Path.unlink
+
+            def unlink_receipt(path, **kwargs):
+                if path == Path(blocked["source_file"]):
+                    raise PermissionError("Read-only receipt file")
+                return unlink(path, **kwargs)
+
+            with patch.object(Path, "unlink", unlink_receipt), self.assertRaisesRegex(OSError, "Could not delete blocked.pdf"):
+                service.remove_receipts(paths, delete_files=True)
+
+            self.assertFalse(Path(deleted["source_file"]).exists())
+            self.assertTrue(Path(blocked["source_file"]).is_file())
+            self.assertTrue(Path(unregistered["source_file"]).is_file())
+            self.assertEqual([doc.source_file for doc in service.get_receipts()], [blocked["source_file"]])
+            self.assertEqual(load_approved_matches(root), {})
+            matches = load_receipt_line_matches(root)
+            self.assertIsNone(matches["line-1"]["best_receipt"])
+            self.assertEqual(matches["line-2"]["best_receipt"], blocked["source_file"])
+            self.assertEqual(service.remove_receipts(paths, delete_files=True), 1)
+            self.assertFalse(Path(blocked["source_file"]).exists())
+
     def test_missing_originals_are_reported_without_blocking_available_matches(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

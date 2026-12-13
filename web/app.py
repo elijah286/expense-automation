@@ -4146,49 +4146,50 @@ async def page_documents(request: Request):
             state["selected"] = set()
             _sync_doc_selection()
 
-        async def _remove_documents(paths: list[str]) -> int | None:
-            async with _documents_mutation_lock:
-                try:
-                    return await run.io_bound(svc.remove_receipts, paths)
-                except (OSError, ValueError) as exc:
-                    ui.notify(f"Could not remove receipts: {exc}", type="negative")
-                    return None
-
-        def _confirm_remove_selected():
-            paths = list(state["selected"])
+        async def _confirm_remove_documents(paths: list[str]) -> None:
             n = len(paths)
             if not n:
                 return
-            with ui.dialog() as dlg, ui.card().style(
-                "min-width:400px;border-radius:16px;padding:28px"
+            has_files = any(path in receipt_snapshot and receipt_snapshot[path].available for path in paths)
+            with ui.dialog().props('aria-label="Remove Documents"') as dlg, ui.card().classes(
+                "w-full max-w-lg gap-4 rounded-xl p-6"
             ):
-                ui.label("Remove Documents").classes(
-                    "text-lg font-bold text-slate-800 mb-2"
-                )
-                ui.label(
-                    f"Remove {n} receipt{'s' if n != 1 else ''} from the documents list? "
-                    "Files will remain on disk."
-                ).classes("text-sm text-slate-600 mb-6")
-                with ui.row().classes("items-center justify-end gap-3"):
-                    ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-
-                    async def _do_remove():
-                        removed = await _remove_documents(paths)
-                        if removed is None:
-                            return
-                        state["selected"].difference_update(paths)
-                        dlg.close()
-                        ui.notify(
-                            f"Removed {removed} receipt{'s' if removed != 1 else ''}" if removed else
-                            "The selected receipts were already removed.",
-                            type="positive" if removed else "info",
-                        )
-                        await _refresh_documents()
-
+                ui.label("Remove Documents").classes("text-lg font-bold")
+                ui.label(f"Remove {n} receipt{'s' if n != 1 else ''} from the documents list?").classes("text-sm")
+                if has_files:
+                    ui.label("Choose whether to keep the files on disk or permanently delete them.").classes("text-sm")
+                with ui.row().classes("w-full items-center justify-end gap-2"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat no-caps autofocus")
                     ui.button(
-                        f"Remove {n}", icon="delete_outline", on_click=_do_remove,
-                    ).props("color=negative no-caps unelevated").classes("action-btn")
-            dlg.open()
+                        "Remove and keep files" if has_files else f"Remove {n}",
+                        on_click=lambda: dlg.submit(False),
+                    ).props("outline no-caps")
+                    if has_files:
+                        ui.button("Remove and delete files", on_click=lambda: dlg.submit(True)).props(
+                            "color=negative no-caps unelevated"
+                        )
+            try:
+                delete_files = await dlg
+            finally:
+                dlg.delete()
+            if delete_files is None:
+                return
+            try:
+                async with _documents_mutation_lock:
+                    removed = await run.io_bound(svc.remove_receipts, paths, delete_files=delete_files)
+            except (OSError, ValueError) as exc:
+                ui.notify(f"Could not remove all selected receipts. {exc}", type="negative")
+            else:
+                state["selected"].difference_update(paths)
+                ui.notify(
+                    f"Removed {removed} receipt{'s' if removed != 1 else ''}" if removed else
+                    "The selected receipts were already removed.",
+                    type="positive" if removed else "info",
+                )
+            await _refresh_documents()
+
+        async def _confirm_remove_selected():
+            await _confirm_remove_documents(list(state["selected"]))
 
         async def _start_rescan(
             paths: list[str], action: str, *, details: str = "", clear_selection: bool = False,
@@ -4320,15 +4321,7 @@ async def page_documents(request: Request):
 
         def _make_remove_single(path):
             async def _do():
-                removed = await _remove_documents([path])
-                if removed is None:
-                    return
-                state["selected"].discard(path)
-                ui.notify(
-                    "Removed receipt" if removed else "This receipt was already removed.",
-                    type="positive" if removed else "info",
-                )
-                await _refresh_documents()
+                await _confirm_remove_documents([path])
             return _do
 
         def _make_rescan_single(path):
@@ -5180,7 +5173,7 @@ def _receipt_row(
             "click", on_row_click, ["shiftKey"], js_handler=_SCANNED_TEXT_CLICK if r.vendor_english else None,
         )
         ui.button(icon="close", on_click=on_remove).props(
-            "flat dense round size=sm"
+            'flat dense round size=sm aria-label="Remove receipt"'
         ).classes("remove-doc").style("min-width:0;padding:2px")
 
     return row_el, checkbox

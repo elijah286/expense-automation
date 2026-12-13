@@ -80,7 +80,6 @@ def document_turns(image: Image.Image) -> int:
 
     scores = np.zeros(4)
     with _LOCK:  # OpenCV's setInput and forward share mutable network state.
-        net = _network()
         for index, scale in enumerate((0.44, 0.60, 0.875, 0.20, 0.24, 0.30)):
             if index == 3:
                 if scores.max() > .58 * scores.sum() or not scores.sum():
@@ -93,6 +92,7 @@ def document_turns(image: Image.Image) -> int:
             rgb = np.asarray(tile.convert("RGB"), dtype=np.float32) / 255
             if rgb.std(axis=(0, 1)).max() < .025:
                 continue
+            net = _network()
             pixels = ((rgb - [.485, .456, .406]) / [.229, .224, .225]).astype("float32")
             # The classifier predicts the printed orientation, not the correction.
             # Inverse-map a second, inverted view to damp 0/180 degree bias.

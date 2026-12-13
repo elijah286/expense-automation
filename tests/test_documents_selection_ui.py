@@ -801,7 +801,9 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             toolbar = page.get_by_role("group", name="Document selection")
             expect(toolbar.get_by_role("button", name="Rescan selected")).to_be_disabled()
             toolbar.get_by_role("button", name="Remove selected").click()
-            page.get_by_role("dialog").get_by_role("button", name="Remove 2", exact=True).click()
+            dialog = page.get_by_role("dialog", name="Remove Documents")
+            expect(dialog.get_by_role("button", name="Remove and delete files")).to_have_count(0)
+            dialog.get_by_role("button", name="Remove 2", exact=True).click()
             expect(page.get_by_text("No unavailable receipts", exact=True)).to_be_visible()
             page.reload()
             expect(page.get_by_text("No unavailable receipts", exact=True)).to_be_visible()
@@ -1178,6 +1180,38 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             for row in selected:
                 expect(row.get_by_role("img", name="Not scanned", exact=True)).to_be_visible()
             expect(other.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+
+    def test_removal_prompts_to_keep_or_delete_receipt_files(self):
+        with self._documents_page(count=3) as page:
+            rows = page.locator(".receipt-card")
+            previews = rows.locator("img[data-receipt-preview]")
+            expect(previews).to_have_count(3)
+            files = []
+            for preview in previews.all():
+                url = preview.get_attribute("data-receipt-preview")
+                files.append(Path(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["path"][0]))
+
+            dialog = page.get_by_role("dialog", name="Remove Documents")
+            rows.first.get_by_role("button", name="Remove receipt").click()
+            expect(dialog).to_contain_text("Remove 1 receipt")
+            dialog.get_by_role("button", name="Cancel").click()
+            expect(dialog).to_be_hidden()
+            expect(rows).to_have_count(3)
+            self.assertTrue(all(path.is_file() for path in files))
+
+            rows.first.locator(".receipt-thumbnail").click(button="right")
+            page.locator(".q-menu").get_by_text("Remove", exact=True).click()
+            dialog.get_by_role("button", name="Remove and keep files").click()
+            expect(rows).to_have_count(2)
+            self.assertTrue(files[0].is_file())
+
+            page.get_by_role("checkbox", name="Select all receipts").click()
+            page.get_by_role("button", name="Remove selected").click()
+            expect(dialog).to_contain_text("Remove 2 receipts")
+            dialog.get_by_role("button", name="Remove and delete files").click()
+            expect(rows).to_have_count(0)
+            self.assertTrue(files[0].is_file())
+            self.assertFalse(any(path.exists() for path in files[1:]))
 
     def test_bulk_rescan_banner_reports_progress_and_returns_to_the_scoped_page(self):
         with self._documents_page(count=2, scan_mode="openai") as page:
