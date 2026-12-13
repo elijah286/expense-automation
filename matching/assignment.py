@@ -49,7 +49,7 @@ def _solve(weights: list[list[int]], blocked: tuple[int, int] | None = None) -> 
 
 
 def assign_payments(scores: Scores) -> dict[int, Payment]:
-    """Solve each connected component. Require a five-point margin over the best alternative."""
+    """Require a five-point margin when different transactions compete for a payment."""
     bidders = defaultdict(set)
     for line, options in scores.items():
         for payment in options:
@@ -67,6 +67,15 @@ def assign_payments(scores: Scores) -> dict[int, Payment]:
                 queue.extend(additions)
                 group.update(additions)
         remaining -= group
+        # Options exclusive to one card line are interchangeable for the rest
+        # of the batch. Keep its strongest one so another photo of the same
+        # purchase cannot erase the margin. Break exact ties by stable file ID.
+        for line in group:
+            options = scores[line]
+            exclusive = [p for p in options if len(bidders[p]) == 1]
+            if len(exclusive) > 1:
+                best = min(exclusive, key=lambda p: (-options[p][0], not options[p][1], p))
+                payments.difference_update(p for p in exclusive if p != best)
         # Bound worst-case work for pathological batches of repeated identical charges.
         if len(group) > 40 or len(payments) > 100:
             continue

@@ -64,13 +64,29 @@ class MerchantEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(result["receipt_id"], "receipt-1")
 
-    def test_tied_receipts_and_tied_transactions_stay_unlinked(self):
+    def test_one_charge_picks_one_original_independent_of_file_order(self):
         options = [self.receipt, {**self.receipt, "receipt_id": "receipt-2"}]
         for options_in_order in (options, list(reversed(options))):
             result, = match_transactions_to_receipts([self.transaction], options_in_order)
-            self.assertIsNone(result["receipt_id"])
+            self.assertEqual(result["receipt_id"], "receipt-1")
+            self.assertEqual(result["confidence"], 1.0)
+            self.assertEqual(result["confidence_level"], "high")
+
+    def test_small_score_lead_beats_file_order_without_removing_review_flags(self):
+        # A billing variant with an inferred currency scores 82 vs 84 with a stated currency.
+        line = {**self.transaction, "merchant_name": "TST *River Cafe Midtown"}
+        weaker = {**self.receipt, "receipt_id": "a", "currency_inferred": True}
+        stronger = {**self.receipt, "receipt_id": "z"}
+        for options in ([weaker, stronger], [stronger, weaker]):
+            result, = match_transactions_to_receipts([line], options)
+            self.assertEqual(result["receipt_id"], "z")
+            self.assertEqual(result["confidence"], 0.84)
+            self.assertEqual(result["confidence_level"], "medium")
+
+    def test_tied_transactions_stay_unlinked_even_with_multiple_photos(self):
         lines = [self.transaction, {**self.transaction, "line_id": "line-2"}]
-        self.assertTrue(all(not row["receipt_id"] for row in match_transactions_to_receipts(lines, [self.receipt])))
+        for options in ([self.receipt], [self.receipt, {**self.receipt, "receipt_id": "receipt-2"}]):
+            self.assertTrue(all(not row["receipt_id"] for row in match_transactions_to_receipts(lines, options)))
 
     def test_only_distinct_settled_payments_can_share_the_same_receipt(self):
         lines = [

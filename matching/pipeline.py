@@ -553,7 +553,7 @@ def match_transactions_to_receipts(
     """
     Deterministic first-pass matcher:
     Require a stated amount, compatible currency, agreeing merchant, and nearby date.
-    Leave competing candidates unlinked rather than breaking ties by input order.
+    Pick one eligible original per charge while protecting competing card lines.
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
     candidates: Scores = {}
@@ -622,6 +622,7 @@ def match_transactions_to_receipts(
 
     groups = _possible_split_groups(transactions, receipts, merchant_aliases, reservations, date_window_days)
     assigned = assign_payments(candidates)
+    bidders = Counter(p for options in candidates.values() for p in options)
     equal_payments = {r.get("source_file") or r.get("receipt_id") for r in receipts if r.get("equal_payment_hint")}
     ambiguous = candidates.keys() - assigned.keys()
 
@@ -643,7 +644,7 @@ def match_transactions_to_receipts(
                         "Two equal payments reconcile to this total. Verify both charges manually."
                         if equal_payments.intersection(groups.get(ti, ())) else
                         "Two card lines add up to this receipt’s base and tip. Verify separate payments." if ti in groups else
-                        "Competing receipts or transactions have comparable evidence; choose a receipt manually."
+                        "Other transactions could use the same payment. Check the original before linking."
                         if ti in ambiguous else
                         "The available evidence did not support a unique match."
                         if review_paths[ti] else
@@ -657,7 +658,8 @@ def match_transactions_to_receipts(
         r_key, payment = assigned[ti]
         score, exact_merchant = candidates[ti][assigned[ti]]
         joint = any(
-            other != assigned[ti] and value[0] >= score - 0.05 for other, value in candidates[ti].items()
+            other != assigned[ti] and bidders[other] > 1 and value[0] >= score - 0.05
+            for other, value in candidates[ti].items()
         ) or any(
             other != ti and options.get(assigned[ti], (0, False))[0] >= score - 0.05
             for other, options in candidates.items()

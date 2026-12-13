@@ -134,6 +134,13 @@ if sys.argv[10] == "translated":
         purchase_fact_translations={"緑茶 2杯": "2 cups of green tea"},
     )
 save_analyses_snapshot(root, analyses)
+if sys.argv[6] == "suggested":
+    paths = [a["source_file"] for a in analyses]
+    save_expense_lines_cache(root, [{"line_id": "suggested", "merchant_name": "Cafe card charge"}])
+    save_receipt_line_matches(root, {"suggested": {
+        "decision": "review", "review_receipts": paths,
+        "suggestion_scores": {path: 80 - i for i, path in enumerate(paths)},
+    }})
 if sys.argv[6] == "linked":
     module.svc.save_settings(generate_rich_descriptions=True)
     save_expense_lines_cache(root, [
@@ -191,7 +198,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
-        include_translations=False, partial_date=False,
+        include_translations=False, partial_date=False, include_suggestions=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -203,7 +210,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                     [
                         sys.executable, "-c", _SERVER, temp, str(port), str(count), scan_mode or "select",
                         "missing" if missing_originals else "available",
-                        "linked" if include_linked else "unlinked",
+                        "suggested" if include_suggestions else "linked" if include_linked else "unlinked",
                         "mixed" if include_unscanned else "scanned",
                         str(first_receipt_rotation),
                         "hold-matching" if hold_matching else "match",
@@ -742,6 +749,27 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(target).to_be_in_viewport()
             expect(table).to_be_focused()
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
+
+    def test_matching_previews_each_suggested_photo_and_pdf_inline(self):
+        with self._documents_page(count=4, include_suggestions=True, first_receipt_rotation=1) as page:
+            page.goto("/matching?line=suggested")
+            rail = self._assert_full_width_detail_rail(page)
+            expect(rail.get_by_text("Suggested receipts", exact=True)).to_be_visible()
+            previews = rail.locator(".match-receipt-preview")
+            expect(previews).to_have_count(4)
+            for i, width in enumerate((2400, 1200, 20, 20)):
+                frame = previews.nth(i)
+                frame.scroll_into_view_if_needed()
+                image = frame.locator("img")
+                expect(image).to_be_visible()
+                expect(image).to_have_js_property("naturalWidth", width)
+                self.assertIn(f"receipt-{i:03d}", image.get_attribute("src"))
+                if i == 0:
+                    expect(image).to_have_attribute("style", re.compile("rotate\\(90deg\\)"))
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            previews.nth(1).get_by_role("button", name="Open full receipt viewer").click()
+            expect(page.get_by_role("dialog")).to_be_visible()
+            expect(page.get_by_role("dialog").get_by_text("Cafe 001", exact=True)).to_be_visible()
 
     def test_matching_uses_a_header_toolbar_and_keeps_the_rail_for_previews(self):
         with self._documents_page(count=3, include_linked=True) as page:

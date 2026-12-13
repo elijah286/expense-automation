@@ -5481,12 +5481,32 @@ window.eaInstallReceiptPreview = function({currentTarget: ctr, target: img}, rot
 """
 
 
-def _render_card_preview(url: str, rotation: int) -> ui.html:
+def _render_card_preview(url: str, rotation: int, *, lazy: bool = False) -> ui.html:
+    loading = "lazy" if lazy else "eager"
     return ui.html(
-        f'<img class="pz-img" src="{escape(url)}" alt="Receipt preview" draggable="false">'
+        f'<img class="pz-img" src="{escape(url)}" loading="{loading}" alt="Receipt preview" draggable="false">'
     ).classes("receipt-preview-viewport").on(
         "load.capture", js_handler=f"(event) => window.eaInstallReceiptPreview(event, {rotation})",
     )
+
+
+def _render_match_preview(doc: ReceiptDoc, *, lazy: bool = False) -> None:
+    """Show linked and suggested originals in the same inline viewer."""
+    path = Path(doc.source_file).expanduser()
+    if not path.is_file() or not (doc.is_image or path.suffix.lower() == ".pdf"):
+        ui.label(f"Preview unavailable for {doc.filename}").classes("text-sm text-slate-500")
+        return
+    url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
+    rotation = doc.rotation * 90 if doc.is_image else 0
+
+    def expand():
+        _open_receipt_viewer(doc)
+
+    with ui.element("div").classes("receipt-preview-frame match-receipt-preview mt-2"):
+        _render_card_preview(url, rotation, lazy=lazy).on("click", expand)
+        ui.button(icon="open_in_full", color=None, on_click=expand).props(
+            'round dense size=sm aria-label="Open full receipt viewer" title="Open full receipt viewer"'
+        ).classes("absolute bottom-2 right-2 bg-white text-slate-600")
 
 
 def _render_document_preview(doc: ReceiptDoc) -> None:
@@ -7107,34 +7127,7 @@ def page_matching(request: Request):
                                 if r.date:
                                     ui.label(f"· {r.date}").classes("text-xs text-slate-400")
 
-                        if r.is_image and Path(r.source_file).is_file():
-                            with ui.element("div").classes(
-                                "receipt-preview-frame match-receipt-preview"
-                            ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
-                                _render_card_preview(_img_url(r.source_file), r.rotation * 90)
-                                ui.html(
-                                    f'<div style="position:absolute;bottom:8px;right:8px;z-index:10;'
-                                    f'background:rgba(255,255,255,0.9);border-radius:50%;width:28px;height:28px;'
-                                    f'display:flex;align-items:center;justify-content:center;'
-                                    f'box-shadow:0 1px 3px rgba(0,0,0,0.15);pointer-events:none;">'
-                                    f'<span class="material-icons" style="font-size:16px;color:#475569;">open_in_full</span>'
-                                    f'</div>'
-                                )
-                        elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
-                            with ui.element("div").classes(
-                                "receipt-preview-frame match-receipt-preview cursor-pointer"
-                            ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
-                                ui.image(_pdf_thumb_url(r.source_file)).style(
-                                    "width:100%;height:100%;object-fit:contain;"
-                                )
-                        else:
-                            with ui.element("div").style(
-                                "height:120px;background:var(--bg-surface);border-radius:8px;"
-                                "border:1px solid var(--border-default);display:flex;align-items:center;"
-                                "justify-content:center;gap:8px;cursor:pointer;"
-                            ).on("click", lambda _, d=r: _open_receipt_viewer(d)):
-                                ui.icon("picture_as_pdf").classes("text-2xl text-slate-400")
-                                ui.label(r.filename).classes("text-sm text-slate-500")
+                        _render_match_preview(r)
                     else:
                         if t.receipt_missing:
                             with ui.element("div").style(
@@ -7157,14 +7150,12 @@ def page_matching(request: Request):
                             ui.label("Compare the originals, then use Choose receipt to link one.").classes(
                                 "text-xs text-slate-500 mb-2"
                             )
-                            for suggested in item.alternatives[:3]:
+                            for index, suggested in enumerate(item.alternatives):
                                 with ui.element("div").classes("w-full rounded-lg border p-3 mb-2"):
                                     with ui.row().classes("items-center w-full gap-2"):
                                         score = t.suggestion_scores.get(suggested.source_file)
                                         if score is not None:
                                             ui.label(f"{score}/100").classes("text-sm font-semibold text-blue-600")
-                                        ui.button("Preview", icon="visibility", on_click=lambda _, doc=suggested:
-                                                  _open_receipt_viewer(doc)).props("flat no-caps size=sm")
                                     _scanned_text(suggested.vendor or suggested.filename, suggested.vendor_english,
                                                   "text-sm font-semibold")
                                     ui.label(" · ".join(filter(None, (suggested.display_total, suggested.date)))).classes(
@@ -7172,6 +7163,7 @@ def page_matching(request: Request):
                                     )
                                     if hint := t.suggestion_reasons.get(suggested.source_file):
                                         ui.label(hint).classes("text-xs mt-1")
+                                    _render_match_preview(suggested, lazy=index > 0)
                         else:
                             with ui.element("div").style(
                                 "height:100px;background:#fef2f2;border-radius:8px;"

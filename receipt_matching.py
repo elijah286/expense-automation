@@ -132,6 +132,8 @@ class _Candidate:
     printed_header: str = ""
     seller_similarity: float = 0.0
     place_agrees: bool = False
+    blocked_reason: str = ""
+    location_tiebreak: bool = False
 
     @property
     def can_link(self) -> bool:
@@ -358,7 +360,7 @@ def _rank_shortlist(candidates: list[_Candidate], *, local: bool) -> list[_Candi
     if not local:
         return sorted(candidates, key=lambda c: (
             c.rank, c.evidence.photo_days_after if c.evidence.photo_days_after is not None else MAX_PHOTO_DAYS_AFTER + 1,
-            not c.place_agrees,
+            not c.place_agrees, c.path if c.can_link else "",
         ))
     # Fuzzy evidence only orders candidates that have not already passed the strict gate.
     return sorted(candidates, key=lambda c: (c.rank, c.path) if c.can_link else (
@@ -567,7 +569,7 @@ def _linked_result(
 
 def _scored_match_result(
     decision: object, candidates: dict[str, _Candidate], provider: str, *,
-    link_blocker: str, location_tiebreak: bool = False,
+    link_blocker: str,
 ) -> dict[str, Any]:
     if not isinstance(decision, dict) or decision.get("decision") not in ("match", "review", "no_match"):
         raise RuntimeError(f"{provider} did not return a valid receipt match decision.")
@@ -578,7 +580,8 @@ def _scored_match_result(
     ):
         raise RuntimeError(f"{provider} did not return a valid score for every shortlisted receipt.")
 
-    ranked = sorted(candidates, key=scores.__getitem__, reverse=True)
+    # Prefer an available original on a tie, then preserve the stable shortlist order.
+    ranked = sorted(candidates, key=lambda cid: (-scores[cid], bool(candidates[cid].blocked_reason)))
     winner = ranked[0]
     selected = candidates[winner]
     best = next(iter(candidates.values()))
@@ -588,15 +591,18 @@ def _scored_match_result(
         result = _no_link(f"{provider} found no convincing match.")
     elif decision["decision"] == "review":
         result = _no_link(f"{provider} could not confirm a receipt.", review=True)
-    elif scores[winner] < REVIEW_CONFIDENCE_THRESHOLD * 100 or (
-        len(ranked) > 1 and scores[ranked[1]] == scores[winner]
+    elif scores[winner] < REVIEW_CONFIDENCE_THRESHOLD * 100 or any(
+        scores[cid] == scores[winner] and not candidates[cid].can_link for cid in ranked[1:]
     ):
         result = _no_link(f"{provider}'s scores did not identify one strong candidate.", review=True)
-    elif not selected.can_link or selected.rank != best.rank or (location_tiebreak and selected is not best):
+    elif selected.blocked_reason:
+        result = _no_link(selected.blocked_reason, review=True)
+    elif not selected.can_link or selected.rank != best.rank:
         result = _no_link(f"{provider}'s choice was not supported by the strongest local evidence.", review=True)
     else:
         return _linked_result(
-            selected, scores[winner], decision.get("translated_merchant_name"), location_tiebreak=location_tiebreak,
+            selected, scores[winner], decision.get("translated_merchant_name"),
+            location_tiebreak=selected.location_tiebreak,
         )
     result["review_receipts"] = [candidates[cid].path for cid in ranked]
     result["review_receipt_scores"] = {candidates[cid].path: scores[cid] for cid in ranked}
@@ -671,7 +677,6 @@ def match_one_expense_line_to_receipts(
     best = shortlist[0]
     if not link_blocker and not best.can_link:
         link_blocker = _unverified_reason(best, check_original=ai.mode == "local")
-    location_tiebreak = False
     tied = [
         c for c in shortlist if c.can_link and c.evidence.date_gap == best.evidence.date_gap
         and abs((best.evidence.amount_delta or 0) - (c.evidence.amount_delta or 0)) <= 0.05
@@ -701,46 +706,50 @@ def match_one_expense_line_to_receipts(
                 log(f"REVIEW REQUIRED: Could not read photo location in {path.name} ({type(exc).__name__}).")
         return 0
 
-    if not link_blocker and len(tied) > 1:
-        link_blocker = "Multiple receipts have comparable evidence; choose a receipt manually."
-        if ai.mode == "local" and len(tied) <= _MAX_CANDIDATES:
-            locations = sorted(((location_score(line, c), c) for c in tied), key=lambda item: item[0], reverse=True)
-            if locations[0][0] > locations[1][0]:
-                best = locations[0][1]
-                location_tiebreak = True
-                link_blocker = ""
-    for other in transactions or []:
-        if link_blocker:
-            break
-        if str(other.get("line_id") or "").strip() == lid or not amounts_indistinguishable(line, other):
-            continue
-        evidence = receipt_match_evidence(other, best.analysis, merchant_aliases)
-        if evidence.receipt_payment and evidence.receipt_payment != best.evidence.receipt_payment:
-            continue
-        if (
-            best.printed_header
-            and charge_printed_in_receipt(other, best.printed_header)
-            and merchant_in_receipt_header(
-                other, best.analysis, best.printed_header,
-                check_cached_spelling=_seller_similarity(other, best.analysis, evidence) >= _MIN_MERCHANT_SIMILARITY,
-            )
-        ):
-            evidence = replace(evidence, merchant_matches=True, merchant_variant=True)
-        rank = _Candidate(best.path, best.analysis, evidence).rank
-        if rank == best.rank and location_score(line, best) > location_score(other, best):
-            location_tiebreak = True
-            continue
-        if rank <= best.rank:
-            link_blocker = "Another transaction is at least as plausible for this receipt."
-            break
+    if not link_blocker and ai.mode == "local" and 1 < len(tied) <= _MAX_CANDIDATES:
+        locations = sorted(((location_score(line, c), c) for c in tied), key=lambda item: item[0], reverse=True)
+        if locations[0][0] > locations[1][0]:
+            preferred = locations[0][1]
+            best = replace(preferred, location_tiebreak=True)
+            shortlist = [best, *(c for c in shortlist if c is not preferred)]
 
-    if location_tiebreak:
-        shortlist = [best, *(candidate for candidate in shortlist if candidate is not best)]
-    candidates = {f"r{i}": candidate for i, candidate in enumerate(shortlist[:_MAX_CANDIDATES], start=1)}
+    def check_competition(candidate: _Candidate) -> _Candidate:
+        # The model can prefer any equally supported original. Check the
+        # payment against other transactions for each potential winner.
+        if link_blocker or candidate.rank != best.rank:
+            return candidate
+        if best.location_tiebreak and candidate is not best:
+            return replace(candidate, blocked_reason="The merchant location supports a different receipt.")
+        for other in transactions or []:
+            if str(other.get("line_id") or "").strip() == lid or not amounts_indistinguishable(line, other):
+                continue
+            evidence = receipt_match_evidence(other, candidate.analysis, merchant_aliases)
+            if evidence.receipt_payment and evidence.receipt_payment != candidate.evidence.receipt_payment:
+                continue
+            if (
+                candidate.printed_header
+                and charge_printed_in_receipt(other, candidate.printed_header)
+                and merchant_in_receipt_header(
+                    other, candidate.analysis, candidate.printed_header,
+                    check_cached_spelling=_seller_similarity(other, candidate.analysis, evidence) >= _MIN_MERCHANT_SIMILARITY,
+                )
+            ):
+                evidence = replace(evidence, merchant_matches=True, merchant_variant=True)
+            rank = _Candidate(candidate.path, candidate.analysis, evidence).rank
+            if rank == candidate.rank and location_score(line, candidate) > location_score(other, candidate):
+                candidate = replace(candidate, location_tiebreak=True)
+                continue
+            if rank <= candidate.rank:
+                return replace(candidate, blocked_reason="Another transaction is at least as plausible for this receipt.")
+        return candidate
+
+    candidates = {
+        f"r{i}": check_competition(c) for i, c in enumerate(shortlist[:_MAX_CANDIDATES], start=1)
+    }
     details = {
         "transaction": {key: line.get(key) for key in ("merchant_name", "transaction_date", "amount", "currency")},
         "receipts": {
-            key: _candidate_details(c, can_attach=not link_blocker and (not location_tiebreak or c is best))
+            key: _candidate_details(c, can_attach=not link_blocker and not c.blocked_reason and c.rank == best.rank)
             for key, c in candidates.items()
         },
     }
@@ -765,7 +774,8 @@ def match_one_expense_line_to_receipts(
         "Give every candidate an integer plausibility score from 0 to 100 in candidate_scores, including "
         "review_only candidates. Score 0 for no credible connection; reduce scores for unclear or conflicting evidence. "
         "Spelling or billing-name differences can inform the review score, but never waive a link check. "
-        "Return match only when the uniquely highest score is at least 70 and that candidate is not review_only. "
+        "Return match when the strongest candidate scores at least 70 and is not review_only. "
+        "Multiple qualifying originals can document the same charge. Equal scores for them are fine. "
         "Return review when an attachment is uncertain or blocked, and no_match when no receipt fits. "
         "Translate a matched merchant name to English only when helpful; otherwise set translated_merchant_name=null."
     )
@@ -807,9 +817,7 @@ def match_one_expense_line_to_receipts(
     prompt += "\n\n" + json.dumps(details, ensure_ascii=False)
 
     def finish(decision: object, provider: str) -> dict[str, Any]:
-        result = _scored_match_result(
-            decision, candidates, provider, link_blocker=link_blocker, location_tiebreak=location_tiebreak,
-        )
+        result = _scored_match_result(decision, candidates, provider, link_blocker=link_blocker)
         if not names_only or not isinstance(decision, dict) or decision.get("decision") != "match":
             return result
         scores = decision["candidate_scores"]

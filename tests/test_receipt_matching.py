@@ -109,7 +109,7 @@ class ReceiptMatchingTests(unittest.TestCase):
         self.assertFalse(request["store"])
         self.assertEqual(fmt["schema"]["properties"]["candidate_scores"]["required"], ["r1"])
 
-    def test_openai_scores_conflicts_and_ties_but_cannot_attach_them(self):
+    def test_openai_scores_conflicts_and_competing_charges_but_cannot_attach_them(self):
         self._respond("match", "r1")
         for label, analyses, transactions in (
             ("wrong merchant", [{**RECEIPT, "vendor": "Oak Cafe"}], None),
@@ -117,7 +117,6 @@ class ReceiptMatchingTests(unittest.TestCase):
             ("unknown date", [{**RECEIPT, "receipt_date": None}], None),
             ("only amount corroborates", [{**RECEIPT, "vendor": "", "receipt_date": None}], None),
             ("guessed FX", [{**RECEIPT, "currency": "EUR", "estimated_usd_total": 18.50}], None),
-            ("two receipts", [RECEIPT, {**RECEIPT, "source_file": "/sample/copy.pdf"}], None),
             ("two transactions", [RECEIPT], [LINE, {**LINE, "line_id": "line-2"}]),
         ):
             with self.subTest(case=label):
@@ -130,6 +129,32 @@ class ReceiptMatchingTests(unittest.TestCase):
                 self.assertEqual(result["decision"], "review")
                 self.assertEqual(result["confidence"], 0.0)
                 self.assertEqual(result["review_receipt_scores"][RECEIPT["source_file"]], 94)
+
+    def test_both_models_pick_the_strongest_eligible_original_and_break_ties_consistently(self):
+        copy = {**RECEIPT, "source_file": "/sample/copy.pdf"}
+        for scans in ([RECEIPT, copy], [copy, RECEIPT]):
+            for scores, expected in (({"r2": 97, "r1": 95}, RECEIPT), ({"r2": 95, "r1": 95}, copy)):
+                with self.subTest(scores=scores, order=scans[0]["source_file"]), patch("local_qwen.local_reader") as local:
+                    self._respond("match", scores=scores)
+                    self._respond_locally(local, scores=scores)
+                    for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+                        result = match_one_expense_line_to_receipts(
+                            ai=ai, line=LINE, analyses=scans, app_dir=Path("/synthetic"),
+                        )
+                        self.assertEqual(result["best_receipt"], expected["source_file"])
+
+    def test_model_cannot_select_a_second_original_claimed_by_another_charge(self):
+        other = {**LINE, "transaction_date": "2026-03-20", "line_id": "second"}
+        later = {**RECEIPT, "source_file": "/sample/z.pdf", "receipt_date": "2026-03-20"}
+        self._respond("match", "r2")
+        result = self._match([RECEIPT, later], transactions=[LINE, other])
+        self.assertIsNone(result["best_receipt"])
+        self.assertIn("Another transaction", result["reason"])
+
+        self._respond("match", scores={"r1": 95, "r2": 95})
+        earlier = {**RECEIPT, "source_file": "/sample/a.pdf"}
+        result = self._match([earlier, later], transactions=[LINE, {**other, "transaction_date": "2026-03-10"}])
+        self.assertEqual(result["best_receipt"], later["source_file"])
 
     def test_openai_scores_are_saved_in_order_without_approving_a_match(self):
         cloud = ReceiptAIConfig("gpt-4.1-mini", "test-key")
@@ -638,7 +663,7 @@ class ReceiptMatchingTests(unittest.TestCase):
             cloud = match_one_expense_line_to_receipts(
                 ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"), line=line, analyses=candidates,
             )
-            self.assertIsNone(cloud["best_receipt"])
+            self.assertEqual(cloud["best_receipt"], candidates[0]["source_file"])
             self.responses.create.assert_called_once()
             self.assertNotIn("Riverton", self.responses.create.call_args.kwargs["input"])
 
@@ -893,7 +918,32 @@ class ReceiptMatchingTests(unittest.TestCase):
             self.assertFalse(archived.exists())
             self.assertFalse(load_receipt_line_matches(root)["new-id"]["best_receipt"])
 
-    def test_matching_counts_only_pixel_identical_copies_once(self):
+    def test_auto_match_and_rescan_replace_tied_pdf_suggestions_with_one_unapproved_link(self):
+        for ai in (ReceiptAIConfig("gpt-4.1-mini", "test-key"), LOCAL_AI):
+            with self.subTest(mode=ai.mode), tempfile.TemporaryDirectory() as temp, patch("local_qwen.local_reader") as local:
+                root = Path(temp)
+                service = ExpenseService(root)
+                scans = [_available_receipt(root, name) for name in ("invoice.pdf", "rental.pdf")]
+                paths = [doc["source_file"] for doc in scans]
+                save_expense_lines_cache(root, [{**LINE, "transaction_date": RECEIPT["receipt_date"]}])
+                for targeted in (False, True):
+                    save_analyses_snapshot(root, scans[::-1] if targeted else scans)
+                    save_receipt_line_matches(root, {"line-1": {
+                        "decision": "review", "review_receipts": paths, "suggestion_scores": dict.fromkeys(paths, 100),
+                    }})
+                    result = (service.rescan_lines_for_match(["line-1"], ai=ai) if targeted
+                              else service.run_full_matching_pipeline(ai=ai))
+                    self.assertEqual(result["deterministic_updated"], 1)
+                    item, = service.get_match_review_queue()
+                    self.assertEqual(item.transaction.match_status, "high")
+                    self.assertEqual(item.transaction.match_confidence, 1.0)
+                    self.assertEqual(item.receipt.source_file, paths[0])
+                    self.assertFalse(item.alternatives)
+                    self.assertFalse(load_approved_matches(root))
+                local.assert_not_called()
+        self.build.assert_not_called()
+
+    def test_matching_selects_one_photo_and_respects_reserved_identical_copies(self):
         for identical, reserved in ((True, False), (True, True), (False, False)):
             with self.subTest(identical=identical, reserved=reserved), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -920,12 +970,14 @@ class ReceiptMatchingTests(unittest.TestCase):
                         result = service.rescan_lines_for_match(["line-1"], ai=LOCAL_AI)
                     else:
                         result = service.run_full_matching_pipeline(ai=LOCAL_AI)
-                matched = identical and not reserved
+                matched = not reserved
                 self.assertEqual(result["deterministic_updated"], int(matched))
                 match = load_receipt_line_matches(root)["line-1"]
                 self.assertEqual(match.get("best_receipt"), str(first) if matched else None)
-                if not identical:
-                    self.assertCountEqual(match["review_receipts"], [str(first), str(second)])
+                if matched:
+                    self.assertEqual(match["confidence"], 1.0)
+                    self.assertNotIn("review_receipts", match)
+                    self.assertFalse(load_approved_matches(root))
                 self.assertTrue(first.is_file() and second.is_file())
         self.build.assert_not_called()
 
