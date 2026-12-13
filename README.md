@@ -419,9 +419,10 @@ counts without leaving the page.
 In **Documents**, click a receipt to open its preview, or use its checkbox to
 select it without opening the preview. Shift-click a receipt or checkbox to
 select the range from the last selected receipt in the current view without
-losing your other selections. The table header checkbox selects all receipts
-in the current view, even when you search or show only unavailable receipts. Use
-the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
+losing your other selections. The table header stays visible while you scroll.
+Its checkbox selects all receipts in the current view, even when you search
+or show only unavailable receipts. Use the toolbar above the list to
+**Rescan**, **Remove**, or **Clear selection**.
 **Matching** and **Transactions** put their bulk actions in the same place;
 the side panel is reserved for an individual preview. Selecting or clearing
 rows keeps the table in place. Switching previews does not scroll the list.

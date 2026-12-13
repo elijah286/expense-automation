@@ -1730,6 +1730,17 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 .table-selection-count { min-width: 13ch; white-space: nowrap; }
 .table-selection-toolbar .q-btn { min-height: 32px; }
 .table-selection-toolbar .selection-destructive { color: var(--badge-low-color); }
+.receipt-table-heading-scroll {
+    position: sticky;
+    top: var(--table-sticky-top, 0px);
+    z-index: 10;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.receipt-table-heading-scroll::-webkit-scrollbar { display: none; }
+.table-selection-slot:not(:has(> .table-selection-empty)) + .receipt-table-heading-scroll {
+    top: calc(var(--table-sticky-top, 0px) + var(--receipt-selection-height, 0px));
+}
 .receipt-list-header,
 .receipt-list-rows { min-width: var(--ea-column-min-width, var(--ea-default-column-min-width)); }
 .receipt-list-header {
@@ -1741,9 +1752,6 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     color: var(--text-muted);
     background: var(--bg-surface);
     border-bottom: 2px solid var(--border-default);
-    position: sticky;
-    top: 0;
-    z-index: 10;
 }
 .receipt-grid > .q-checkbox { margin: 0 0 0 4px; padding: 0; min-height: 0; }
 .receipt-list-header > .sortable-header { padding-block: 4px; border-radius: 4px; }
@@ -5214,7 +5222,7 @@ async def page_documents(request: Request):
                     )
             summary_slot = ui.element("div")
             column_layout = table_columns("documents", "Receipts", _DOCUMENT_COLUMNS, grid_inset=3)
-        with column_layout:
+        with column_layout, ui.element("div").props('role=region aria-label="Receipts table"'):
             selection_toolbar, selection_count, selection_actions = _table_selection_toolbar(
                 "Document selection", _clear_selection,
             )
@@ -5229,24 +5237,47 @@ async def page_documents(request: Request):
                 ui.button(
                     "Remove", icon="delete_outline", color=None, on_click=_confirm_remove_selected,
                 ).props('flat no-caps size=sm aria-label="Remove selected"').classes("selection-destructive")
+            sort_labels: dict[str, tuple[str, ui.label]] = {}
+            with (
+                ui.element("div").classes("receipt-table-heading-scroll") as heading_scroll,
+                ui.element("div").classes("receipt-grid receipt-list-header ea-column-head") as table_header,
+            ):
+                select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
+                    'dense size=xs aria-label="Select all receipts"'
+                )
+                ui.element("div").props("data-ea-column=preview")
+                for col, label, *_ in _DOCUMENT_COLUMNS[2:-1]:
+                    element = ui.label(label).props(f"data-ea-column={col}").classes(
+                        f"sortable-header receipt-{col}"
+                    ).on("click", lambda _, c=col: _doc_toggle_sort(c))
+                    sort_labels[col] = label, element
             with ui.element("div").classes("data-table-scroll").props(
-                'tabindex=0 role=region aria-label="Receipts table"'
-            ) as table_container:
-                sort_labels: dict[str, tuple[str, ui.label]] = {}
-                with ui.element("div").classes("receipt-grid receipt-list-header ea-column-head") as table_header:
-                    select_all = ui.checkbox(on_change=_toggle_select_all_docs).props(
-                        'dense size=xs aria-label="Select all receipts"'
-                    )
-                    ui.element("div").props("data-ea-column=preview")
-                    for col, label, *_ in _DOCUMENT_COLUMNS[2:-1]:
-                        element = ui.label(label).props(f"data-ea-column={col}").classes(
-                            f"sortable-header receipt-{col}"
-                        ).on("click", lambda _, c=col: _doc_toggle_sort(c))
-                        sort_labels[col] = label, element
+                'tabindex=0 role=group aria-label="Receipt rows"'
+            ) as rows_scroll:
                 with ui.element("div").style("padding:40px 20px;text-align:center;") as no_matches:
                     ui.icon("search_off").classes("text-4xl text-slate-300 mb-2")
                     ui.label("No receipts match your search").classes("text-sm text-slate-400")
                 rows_container = ui.element("div").classes("receipt-list-rows")
+
+        # An overflow ancestor traps vertical sticky positioning, so sync the two horizontal scrollers.
+        ui.run_javascript(f"""
+            (() => {{
+                const heading = getHtmlElement({heading_scroll.id});
+                const rows = getHtmlElement({rows_scroll.id});
+                const selectionSlot = getHtmlElement({selection_toolbar.id}).parentElement;
+                for (const [source, target] of [[heading, rows], [rows, heading]]) {{
+                    source.addEventListener("scroll", () => {{
+                        if (target.scrollLeft !== source.scrollLeft) target.scrollLeft = source.scrollLeft;
+                    }}, {{passive: true}});
+                }}
+                const syncToolbarHeight = () => heading.style.setProperty(
+                    "--receipt-selection-height", `${{selectionSlot.getBoundingClientRect().height}}px`,
+                );
+                new ResizeObserver(syncToolbarHeight).observe(selectionSlot);
+                syncToolbarHeight();
+                heading.scrollLeft = rows.scrollLeft;
+            }})();
+        """)
 
         def _reveal_imports(e: events.GenericEventArguments) -> None:
             if not isinstance(e.args, list) or not all(isinstance(path, str) for path in e.args):

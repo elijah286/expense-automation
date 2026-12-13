@@ -345,17 +345,16 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             select_all = page.get_by_role("checkbox", name="Select all receipts")
             headings = page.locator(".sortable-header")
+            scroller = page.get_by_role("group", name="Receipt rows")
             names = ["Checkbox", *headings.all_text_contents()]
             content_lefts = """cells => cells.map(cell =>
                 cell.getBoundingClientRect().left + parseFloat(getComputedStyle(cell).paddingLeft))"""
             for width in (1440, 640):
                 page.set_viewport_size({"width": width, "height": 1000})
                 if width == 640:
-                    self.assertGreater(select_all.evaluate("""checkbox => {
-                        const list = checkbox.parentElement.parentElement;
-                        list.scrollLeft = list.scrollWidth;
-                        return list.scrollLeft;
-                    }"""), 0)
+                    scroll_x = scroller.evaluate("el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }")
+                    self.assertGreater(scroll_x, 0)
+                    expect(headings.filter(has_text="Status")).to_be_in_viewport(ratio=1)
                 header_x = [select_all.locator(".q-checkbox__bg").bounding_box()["x"],
                             *headings.evaluate_all(content_lefts)]
                 for index, status in enumerate(statuses):
@@ -365,6 +364,48 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                     with self.subTest(width=width, status=status):
                         for name, expected, actual in zip(names, header_x, row_x, strict=True):
                             self.assertAlmostEqual(expected, actual, delta=1, msg=f"{name} is misaligned")
+
+    def test_receipt_headers_stick_during_vertical_and_horizontal_scroll(self):
+        with self._documents_page(count=36) as page:
+            page.set_viewport_size({"width": 840, "height": 540})
+            table = page.get_by_role("region", name="Receipts table")
+            rows = table.locator(".receipt-card")
+            headings = table.locator(".receipt-list-header")
+            select_all = table.get_by_role("checkbox", name="Select all receipts")
+            toolbar = page.get_by_role("group", name="Document selection")
+            expect(rows).to_have_count(36)
+
+            page.evaluate("window.scrollTo(0, 1300)")
+            scroll_y = page.evaluate("window.scrollY")
+            self.assertGreater(scroll_y, 1000)
+            expect(select_all).to_be_in_viewport(ratio=1)
+            app_header = page.locator(".ea-header").bounding_box()
+            app_bottom = app_header["y"] + app_header["height"]
+            self.assertAlmostEqual(headings.bounding_box()["y"], app_bottom, delta=1)
+
+            select_all.click()
+            expect(toolbar.get_by_role("status")).to_have_text("36 selected")
+            bounds = toolbar.bounding_box()
+            self.assertAlmostEqual(bounds["y"], app_bottom, delta=1)
+            self.assertAlmostEqual(headings.bounding_box()["y"], bounds["y"] + bounds["height"], delta=1)
+            self.assertAlmostEqual(page.evaluate("window.scrollY"), scroll_y, delta=2)
+
+            scroller = table.get_by_role("group", name="Receipt rows")
+            scroll_x = scroller.evaluate("el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }")
+            self.assertGreater(scroll_x, 0)
+            status = headings.get_by_text("Status", exact=True)
+            expect(status).to_be_in_viewport(ratio=1)
+            status_cell = rows.first.locator(".receipt-status")
+            self.assertAlmostEqual(status.bounding_box()["x"], status_cell.bounding_box()["x"], delta=1)
+            status.click()
+            expect(headings.get_by_text("Status \u25b2")).to_be_in_viewport(ratio=1)
+
+            select_all.focus()
+            expect(select_all).to_be_in_viewport(ratio=1)
+            page.wait_for_function("el => el.scrollLeft < 8", arg=scroller.element_handle())
+            toolbar.get_by_role("button", name="Clear selection").click()
+            expect(toolbar).to_be_hidden()
+            self.assertAlmostEqual(headings.bounding_box()["y"], app_bottom, delta=1)
 
     def test_receipt_columns_stay_aligned_and_persist_independently_of_matching(self):
         with self._documents_page(count=3, include_linked=True) as page:
@@ -821,9 +862,10 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             bounds = table.bounding_box()
             self.assertAlmostEqual(bounds["width"], closed_width - max_width, delta=1)
             self.assertLessEqual(bounds["x"] + bounds["width"], rail.bounding_box()["x"])
-            self.assertTrue(table.evaluate("element => element.scrollWidth > element.clientWidth"))
+            scroller = table.get_by_role("group", name="Receipt rows")
+            self.assertTrue(scroller.evaluate("element => element.scrollWidth > element.clientWidth"))
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"))
-            table.evaluate("element => { element.scrollLeft = element.scrollWidth; }")
+            scroller.evaluate("element => { element.scrollLeft = element.scrollWidth; }")
             expect(table.get_by_text("Status", exact=True)).to_be_in_viewport(ratio=1)
 
             grip.press("Home")
@@ -839,8 +881,9 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             page.wait_for_function("window.did_handshake === true")
             target = page.get_by_text("Hotel 025", exact=True)
             table = page.get_by_role("region", name="Receipts table")
+            scroller = table.get_by_role("group", name="Receipt rows")
             target.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 210)")
-            scroll_x = table.evaluate("node => { node.scrollLeft = 24; return node.scrollLeft; }")
+            scroll_x = scroller.evaluate("node => { node.scrollLeft = 24; return node.scrollLeft; }")
             scroll = page.evaluate("scrollY")
             self.assertGreater(scroll, 1000)
             self.assertGreater(scroll_x, 0)
@@ -854,14 +897,14 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
             self.assertAlmostEqual(target.bounding_box()["y"], row_y, delta=2)
             self.assertEqual(table.bounding_box()["width"], table_width)
-            self.assertEqual(table.evaluate("node => node.scrollLeft"), scroll_x)
+            self.assertEqual(scroller.evaluate("node => node.scrollLeft"), scroll_x)
             rail.get_by_role("button", name="Close panel").click()
             expect(rail).to_be_hidden()
             expect(target).to_be_in_viewport()
-            expect(table).to_be_focused()
+            expect(scroller).to_be_focused()
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
             self.assertAlmostEqual(target.bounding_box()["y"], row_y, delta=2)
-            self.assertEqual(table.evaluate("node => node.scrollLeft"), scroll_x)
+            self.assertEqual(scroller.evaluate("node => node.scrollLeft"), scroll_x)
 
     def test_matching_previews_each_suggested_photo_and_pdf_inline(self):
         with self._documents_page(count=4, include_suggestions=True, first_receipt_rotation=1) as page:
