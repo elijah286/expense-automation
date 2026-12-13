@@ -371,6 +371,8 @@ in the current view, including when a search or report filter is active. Use
 the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
 **Matching** and **Transactions** put their bulk actions in the same place;
 the side panel is reserved for an individual preview.
+In **Matching**, switching between rows updates the preview without moving the
+table from your current scroll position.
 
 Open **Columns** above any app table to show or hide data columns. Selection
 checkboxes and row action buttons stay available. Drag a header's right edge

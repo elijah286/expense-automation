@@ -151,6 +151,10 @@ if sys.argv[6] == "linked":
     save_expense_lines_cache(root, [
         {"line_id": "matched", "merchant_name": "Cafe card charge"},
         {"line_id": "used", "merchant_name": "Other card charge"},
+        *[
+            {"line_id": f"charge-{i}", "merchant_name": f"Card charge {i:02d}", "amount": "10.00"}
+            for i in range(int(sys.argv[12]))
+        ],
     ])
     save_receipt_line_matches(root, {
         "matched": {
@@ -203,7 +207,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
-        include_translations=False, partial_date=False, include_suggestions=False,
+        include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -221,6 +225,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         "hold-matching" if hold_matching else "match",
                         "translated" if include_translations else "untranslated",
                         "partial" if partial_date else "complete",
+                        str(extra_transactions),
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -796,6 +801,39 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail.get_by_text("Expense type: Meals", exact=True)).to_be_visible()
             expect(rail.get_by_text("Two cappuccinos at the airport", exact=True)).to_be_visible()
             expect(rail.get_by_role("button", name="Accept", exact=True)).to_have_count(0)
+
+    def test_switching_match_rows_keeps_table_and_scroll_in_place(self):
+        with self._documents_page(count=2, include_linked=True, extra_transactions=50) as page:
+            page.set_viewport_size({"width": 1280, "height": 740})
+            page.goto("/matching")
+            table = page.get_by_role("region", name="Matches table")
+            toolbar = page.get_by_role("group", name="Matching selection")
+            rail = page.get_by_role("complementary", name="Match details")
+            first = table.locator(".match-grid").filter(has_text="Card charge 34")
+            second = table.locator(".match-grid").filter(has_text="Card charge 35")
+            row_id = first.get_attribute("id")
+            first.get_by_text("Card charge 34", exact=True).click()
+            expect(rail.get_by_text("Card charge 34", exact=True)).to_be_visible()
+            second.scroll_into_view_if_needed()
+            scroll_x = table.evaluate("element => { element.scrollLeft = 40; return element.scrollLeft; }")
+            scroll_y = page.evaluate("scrollY")
+            self.assertGreater(scroll_x, 0)
+            self.assertGreater(scroll_y, 1000)
+            toolbar_id = toolbar.get_attribute("id")
+
+            for previous, current, merchant in (
+                (first, second, "Card charge 35"),
+                (second, first, "Card charge 34"),
+            ):
+                current.get_by_text(merchant, exact=True).click()
+                expect(rail.get_by_text(merchant, exact=True)).to_be_visible()
+                expect(current.get_by_role("checkbox")).to_be_checked()
+                expect(previous.get_by_role("checkbox")).not_to_be_checked()
+                expect(toolbar).to_contain_text("1 selected")
+                self.assertAlmostEqual(page.evaluate("scrollY"), scroll_y, delta=2)
+                self.assertEqual(table.evaluate("element => element.scrollLeft"), scroll_x)
+                self.assertEqual(first.get_attribute("id"), row_id)
+                self.assertEqual(toolbar.get_attribute("id"), toolbar_id)
 
     def test_matching_uses_a_header_toolbar_and_keeps_the_rail_for_previews(self):
         with self._documents_page(count=3, include_linked=True) as page:
