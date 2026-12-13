@@ -152,7 +152,7 @@ class TransactionsBrowserTests(unittest.TestCase):
                     server.terminate()
                     server.wait(timeout=10)
 
-    def test_completed_scrape_shows_actual_additions_and_removals(self):
+    def test_completed_scrape_preserves_unseen_charges_and_offers_review(self):
         with self._transactions_page() as page:
             banner = page.get_by_role("region", name="Background activity")
             status = banner.get_by_role("status")
@@ -198,13 +198,17 @@ class TransactionsBrowserTests(unittest.TestCase):
             self.assertTrue(page.request.post("/test/scrape/complete").ok)
 
             summary = page.get_by_role("dialog").filter(has_text="Scrape Complete")
-            expect(summary.get_by_text("1 added, 5 no longer available in Oracle", exact=True)).to_be_visible()
+            expect(summary.get_by_text("6 preserved · 1 added", exact=True)).to_be_visible()
             expect(feedback.filter(has_text="Scraping Oracle transactions")).to_be_hidden()
             expect(banner).to_be_hidden()
-            summary.get_by_role("button", name="OK", exact=True).click()
+            expect(summary.get_by_text("5 not seen on this scrape", exact=False)).to_be_visible()
+            summary.get_by_role("link", name="Review transactions").click()
+            expect(page.get_by_text("Not seen on last scrape", exact=True)).to_have_count(5)
+            expect(_transaction_row(page, "Alpha Cafe")).to_be_visible()
+            expect(page.get_by_text("Delta Trip", exact=True)).to_have_count(0)
+            page.get_by_role("checkbox", name="Check in Oracle").click()
             expect(_transaction_row(page, "New charge")).to_be_visible()
             expect(_transaction_row(page, "Delta Trip")).to_be_visible()
-            expect(page.get_by_text("Alpha Cafe", exact=True)).to_have_count(0)
 
     def test_shift_click_uses_visible_order_and_keeps_other_selections(self):
         with self._transactions_page() as page:

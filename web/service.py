@@ -180,6 +180,7 @@ class TransactionRow:
     date: str = ""
     amount: str = ""
     currency: str = ""
+    scrape_issue: str = ""
     match_status: str = "not_scanned"  # high | medium | low | unmatched | not_scanned
     match_confidence: float = 0.0
     match_reason: str = ""
@@ -723,6 +724,7 @@ class ExpenseService:
                 date=str(line.get("transaction_date", "")).strip(),
                 amount=str(line.get("amount", "")).strip(),
                 currency=str(line.get("currency", "USD")).strip(),
+                scrape_issue=line.get("scrape_issue", ""),
                 match_status=status,
                 match_confidence=conf if has_file else 0.0,
                 match_reason=issues.get(lid, reason),
@@ -1894,7 +1896,9 @@ class ExpenseService:
         log(f"Updated {len(updated_ids)} matches")
         return {"updated": len(updated_ids), "total": len(lines)}
 
-    def _save_matching_results(self, matches: dict[str, dict[str, Any]], analyses: list[dict]) -> None:
+    def _save_matching_results(
+        self, matches: dict[str, dict[str, Any]], analyses: list[dict], *, target_ids: set[str],
+    ) -> None:
         with self._state_lock:
             # Matching can span several minutes. Recheck the evidence before publishing links.
             inactive = inactive_receipt_filter(self.app_dir)
@@ -1906,6 +1910,8 @@ class ExpenseService:
             by_path = {r.get("source_file"): r for r in analyses}
             protected = _protected_receipt_lines(previous, approved)
             for lid, row in list(matches.items()):
+                if lid not in target_ids:
+                    continue
                 path = row.get("best_receipt")
                 if lid in protected:
                     if lid in previous:
@@ -1930,13 +1936,21 @@ class ExpenseService:
             _exclude_archived_matches(matches, inactive)
             for lid in matches.keys() - self._get_valid_line_ids():
                 matches.pop(lid)
-            save_receipt_line_matches(self.app_dir, matches)
+            # Other reports can change while this job is running. Publish only
+            # the requested lines against the latest saved links.
+            saved = load_receipt_line_matches(self.app_dir)
+            for lid in target_ids:
+                if lid in matches:
+                    saved[lid] = matches[lid]
+                elif lid not in protected:
+                    saved.pop(lid, None)
+            save_receipt_line_matches(self.app_dir, saved)
 
     def _save_matches_with_details(
         self, lines: list[dict], analyses: list[dict], matches: dict[str, dict[str, Any]],
         ai: ReceiptAIConfig,
     ) -> None:
-        self._save_matching_results(matches, analyses)
+        self._save_matching_results(matches, analyses, target_ids={line["line_id"] for line in lines})
         from openai import OpenAIError
         from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
@@ -2037,7 +2051,7 @@ class ExpenseService:
                 activity_log.mark_item_done(lid)
         if updates:
             with self._state_lock:
-                current, _ = self._active_receipt_links()
+                current = load_receipt_line_matches(self.app_dir)
                 changed = False
                 for lid, (previous, suggestion) in updates.items():
                     if current.get(lid) == previous:
@@ -2064,13 +2078,26 @@ class ExpenseService:
         self._save_matches_with_details(candidates, [], matches, ai)
         return True
 
-    def run_full_matching_pipeline(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
+    def run_full_matching_pipeline(
+        self, on_status=None, *, ai: ReceiptAIConfig | None = None,
+        report_id: str = "", line_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Match by rule first, then use the selected model for remaining items."""
         from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
 
-        lines, _ = load_expense_lines_cache(self.app_dir)
+        all_lines, _ = load_expense_lines_cache(self.app_dir)
+        lines = all_lines
+        if report_id:
+            owners = self.get_grouped_line_ids()
+            owner = "" if report_id == "__uncategorized__" else report_id
+            lines = [line for line in lines if owners.get(line["line_id"], "") == owner]
+        if line_ids is not None:
+            requested = set(line_ids)
+            lines = [line for line in lines if line["line_id"] in requested]
+        if not lines and (report_id or line_ids is not None):
+            return {"error": "No matching transactions remain in this view. Refresh Matching and try again."}
         if not lines:
             activity_log.emit("error", "No transactions loaded")
             return {"error": "No transactions loaded"}
@@ -2108,9 +2135,12 @@ class ExpenseService:
         ai = ai or self.get_receipt_ai_config()
         booked = _existing_split_matches(analyses, existing_matches)
         protected = _protected_receipt_lines(existing_matches, approved) | booked.keys()
+        scope = {line["line_id"] for line in lines}
+        # Out-of-scope links still reserve their receipts, even before approval.
+        booked.update({lid: m for lid, m in existing_matches.items() if lid not in scope})
         reservations = receipt_reservations(analyses, approved, booked)
         targets = [line for line in lines if str(line.get("line_id") or "").strip() not in protected]
-        aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
+        aliases = approved_merchant_aliases(all_lines, analyses, approved, history=history)
         with activity_log.processing(*(str(line.get("line_id") or "").strip() for line in targets)):
             analyses, available_analyses = self._prepare_matching_receipts(
                 targets, analyses, reservations, aliases, ai, on_status,
@@ -2134,7 +2164,7 @@ class ExpenseService:
                 conf = float(row.get("confidence", 0))
             except (TypeError, ValueError):
                 conf = 0.0
-            if not tid or tid in protected:
+            if tid not in scope or tid in protected:
                 continue
             if not rid or conf < 0.60:
                 _record_receipt_review(existing_matches, tid, row, assessment_key)
@@ -2155,7 +2185,7 @@ class ExpenseService:
             rank_suggestions(targets, available_analyses, existing_matches, approved, aliases)
             self._save_matches_with_details(lines, analyses, existing_matches, ai)
         else:
-            self._save_matching_results(existing_matches, analyses)
+            self._save_matching_results(existing_matches, analyses, target_ids=scope)
         det_updated = len(deterministic_ids)
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
 
@@ -3314,6 +3344,7 @@ class ExpenseService:
                 description_overridden=isinstance(line.get("description_override"), str),
                 receipt_path=receipt_path,
                 receipt_missing=is_missing,
+                scrape_issue=line.get("scrape_issue", ""),
                 page_index=page_index if isinstance(page_index, int) else None,
                 row_index=row_index if isinstance(row_index, int) else None,
             ))

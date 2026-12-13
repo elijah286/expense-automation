@@ -1398,10 +1398,6 @@ class TransactionScraper:
                     return True
             except Exception:
                 continue
-        if wizard_step is not None:
-            return self.click_cancel_button_wizard_in_any_frame(
-                timeout_ms=timeout_ms, wizard_step=None, wizard_total=wizard_total
-            )
         return False
 
     _UNSAVED_PROMPT_CLICK_OK_JS = """
@@ -1468,36 +1464,6 @@ class TransactionScraper:
                     continue
             self.browser_page.wait_for_timeout(300)
         raise RuntimeError("Timeout waiting for Credit Card Transactions (Step 2) to load.")
-
-    _STEP2_SELECT_ALL_TBODY_CHECKBOXES_JS = """
-() => {
-  const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const isVisible = (el) => {
-    const st = window.getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-  };
-  let best = null;
-  let score = -1;
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map((c) => norm(c.textContent || ''));
-    const hasM = ht.some((t) => t.includes('merchant') || t.includes('vendor'));
-    let s = hasM ? 4 : 0;
-    if (table.querySelector('input[type="checkbox"]')) s += 1;
-    if (s > score) { score = s; best = table; }
-  }
-  if (!best || score < 4) return false;
-  const boxes = best.querySelectorAll('tbody input[type="checkbox"]');
-  let n = 0;
-  boxes.forEach((cb) => {
-    if (!isVisible(cb)) return;
-    if (!cb.checked) { cb.click(); n++; } else { n++; }
-  });
-  return n > 0;
-}
-"""
 
     _STEP2_CREDIT_TABLE_SNAPSHOT_JS = r"""
 () => {
@@ -1620,19 +1586,6 @@ class TransactionScraper:
             return None
         ranked.sort(key=lambda x: (x[2], x[3]), reverse=True)
         return (ranked[0][0], ranked[0][1])
-
-    def select_transactions_header_checkbox_in_any_frame(
-        self, preferred_frame: Frame | None = None
-    ) -> bool:
-        if not self.browser_page:
-            return False
-        for frame in self._frames_preferred_first(preferred_frame):
-            try:
-                if frame.evaluate(self._STEP2_SELECT_ALL_TBODY_CHECKBOXES_JS):
-                    return True
-            except Exception:
-                continue
-        return False
 
     def get_step2_credit_table_page_range_in_any_frame(self) -> tuple[int, int, int] | None:
         picked = self._step2_pick_best_credit_snapshot()
@@ -2062,16 +2015,14 @@ class TransactionScraper:
                         "Could not verify the transaction page range or row count. "
                         "Return to the expected page in Chromium and retry."
                     )
-                self.set_status(f"Selecting credit card transactions {start}-{end} of {total}...")
+                self.set_status(f"Reading credit card transactions {start}-{end} of {total}...")
             else:
                 if page_idx or snap.get("hasPager"):
                     raise RuntimeError("Could not verify Oracle's pagination for the credit-card transactions.")
-                self.set_status("Selecting all transactions on current page...")
+                self.set_status("Reading transactions on current page…")
 
             lines = [self._scraped_credit_row(raw, page_idx) for raw in scraped]
-            if not self.select_transactions_header_checkbox_in_any_frame(credit_frame):
-                raise RuntimeError("Could not apply transaction row selection on this page.")
-            page.wait_for_timeout(400)
+            self._check_oracle_validation()
             self.set_status(f"Read {len(lines)} transaction(s) from page {page_idx + 1}.")
             self._scraped_expense_lines.extend(lines)
             return page_range
@@ -2079,19 +2030,6 @@ class TransactionScraper:
         def page_advanced(previous_range: tuple[int, int, int]) -> bool:
             current = self.get_step2_credit_table_page_range_in_any_frame()
             return bool(current and current[0] > previous_range[0])
-
-        def save_page(previous_range: tuple[int, int, int] | None) -> None:
-            page = self.browser_page
-            if page is None or page.is_closed():
-                raise RuntimeError("The Oracle transaction table is no longer open.")
-            if previous_range and page_advanced(previous_range):
-                self._check_oracle_validation()
-                return
-            self.set_status("Saving selected transactions for current page...")
-            if not self.click_text_in_any_frame("Save"):
-                raise RuntimeError("Could not click Save while processing transactions.")
-            self._wait_for_oracle_page_stable(settle_ms=900)
-            self._check_oracle_validation()
 
         def advance_page(previous_range: tuple[int, int, int]) -> None:
             page = self.browser_page
@@ -2104,7 +2042,7 @@ class TransactionScraper:
             if self.click_expense_table_pagination_next_in_any_frame(
                 preferred_frame=self._step2_credit_card_frame,
             ):
-                page.wait_for_timeout(900)
+                self._wait_for_oracle_page_stable(settle_ms=600)
             if not page_advanced(previous_range):
                 raise RuntimeError(
                     "Oracle did not advance to the next transaction page. "
@@ -2118,9 +2056,6 @@ class TransactionScraper:
             )
             if not self._scraped_expense_lines:
                 return
-            self._oracle_checkpoint(
-                f"Transactions: save page {page_idx + 1}", lambda: save_page(previous_range),
-            )
             if previous_range is None or previous_range[1] == previous_range[2]:
                 return
             if page_idx + 1 == max_pages:
@@ -2130,24 +2065,61 @@ class TransactionScraper:
                 lambda page_range=previous_range: advance_page(page_range),
             )
 
-    def _cancel_wizard_step2(self) -> None:
+    def _scrape_wizard_step(self) -> int | None:
+        # A transaction pager such as "1 - 2 of 6" is not a wizard step.
+        if self.browser_page:
+            for frame in self.browser_page.frames:
+                try:
+                    text = frame.evaluate("() => document.body?.innerText || ''")
+                except PlaywrightError:
+                    continue
+                match = re.search(r"\bStep\s*([1-6])\s*of\s*[56]\b", text, re.I)
+                if match:
+                    return int(match[1])
+        return None
+
+    def _advance_unsaved_scrape(self) -> None:
+        """Only the submission workflow saves a report. Never fall back to Save here."""
+        if self._scrape_wizard_step() != 2:
+            self.set_status("Opening card transactions without saving…")
+            if not self.wait_for_wizard_next_enabled_and_click(45_000, wizard_step=1):
+                self._check_oracle_validation()
+                raise RuntimeError("Oracle did not allow an unsaved scrape. No report was saved by the app.")
+            self._wait_for_oracle_page_stable()
+            self._check_oracle_validation()
+        self.wait_for_step2_credit_card_transactions(timeout_ms=20_000)
+        if self._scrape_wizard_step() != 2:
+            raise RuntimeError("Could not verify the unsaved card transaction page.")
+
+    def _cancel_scrape_wizard(self) -> None:
+        """Discard only a scrape opened by this run, including on early cancellation."""
         page = self.browser_page
-        if not page or not self._wizard_any_frame_on_step(2):
-            return
+        if not page or page.is_closed():
+            raise RuntimeError("The scrape window closed before cancellation could be verified.")
+        step = self._scrape_wizard_step()
+        if step not in (1, 2):
+            if step is None and self._body_contains_text("Create Expense Report"):
+                return
+            raise RuntimeError("Could not verify the Scrape wizard. Check the Oracle window.")
 
         def on_dialog(dialog: Any) -> None:
-            dialog.accept()
+            if re.search(r"unsaved|not been saved|discard|cancel|lose .*changes", dialog.message, re.I):
+                dialog.accept()
+            else:
+                dialog.dismiss()
 
         page.on("dialog", on_dialog)
-        self.set_status("Cancelling wizard (discarding portal edits)…")
+        self.set_status("Cancelling the unsaved Scrape wizard…")
         try:
-            if not self.click_cancel_button_wizard_in_any_frame(wizard_step=2):
-                raise RuntimeError("Could not close the Oracle scrape wizard. Cancel it in Chromium or retry.")
-            page.wait_for_timeout(600)
-            self._dismiss_unsaved_changes_prompt_in_any_frame()
-            page.wait_for_timeout(400)
-            if self._wizard_any_frame_on_step(2):
-                raise RuntimeError("Oracle did not close the scrape wizard. Cancel it in Chromium or retry.")
+            if not self.click_cancel_button_wizard_in_any_frame(wizard_step=step, timeout_ms=5000):
+                raise RuntimeError("Could not close the Scrape wizard. Cancel it in Chromium.")
+            self._wait_for_oracle_page_stable(settle_ms=400)
+            if self._scrape_wizard_step() or not self._body_contains_text("Create Expense Report"):
+                self._dismiss_unsaved_changes_prompt_in_any_frame(timeout_ms=3000)
+                self._wait_for_oracle_page_stable(settle_ms=400)
+            if (self._scrape_wizard_step()
+                    or not self._body_contains_text("Create Expense Report")):
+                raise RuntimeError("Could not verify cancellation. Check Expenses Home before retrying.")
         finally:
             page.remove_listener("dialog", on_dialog)
 
@@ -2170,6 +2142,7 @@ class TransactionScraper:
         """
         succeeded = False
         cancelled = False
+        opened_scrape = False
         approver = re.sub(r"\s+", " ", str(approver or "").strip())
         if not approver:
             raise RuntimeError("Approver display name is required (set it in Settings).")
@@ -2186,34 +2159,36 @@ class TransactionScraper:
             scope = self._oracle_checkpoint("Verify Oracle account", lambda: self._oracle_scrape_scope(portal_url))
 
             def open_report() -> None:
-                if self._wizard_any_frame_on_step(1) or self._wizard_any_frame_on_step(2):
-                    return
+                nonlocal opened_scrape
+                if self._scrape_wizard_step():
+                    raise RuntimeError("Return to Expenses Home before opening a new Scrape wizard.")
                 self.set_status("Opening Create Expense Report…")
                 if not self._body_contains_text("Create Expense Report"):
                     self._oracle_expand_nic_iexpenses_menu()
                 if not self.click_text_in_any_frame("Create Expense Report"):
                     raise RuntimeError("Could not open 'Create Expense Report'.")
+                opened_scrape = True
 
             self._oracle_checkpoint("Open expense wizard", open_report)
 
             def fill_general_information() -> None:
-                if self._wizard_any_frame_on_step(2):
+                if self._scrape_wizard_step() == 2:
                     return
                 self.wait_for_step1_general_information_ready()
                 self.set_status("Selecting Travel template…")
                 if not self.select_travel_template_in_any_frame():
                     raise RuntimeError("Could not find template dropdown or Travel option.")
-                if not self.fill_purpose_in_any_frame("travel"):
+                if not self.fill_purpose_in_any_frame("Scrape"):
                     raise RuntimeError("Could not locate Purpose field.")
 
             self._oracle_checkpoint("General Information: template and purpose", fill_general_information)
             self._set_oracle_approver(approver)
-            self._oracle_checkpoint("General Information: save and continue", self._save_and_advance_step1)
+            self._oracle_checkpoint("General Information: continue without saving", self._advance_unsaved_scrape)
 
             self._scrape_credit_card_transactions()
 
-            self._oracle_checkpoint("Close scrape wizard", self._cancel_wizard_step2)
-            self._wait_for_oracle_page_stable(settle_ms=500)
+            self._oracle_checkpoint("Close scrape wizard", self._cancel_scrape_wizard)
+            opened_scrape = False
 
             if self._oracle_scrape_scope(portal_url) != scope:
                 raise RuntimeError("The Oracle account changed during the scrape. Start a fresh scrape.")
@@ -2223,6 +2198,13 @@ class TransactionScraper:
             cancelled = True
             raise
         finally:
+            if opened_scrape:
+                # A cancellation request prevents normal checkpoints from running.
+                # Attempt cleanup directly without replacing the original error.
+                try:
+                    self._cancel_scrape_wizard()
+                except Exception as exc:
+                    self.set_status(f"REVIEW REQUIRED: Check Oracle for an unfinished Scrape report. {exc}")
             if succeeded or cancelled or not keep_browser_on_error:
                 self.close_browser()
             else:

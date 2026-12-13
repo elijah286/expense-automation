@@ -331,19 +331,26 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 4. **Create & submit the report** — Submit uses the receipts, types and descriptions shown in Matching. Previously scanned suggestions with a medium or high score, exact charge, compatible currency and purchase date within three days count as matches when the payment is available and uncontested. You can change the receipt in Matching before submitting. The attention list distinguishes conflicting amounts and shared payments from missing receipts. A partial submission includes only the ready lines.
    In Oracle's Business Expenses step, the app verifies the original transaction on each page before entering its expense type and justification. If the description is blank, the expense type supplies the justification.
 
-A complete scrape refreshes the active transaction list for the same signed-in
-Oracle account and iExpenses responsibility. Transactions no longer available
-in Oracle are removed from the active list, not marked as submitted. If Oracle
-confirms there are no transactions, the list is cleared. Failed, stopped, and
-incomplete scrapes leave the list unchanged. When refreshing a previous import
-that predates account tracking, continue only if it came from the same account
+**Scrape Transactions** opens a temporary wizard with the purpose **Scrape**.
+The app reads the card pages without selecting charges or clicking Save, then
+cancels the wizard. If Oracle won't advance without saving, cancel the operation.
+Check Expenses Home if cancellation could not be verified. The app never deletes
+Oracle drafts.
+
+A completed refresh keeps existing transactions, receipt matches, approvals,
+manual edits and report assignments. It adds only extra occurrences of a charge
+with the same merchant, date, currency and amount. If Oracle shows fewer copies
+of a charge, the app keeps the whole group for review. Use **Check in Oracle**
+on Transactions to see affected rows and previously imported charges missing
+from this scrape. Check saved or submitted reports before using those charges.
+They clear from review when they reappear. Failed or cancelled scrapes leave
+the local transaction list alone. Refresh only from the original Oracle account
 and responsibility.
 
-Receipt files, manual expenses, and submitted report history are not removed.
-Transactions that can be identified by merchant, date, currency, and amount
-keep their receipt matches and report assignments even if they move to another
-row or page. Review the matches and assignments of identical-looking charges
-when the app cannot tell them apart.
+**Run Auto-Match** on Matching checks the transactions in the selected report
+and current view. Search and status filters narrow that set. The dashboard and
+unfiltered Matching view still run across all transactions. Receipt files are
+shared across reports, and matching respects existing payment reservations.
 
 Drop receipt images, PDFs, HTML documents (`.html` or `.htm`), or exported
 email (`.eml`) onto any app tab, or use **Add Files** in

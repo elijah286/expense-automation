@@ -65,26 +65,31 @@ class TransactionReconciliationTests(unittest.TestCase):
 
     def assert_import_unchanged(self):
         self.assertEqual(load_expense_lines_cache(self.root)[0], self.before)
+        self.assert_links_preserved()
+
+    def assert_links_preserved(self):
         self.assertEqual(load_receipt_line_matches(self.root), self.matches)
         self.assertEqual(load_approved_matches(self.root), self.approved)
         self.assertEqual(self.service.get_expense_report_groups()[0].line_ids, ["p0:r0", "p0:r1"])
 
-    def test_equal_size_refresh_preserves_moved_charge_without_reusing_ids(self):
+    def test_missing_charge_and_return_preserve_links_and_positions(self):
         fresh = [charge("Kept charge", 0), charge("New charge", 1)]
         result = self.refresh(fresh)
-        self.assertEqual((result["new"], result["removed"], result["after"]), (1, 1, 2))
-        kept, new = load_expense_lines_cache(self.root)[0]
+        self.assertEqual((result["new"], result["removed"], result["after"], result["not_seen"]), (1, 0, 3, 1))
+        kept, new, old = load_expense_lines_cache(self.root)[0]
         self.assertEqual((kept["line_id"], kept["row_index"]), ("p0:r1", 0))
         self.assertNotIn(new["line_id"], {"p0:r0", "p0:r1"})
-        self.assertEqual(load_receipt_line_matches(self.root), {"p0:r1": self.matches["p0:r1"]})
-        self.assertEqual(load_approved_matches(self.root), {"p0:r1": self.approved["p0:r1"]})
-        self.assertEqual(self.service.get_expense_report_groups()[0].line_ids, ["p0:r1"])
+        self.assertEqual((old["line_id"], old["scrape_issue"]), ("p0:r0", "not_seen"))
+        self.assertNotIn("row_index", old)
+        self.assert_links_preserved()
 
-        result = self.refresh([charge("New charge", 0), charge("Kept charge", 2, page_index=1)])
-        self.assertEqual((result["new"], result["removed"]), (0, 0))
-        self.assertEqual([line["line_id"] for line in load_expense_lines_cache(self.root)[0]], [
-            new["line_id"], "p0:r1",
-        ])
+        result = self.refresh([charge("New charge", 0), charge("Kept charge", 2, page_index=1),
+                               charge("Old charge", 3, page_index=1)])
+        self.assertEqual((result["new"], result["removed"], result["not_seen"]), (0, 0, 0))
+        rows, _ = load_expense_lines_cache(self.root)
+        self.assertEqual([line["line_id"] for line in rows], [new["line_id"], "p0:r1", "p0:r0"])
+        self.assertNotIn("scrape_issue", rows[-1])
+        self.assert_links_preserved()
 
     def test_refresh_drops_stale_merchant_location_without_changing_the_transaction_id(self):
         self.before[1]["merchant_location"] = {"city": "Riverton", "region": "UT"}
@@ -92,11 +97,11 @@ class TransactionReconciliationTests(unittest.TestCase):
 
         self.refresh([charge("Kept charge", 6)])
 
-        refreshed, = load_expense_lines_cache(self.root)[0]
+        refreshed = load_expense_lines_cache(self.root)[0][0]
         self.assertEqual(refreshed["line_id"], "p0:r1")
         self.assertNotIn("merchant_location", refreshed)
 
-    def test_confirmed_empty_clears_only_the_active_transaction_data(self):
+    def test_confirmed_empty_retains_all_data_for_review(self):
         save_analyses_snapshot(self.root, [{"source_file": str(self.receipt), "vendor": "Example"}])
         self.service.assign_receipts_to_report([str(self.receipt)], self.report.id)
         store = ManualExpenseStore(self.root)
@@ -111,11 +116,9 @@ class TransactionReconciliationTests(unittest.TestCase):
         analyses = load_analyses_snapshot(self.root)
 
         result = self.refresh([])
-        self.assertEqual((result["new"], result["removed"], result["after"]), (0, 2, 0))
-        self.assertEqual(load_expense_lines_cache(self.root)[0], [])
-        self.assertEqual(load_receipt_line_matches(self.root), {})
-        self.assertEqual(load_approved_matches(self.root), {})
-        self.assertEqual(self.service.get_expense_report_groups()[0].line_ids, [])
+        self.assertEqual((result["new"], result["not_seen"], result["after"]), (0, 2, 2))
+        self.assertEqual([r.scrape_issue for r in self.service.get_transactions()], ["not_seen"] * 2)
+        self.assert_links_preserved()
         self.assertEqual(self.service.get_receipt_report_assignments(), {str(self.receipt): self.report.id})
         self.assertEqual(self.receipt.read_bytes(), b"synthetic receipt")
         self.assertEqual(load_analyses_snapshot(self.root), analyses)
@@ -143,19 +146,38 @@ class TransactionReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Confirm"):
             self.refresh([charge("Kept charge", 0)])
         self.assert_import_unchanged()
-        self.assertEqual(self.refresh([charge("Kept charge", 0)], confirm_legacy_scope=True)["removed"], 1)
+        self.assertEqual(self.refresh([charge("Kept charge", 0)], confirm_legacy_scope=True)["not_seen"], 1)
         self.assertFalse(self.service.scrape_needs_scope_confirmation())
         self.assertEqual(load_expense_lines_cache(self.root)[1]["oracle_scope"], SCOPE)
 
-    def test_identical_charges_are_not_trusted_with_old_approvals(self):
-        save_expense_lines_cache(self.root, [
-            dict(charge("Same charge", 0), line_id="p0:r0"),
-            dict(charge("Same charge", 1), line_id="p0:r1"),
-        ], oracle_scope=SCOPE)
-        result = self.refresh([charge("Same charge", 0)])
-        self.assertEqual((result["new"], result["removed"], result["ambiguous"]), (0, 1, 1))
-        self.assertEqual(load_approved_matches(self.root), {})
-        self.assertEqual(self.service.get_expense_report_groups()[0].line_ids, [])
+    def test_identical_charges_keep_both_ids_across_reorder_growth_shrink_and_return(self):
+        twins = [dict(charge("Same charge", i), line_id=f"p0:r{i}", description_override=f"Visit {i}",
+                      expense_type_override="Meals") for i in range(2)]
+        save_expense_lines_cache(self.root, twins, oracle_scope=SCOPE)
+        tracked = ("receipt_line_match.json", "receipt_match_approved.json", "expense_report_groups.json")
+        saved = {p: (self.root / p).read_bytes() for p in tracked}
+        for count, added, review in [(2, 0, 0), (3, 1, 0), (2, 0, 3), (2, 0, 3), (3, 0, 0)]:
+            result = self.refresh([charge("Same charge", i, page_index=1) for i in reversed(range(count))])
+            self.assertEqual((result["new"], result["ambiguous"]), (added, review))
+            rows, _ = load_expense_lines_cache(self.root)
+            self.assertEqual(len(rows), result["after"])
+            self.assertEqual(len({r["line_id"] for r in rows}), len(rows))
+            self.assertEqual([r["line_id"] for r in rows[:2]], ["p0:r0", "p0:r1"])
+            self.assertEqual([r["description_override"] for r in rows[:2]], ["Visit 0", "Visit 1"])
+            self.assertEqual([r["expense_type_override"] for r in rows[:2]], ["Meals", "Meals"])
+            for row in rows:
+                self.assertEqual(row.get("scrape_issue"), "fewer_copies" if review else None)
+                self.assertEqual("row_index" in row, not review)
+            self.assertEqual(saved, {p: (self.root / p).read_bytes() for p in tracked})
+            self.assert_links_preserved()
+
+    def test_formatting_changes_preserve_identity_but_refunds_and_other_currencies_are_new(self):
+        original = dict(charge("Shop", 0), line_id="original", amount="(1,200.00) MXN", currency="")
+        save_expense_lines_cache(self.root, [original], oracle_scope=SCOPE)
+        fresh = dict(charge("SHOP", 4), transaction_date="12-Oct-2026", amount="-1200", currency="MXN")
+        result = self.refresh([fresh, dict(fresh, amount="1200"), dict(fresh, currency="USD")])
+        self.assertEqual((result["new"], result["not_seen"]), (2, 0))
+        self.assertEqual(load_expense_lines_cache(self.root)[0][0]["line_id"], "original")
 
 
 class OracleTransactionTableTests(unittest.TestCase):
@@ -191,6 +213,64 @@ class OracleTransactionTableTests(unittest.TestCase):
             f"<tr><td><input type=checkbox></td><td>Cafe</td><td>2026-10-12</td><td>USD</td><td>{amount}</td></tr>",
             pager=pager,
         )
+
+    def show_wizard(self):
+        self.page.set_content("""
+          <span>Logged In As: Test User</span><main></main>
+          <script>
+          const actions = [], main = document.querySelector('main');
+          function home() { main.innerHTML = '<button onclick="start()">Create Expense Report</button>'; }
+          function start() {
+            main.innerHTML = `Step 1 of 6 <select id="template"><option>Travel</option></select>
+              <label>Purpose <input id="purpose"></label>
+              <button onclick="actions.push('save')">Save</button>
+              <button onclick="cards(1)">Next</button><button onclick="discard()">Cancel</button>`;
+          }
+          function cards(n) {
+            if (n === 1) actions.push(document.querySelector('#purpose').value);
+            main.innerHTML = `Step 2 of 6 Credit Card Transactions <span>${n} - ${n} of 2</span>
+              <table><tr><th>Select</th><th>Merchant</th><th>Date</th><th>Amount</th></tr>
+              <tr><td><input type="checkbox" onchange="actions.push('select')"></td>
+              <td>Store ${n}</td><td>03-Oct-2026</td><td>4.50 USD</td></tr></table>
+              ${n === 1 ? '<a href="#" onclick="cards(2);return false">Next 1</a>' : ''}
+              <button onclick="actions.push('save')">Save</button>
+              <button onclick="discard()">Cancel</button>`;
+          }
+          function discard() { if(confirm('Discard unsaved changes?')) {actions.push('cancel');home();} }
+          home();
+          </script>
+        """)
+        for method in ("_open_oracle_browser", "wait_for_oracle_login", "_oracle_expand_nic_iexpenses_menu",
+                       "_set_oracle_approver", "close_browser", "_detach_playwright"):
+            setattr(self.scraper, method, Mock())
+
+    def test_unsaved_scrape_reads_every_page_without_selecting_or_saving_then_cancels(self):
+        self.show_wizard()
+        rows, _ = self.scraper.scrape(PORTAL, "Manager")
+        self.assertEqual([r["merchant_name"] for r in rows], ["Store 1", "Store 2"])
+        self.assertEqual(self.page.evaluate("actions"), ["Scrape", "cancel"])
+        self.scraper.close_browser.assert_called_once()
+
+    def test_stop_during_step_one_discards_only_the_new_wizard(self):
+        self.show_wizard()
+        self.scraper._set_oracle_approver.side_effect = OracleOperationCancelled()
+        with self.assertRaises(OracleOperationCancelled):
+            self.scraper.scrape(PORTAL, "Manager")
+        self.assertEqual(self.page.evaluate("actions"), ["cancel"])
+
+    def test_scrape_error_discards_changes_without_hiding_original_error(self):
+        self.show_wizard()
+        self.scraper._scrape_credit_card_transactions = Mock(side_effect=RuntimeError("Incomplete page"))
+        with self.assertRaisesRegex(RuntimeError, "Incomplete page"):
+            self.scraper.scrape(PORTAL, "Manager")
+        self.assertEqual(self.page.evaluate("actions"), ["Scrape", "cancel"])
+
+    def test_scrape_does_not_cancel_a_preexisting_wizard(self):
+        self.show_wizard()
+        self.page.evaluate("start()")
+        with self.assertRaisesRegex(RuntimeError, "Return to Expenses Home"):
+            self.scraper.scrape(PORTAL, "Manager")
+        self.assertEqual(self.page.evaluate("actions"), [])
 
     def test_actual_empty_state_is_distinct_from_an_unloaded_table(self):
         for rows, pager in (("<tr><td colspan=5>No results found.</td></tr>", ""), ("", "<span>0 - 0 of 0</span>")):

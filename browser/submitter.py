@@ -49,6 +49,7 @@ class SubmissionLine:
     row_index: int | None = None
     description: str = ""
     description_overridden: bool = False
+    scrape_issue: str = ""
 
 
 @dataclass
@@ -296,6 +297,9 @@ class ReportSubmitter(TransactionScraper):
 
     @staticmethod
     def _step2_line_locator(line: SubmissionLine) -> tuple[int | None, int | None]:
+        # Legacy IDs encode obsolete coordinates when a charge was not seen.
+        if line.scrape_issue:
+            return None, None
         if line.page_index is not None and line.row_index is not None:
             return (line.page_index, line.row_index)
         m = re.fullmatch(r"p(\d+):r(\d+)", line.line_id)
@@ -439,7 +443,8 @@ class ReportSubmitter(TransactionScraper):
         const target = targets[ti];
         const targetMerchant = merchantKey(target?.merchant || '');
         if (!targetMerchant) continue;
-        const parsedRow = Number(target?.row_index);
+        if (target?.row_index == null) continue;
+        const parsedRow = Number(target.row_index);
         if (!Number.isFinite(parsedRow)) continue;
         const rowIndex = parsedRow;
         if (rowIndex < 0 || rowIndex >= best.rows.length) continue;

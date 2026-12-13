@@ -694,17 +694,24 @@ def _notify_receipt_notice(result: dict[str, Any]) -> None:
 
 async def _start_auto_match(
     *, report_id: str = "", on_started: Callable[[], None] | None = None, line_ids: list[str] | None = None,
-    displayed_default: ReceiptMode | None = None,
+    displayed_default: ReceiptMode | None = None, visible_ids: list[str] | None = None,
 ):
-    """Offer scan, skip, or cancel before auto-matching unscanned documents."""
+    """Keep the clicked scope through provider selection and optional document scanning."""
+    if visible_ids == [] or line_ids == []:
+        ui.notify("No transactions in this view to match.", type="info")
+        return
     target = _activity_target("/matching", report_id, line=line_ids[0] if line_ids and len(line_ids) == 1 else "")
     action = "match receipts"
     if line_ids:
         action = "match this transaction" if len(line_ids) == 1 else "match the selected transactions"
 
     def _run_match(ai: ReceiptAIConfig, on_status: _ActivityStatus) -> dict[str, Any]:
-        if line_ids:
+        if line_ids is not None:
             return svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai)
+        if report_id or visible_ids is not None:
+            return svc.run_full_matching_pipeline(
+                on_status=on_status, ai=ai, report_id=report_id, line_ids=visible_ids,
+            )
         return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
     async def _match():
@@ -5972,6 +5979,7 @@ def page_transactions(request: Request):
         state: dict[str, Any] = {
             "selected": set(),
             "selection_anchor": None,
+            "scrape_review": request.query_params.get("scrape_review") == "1",
             "status_filter": "all",
             "report_filter": "__unassigned__" if report_filter_id == "__uncategorized__" else (report_filter_id if report_filter_id else "__all__"),
             "sort_col": None,
@@ -6016,8 +6024,8 @@ def page_transactions(request: Request):
                     confirm_legacy_scope = svc.scrape_needs_scope_confirmation()
                     details = (
                         f"Chromium can take a minute to open. {_SCRAPE_WINDOW_HELP} "
-                        "A complete scrape removes transactions that are no longer available in Oracle. "
-                        "Receipt files, manual expenses, and report history are kept. "
+                        "The app reads card transactions without saving the Scrape report, then cancels it. "
+                        "Existing transactions, receipt matches and report assignments are kept. "
                         "This import does not send data to AI. If you later use Receipt AI to match "
                         "transactions, do not include confidential or proprietary information."
                     )
@@ -6047,7 +6055,9 @@ def page_transactions(request: Request):
                             )
 
                         def _on_scrape_done(result: dict[str, int]):
-                            total, new, removed = result["after"], result["new"], result["removed"]
+                            total, new = result["after"], result["new"]
+                            preserved = result["before"]
+                            missing, uncertain = result.get("not_seen", 0), result["ambiguous"]
                             with ui.dialog().props("persistent") as done_dlg, ui.card().style(
                                 "min-width:380px;max-width:460px;border-radius:14px;padding:24px 28px"
                             ):
@@ -6063,20 +6073,28 @@ def page_transactions(request: Request):
                                             f'<span style="font-size:1.8rem;font-weight:700;color:#16a34a">{total}</span>'
                                         )
                                         ui.label(
-                                            f"active transaction{'s' if total != 1 else ''}"
+                                            f"saved transaction{'s' if total != 1 else ''}"
                                         ).style("color:#15803d;font-size:0.9rem")
                                     ui.label(
-                                        f"{new} added, {removed} no longer available in Oracle"
+                                        f"{preserved} preserved · {new} added"
                                     ).style("color:#64748b;font-size:0.82rem;margin-top:4px")
-                                    if result["ambiguous"]:
+                                    if missing or uncertain:
+                                        ui.label(f"{result['scraped']} seen in Oracle").classes("text-sm text-slate-600")
+                                    if missing:
                                         ui.label(
-                                            "Identical-looking charges could not be linked to their previous entries. "
-                                            "Recheck their receipt matches and report assignments."
+                                            f"{missing} not seen on this scrape. Check your saved reports in Oracle."
+                                        ).classes("text-sm text-amber-700 mt-2")
+                                    if uncertain:
+                                        ui.label(
+                                            f"Oracle showed fewer identical charges. All {uncertain} entries in "
+                                            "the affected groups were kept for review."
                                         ).classes("text-sm text-amber-700 mt-2")
                                 with ui.row().classes("items-center justify-end gap-2 w-full mt-3"):
                                     def _close_and_reload():
                                         done_dlg.close()
                                         ui.navigate.to("/transactions", new_tab=False)
+                                    if missing or uncertain:
+                                        ui.link("Review transactions", "/transactions?scrape_review=1")
                                     ui.button("OK", on_click=_close_and_reload).props(
                                         "no-caps unelevated color=primary"
                                     ).classes("action-btn")
@@ -6152,7 +6170,7 @@ def page_transactions(request: Request):
             _clear_selection()
 
         def _filtered_txns() -> list[TransactionRow]:
-            visible = list(all_txns)
+            visible = [t for t in all_txns if t.scrape_issue or not state["scrape_review"]]
             rf = state["report_filter"]
             if rf == "__unassigned__":
                 visible = [t for t in visible if not t.report_id]
@@ -6316,6 +6334,12 @@ def page_transactions(request: Request):
                         on_change=lambda e: _apply_report_filter(e.value),
                     ).props("dense outlined").style("min-width:170px").classes("text-sm")
 
+                    if state["scrape_review"] or any(t.scrape_issue for t in all_txns):
+                        def review_scrape(e):
+                            state["scrape_review"] = e.value
+                            _clear_selection()
+
+                        ui.checkbox("Check in Oracle", value=state["scrape_review"], on_change=review_scrape)
                     ui.element("div").style("flex:1")
 
                     for fval, flabel in [
@@ -6389,6 +6413,12 @@ def page_transactions(request: Request):
                                 ui.label(t.merchant).classes("font-semibold text-slate-800 text-sm").style(
                                     "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
                                 )
+                                if t.scrape_issue:
+                                    reason = ("Fewer identical charges" if t.scrape_issue == "fewer_copies"
+                                              else "Not seen on last scrape")
+                                    ui.label(reason).classes("text-xs text-amber-700").tooltip(
+                                        "Check Oracle for a saved or submitted report. Your matches are preserved."
+                                    )
                             ui.label(t.date).props("data-ea-column=date").classes("text-sm text-slate-600")
                             with ui.element("div").props("data-ea-column=amount").style(
                                 "font-variant-numeric:tabular-nums"
@@ -6735,7 +6765,11 @@ def page_matching(request: Request):
                 ).props("no-caps outline size=sm").classes("action-btn")
                 _bind_receipt_ai_action(
                     auto_match_button, "Auto-Match",
-                    lambda mode: _start_auto_match(report_id=report_filter_id, displayed_default=mode),
+                    lambda mode: _start_auto_match(
+                        report_id=report_filter_id, displayed_default=mode,
+                        visible_ids=([q.transaction.line_id for q in _filtered_queue()]
+                                     if report_filter_id or state["filter"] != "all" or state["search"] else None),
+                    ),
                 )
 
         def _on_match_search(e):

@@ -11,11 +11,13 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from expense_match_normalize import normalize_date_for_match, normalize_merchant
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from persistence.report_history import ReportHistoryStore
 
@@ -128,10 +130,29 @@ def credit_transaction_key(row: dict[str, Any]) -> tuple[str, ...]:
     ))
 
 
+def _scrape_key(row: dict[str, Any]) -> tuple[str, ...]:
+    """Ignore presentation changes, keeping refunds and currencies distinct."""
+    merchant, date, currency, amount = credit_transaction_key(row)
+    amount = " ".join(amount.upper().split()).replace("−", "-")
+    currency = currency.upper()
+    suffix = re.fullmatch(r"(.+?)\s+([A-Z]{3})", amount)
+    if suffix and currency in ("", suffix[2]):
+        amount, currency = suffix.groups()
+    if amount.startswith("(") and amount.endswith(")"):
+        amount = "-" + amount[1:-1]
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", amount):
+        amount = amount.replace(",", "")
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", amount):
+        amount = format(Decimal(amount), "f")
+        if "." in amount:
+            amount = amount.rstrip("0").rstrip(".")
+    return normalize_merchant(merchant), normalize_date_for_match(date), currency, amount
+
+
 def reconcile_scraped_transactions(
     app_dir: Path, rows: list[dict[str, Any]], *, oracle_scope: str, confirm_legacy_scope: bool,
 ) -> dict[str, int]:
-    """Replace the active list with a complete, same-scope Oracle snapshot."""
+    """Merge a verified refresh without pruning local work or guessing which duplicate disappeared."""
     before, meta = load_expense_lines_cache(app_dir)
     previous_scope = meta.get("oracle_scope")
     if before and previous_scope is None and not confirm_legacy_scope:
@@ -144,46 +165,62 @@ def reconcile_scraped_transactions(
             "Use the original account and responsibility to refresh them. No transactions were removed."
         )
 
-    old_rows: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    for row in before:
-        old_rows[credit_transaction_key(row)].append(row)
-    old_counts = Counter({key: len(group) for key, group in old_rows.items()})
-    new_counts = Counter(map(credit_transaction_key, rows))
-    overlap = old_counts & new_counts
-
-    active = []
+    # Keep a queue per charge, including transactions absent on the last refresh.
+    # A duplicate is an additional occurrence, never a reason to invalidate both IDs.
+    existing = defaultdict(list)
+    for line in before:
+        existing[_scrape_key(line)].append(line)
+    counts = Counter(map(_scrape_key, rows))
+    shrinking = {key for key, group in existing.items() if 0 < counts[key] < len(group)}
+    consumed = Counter()
+    merged = []
+    added = 0
     for row in rows:
-        key = credit_transaction_key(row)
-        # A row position cannot distinguish two otherwise identical charges.
-        old = old_rows[key][0] if old_counts[key] == new_counts[key] == 1 else {}
-        reconciled = {**old, **row, "line_id": old.get("line_id") or uuid4().hex}
-        if "merchant_location" not in row:
-            reconciled.pop("merchant_location", None)
-        active.append(reconciled)
+        key = _scrape_key(row)
+        if key in shrinking:
+            # We cannot know which copy disappeared. Retain the entire original
+            # group below, without pairing any approval with a fresh row position.
+            continue
+        ordinal = consumed[key]
+        consumed[key] += 1
+        group = existing[key]
+        if ordinal < len(group):
+            line = dict(group[ordinal])
+        else:
+            line = {"line_id": uuid4().hex}
+            added += 1
+        # Only the portal owns these fields. Never import an ID or overwrite a
+        # classification, receipt decision or description from scraped data.
+        for field in ("merchant_name", "transaction_date", "currency", "amount",
+                      "page_index", "row_index", "merchant_location"):
+            if field in row:
+                line[field] = row[field]
+            else:
+                line.pop(field, None)
+        line.pop("scrape_issue", None)
+        merged.append(line)
 
-    save_expense_lines_cache(app_dir, active, oracle_scope=oracle_scope)
-    prune_receipt_sidecars_after_step2_scrape(app_dir, active)
-    valid_ids = {row["line_id"] for row in active}
-    reports = load_expense_report_groups(app_dir)
-    reports_changed = False
-    for report in reports.values():
-        line_ids = report.get("line_ids")
-        if isinstance(line_ids, list):
-            kept = [lid for lid in line_ids if str(lid) in valid_ids]
-            if kept != line_ids:
-                report["line_ids"] = kept
-                reports_changed = True
-    if reports_changed:
-        save_expense_report_groups(app_dir, reports)
+    uncertain = missing = 0
+    for key, group in existing.items():
+        for old in group[consumed[key]:]:
+            line = dict(old)
+            line.pop("page_index", None)
+            line.pop("row_index", None)
+            if key in shrinking:
+                line["scrape_issue"] = "fewer_copies"
+                uncertain += 1
+            else:
+                line["scrape_issue"] = "not_seen"
+                missing += 1
+            merged.append(line)
 
-    retained = sum(overlap.values())
+    # A single atomic write. Matches, approvals and report memberships still
+    # reference the original IDs and don't need to be rewritten or pruned.
+    save_expense_lines_cache(app_dir, merged, oracle_scope=oracle_scope)
     return {
-        "scraped": len(rows),
-        "before": len(before),
-        "after": len(active),
-        "new": len(active) - retained,
-        "removed": len(before) - retained,
-        "ambiguous": sum(count for key, count in overlap.items() if old_counts[key] > 1 or new_counts[key] > 1),
+        "scraped": len(rows), "before": len(before), "after": len(merged),
+        "preserved": len(before), "new": added, "removed": 0,
+        "ambiguous": uncertain, "not_seen": missing,
     }
 
 

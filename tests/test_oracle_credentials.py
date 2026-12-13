@@ -30,7 +30,6 @@ class ScrapeRecoveryTests(unittest.TestCase):
         scraper.browser_page.is_closed.return_value = False
         scraper.wait_for_step2_credit_card_transactions = Mock()
         scraper.expense_table_go_to_first_page_in_any_frame = Mock()
-        scraper.select_transactions_header_checkbox_in_any_frame = Mock(return_value=True)
         scraper.click_text_in_any_frame = Mock(return_value=True)
         scraper._wait_for_oracle_page_stable = Mock()
         scraper._check_oracle_validation = Mock()
@@ -61,13 +60,14 @@ class ScrapeRecoveryTests(unittest.TestCase):
     def test_retry_on_second_page_does_not_rewind_or_duplicate_first_page(self):
         recover = Mock(return_value=True)
         scraper = self.paginated_scraper(2, on_recovery=recover)
-        scraper.click_text_in_any_frame.side_effect = [True, False, True]
+        scraper._check_oracle_validation.side_effect = [None, RuntimeError("Page loading"), None]
         scraper._scrape_credit_card_transactions()
 
         scraper.expense_table_go_to_first_page_in_any_frame.assert_called_once()
         scraper.click_expense_table_pagination_next_in_any_frame.assert_called_once()
         recover.assert_called_once()
-        self.assertEqual(recover.call_args.args[0], "Transactions: save page 2")
+        self.assertEqual(recover.call_args.args[0], "Transactions: read page 2")
+        scraper.click_text_in_any_frame.assert_not_called()
         self.assertEqual(
             [row["merchant_name"] for row in scraper._scraped_expense_lines],
             ["Merchant 1", "Merchant 2"],
