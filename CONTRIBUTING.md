@@ -16,6 +16,12 @@ the example with a different seller, layout or product, and include a similar
 case that should stay unlinked. Describe the behavior and its limits in release
 notes.
 
+For changes to scanning, classification, matching or report handoff, follow the
+[receipt regression guide](tests/receipts/README.md). Include a small fictional
+reproduction and a near miss for each new failure mode. In the pull request,
+name the case and explain what failed before the fix. If existing coverage is
+sufficient, identify the relevant test.
+
 ## Work on the code or docs
 
 In the app, open **About > Want to contribute code?** and choose **Copy IDE prompt** to get setup help from your IDE's coding assistant. To do it yourself:

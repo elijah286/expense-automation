@@ -1,8 +1,8 @@
 """Replay labeled synthetic receipts without using the app's saved receipt or transaction data.
 
 Run with PYTHONPATH=. python tests/receipt_parity_benchmark.py --check to enforce
-the local baseline. Add --openai with
-an authorized OPENAI_API_KEY to send only these synthetic inputs to GPT-4.1 mini.
+the local baseline. Add --openai with an authorized OPENAI_API_KEY to send only
+these synthetic inputs to GPT-4.1 mini.
 """
 
 from __future__ import annotations

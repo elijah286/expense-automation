@@ -45,6 +45,7 @@ class ReceiptCorpus(unittest.TestCase):
                     path = service.import_uploaded_content(f"{key}-{copy}.pdf", make_pdf(receipt["text"], copy))
                     self.assertIsNotNone(path)
                     paths[path] = key
+            self.assertEqual(set(paths.values()), set(case["receipts"]))
             files = list(paths)
             if reverse:
                 lines.reverse()
