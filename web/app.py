@@ -7317,15 +7317,25 @@ def page_matching(request: Request):
                         ui.label(t.rich_description).classes("text-sm text-slate-700")
 
                 with ui.element("div").classes("detail-panel-body"):
-                    if t.expense_type:
+                    options = svc.get_portal_expense_types()
+                    if options and (t.receipt_missing or not item.display_receipt or not t.expense_type):
+                        def _save_type(event):
+                            if not event.value:
+                                return
+                            try:
+                                svc.set_line_expense_type(t.line_id, event.value)
+                            except ValueError as exc:
+                                ui.notify(str(exc), type="negative")
+                            _refresh_queue()
+                            _render_all()
+
+                        ui.select(options, label="Expense type", value=t.expense_type or None, on_change=_save_type).props(
+                            "outlined dense"
+                        ).classes("w-full mb-3")
+                    elif t.expense_type:
                         ui.label(f"Expense type: {t.expense_type}").classes("text-sm font-semibold text-slate-700 mb-3")
-                    elif item.display_receipt or t.receipt_missing:
-                        if svc.get_portal_expense_types():
-                            ui.label("No expense type yet. Rescan to retry with the available details.").classes(
-                                "text-xs text-amber-700 mb-3"
-                            )
-                        else:
-                            ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-sm mb-3")
+                    else:
+                        ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-sm mb-3")
 
                     # Receipt preview
                     if item.receipt:
@@ -7815,25 +7825,22 @@ def page_submit(request: Request):
                 ):
                     with ui.row().classes("items-center gap-2 mb-1"):
                         ui.icon("warning").classes("text-amber-500").style("font-size:18px")
-                        ui.label("Partial Submission").classes("text-sm font-semibold text-amber-800")
+                        ui.label("Partial Submission" if r.submittable else "Review required").classes(
+                            "text-sm font-semibold text-amber-800"
+                        )
                     if r.submittable:
                         ui.label(
                             f"{r.submittable_lines}/{r.total_lines} transaction"
                             f"{'s are' if r.total_lines != 1 else ' is'} ready to submit. "
-                            f"{r.needs_fix} missing-receipt item"
-                            f"{'s will' if r.needs_fix != 1 else ' will'} be left out."
+                            f"{r.needs_fix} item{'s' if r.needs_fix != 1 else ''} listed below will be left out."
                         ).classes("text-xs text-amber-700")
                     elif r.needs_fix:
                         ui.label(
-                            f"{r.needs_fix} transaction{'s' if r.needs_fix != 1 else ''} "
-                            f"{'have' if r.needs_fix != 1 else 'has'} no receipt and "
-                            f"{'are' if r.needs_fix != 1 else 'is'} not marked as 'receipt missing'. "
-                            "Fix matches or mark items as receipt missing before submitting."
+                            "Select a row below to check its receipt or mark it missing in Matching."
                         ).classes("text-xs text-amber-700")
                     if r.missing_justification:
                         ui.label(
-                            f"{r.missing_justification} transaction(s) still need an expense type from matching. "
-                            "Check the receipt details and rerun matching."
+                            "Select the transactions without an expense type to choose a category in Matching."
                         ).classes("text-xs text-amber-700")
 
                 if r.attention_items:
@@ -7901,8 +7908,12 @@ def page_submit(request: Request):
                         icon="send",
                         on_click=lambda _, gid=g.id, gname=g.name: _do_submit(gid, gname),
                     ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
-                elif r.needs_fix:
-                    def _mark_all_receipt_missing(report_id=g.id, lids=r.needs_fix_line_ids):
+                if r.needs_fix and not pending_sub:
+                    def _mark_all_receipt_missing(report_id=g.id, lids=r.no_receipt_line_ids):
+                        still_missing = svc.get_report_readiness(report_id).no_receipt_line_ids
+                        if lids != still_missing:
+                            ui.navigate.to(f"/submit?report={report_id}")
+                            return
                         for lid in lids:
                             svc.mark_receipt_missing(lid)
                         ui.notify(
@@ -7911,17 +7922,18 @@ def page_submit(request: Request):
                         )
                         ui.navigate.to(f"/submit?report={report_id}")
 
-                    ui.button(
-                        "Mark All Receipt Missing",
-                        icon="do_not_disturb",
-                        on_click=lambda _: _mark_all_receipt_missing(),
-                    ).props("no-caps unelevated size=sm color=amber").classes("action-btn")
+                    if r.no_receipt_line_ids:
+                        ui.button(
+                            f"Mark {len(r.no_receipt_line_ids)} without receipts as missing",
+                            icon="do_not_disturb",
+                            on_click=lambda _, mark=_mark_all_receipt_missing: mark(),
+                        ).props("no-caps outline size=sm color=amber").classes("action-btn")
                     ui.button(
                         "Fix Matches",
                         icon="build",
                         on_click=lambda _, gid=g.id: ui.navigate.to(_matching_missing_url(gid)),
                     ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
-                elif r.missing_justification:
+                elif r.missing_justification and not pending_sub:
                     ui.button(
                         "Review Matching", icon="build",
                         on_click=lambda _, gid=g.id, lid=r.missing_justification_line_ids[0]: ui.navigate.to(

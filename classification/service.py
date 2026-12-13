@@ -16,6 +16,43 @@ def _norm_merchant(value: object) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).lower()
 
 
+# Categories are hints only. Always return a label from the user's Oracle list.
+_VENDOR_HINTS = (
+    (r"uber\s*eats|doordash|grubhub|cafe|café|coffee|restaurant|starbucks|peet'?s|diner|pizza|bakery",
+     ("meals", "employee meals", "meal", "food")),
+    (r"charge\s*point|evgo|electrify america|supercharger", ("ev charging", "transportation", "fuel", "gas")),
+    (r"uber|lyft|taxi|cab|rideshare|metro|transit", ("ground transportation", "transportation", "taxi")),
+    (r"parking|park\s*[&n]\s*zoom", ("parking", "transportation")),
+    (r"enterprise rent|hertz|avis|car rental|rent[- ]a[- ]car", ("car rental", "rental car", "transportation")),
+    (r"airlines?|airways|southwest?|united|jetblue|delta", ("airfare", "air travel")),
+    (r"hotel|motel|marriott|hilton|hyatt|doubletree|sheraton|radisson", ("hotel", "lodging", "accommodation")),
+    (r"office depot|staples|office supply", ("office supplies", "miscellaneous supplies")),
+    (r"pest (?:manag\w*|control)|exterminat\w*", ("pest control", "facilities", "maintenance", "services")),
+)
+
+
+def vendor_expense_type(merchant: object, options: list[str], memory: dict[str, str]) -> str:
+    """Best available category for an unitemized transaction, including refunds."""
+    key = _norm_merchant(merchant)
+    if not key or not options:
+        return ""
+    allowed = {_norm_merchant(label): label for label in options}
+    remembered = allowed.get(_norm_merchant(memory.get(key)))
+    if remembered and not remembered.lower().startswith("miscellaneous"):
+        return remembered
+    for pattern, hints in _VENDOR_HINTS:
+        if not re.search(rf"\b(?:{pattern})\b", key):
+            continue
+        for hint in hints:
+            if hint in allowed:
+                return allowed[hint]
+            for normalized, label in allowed.items():
+                if normalized.startswith(hint + " ("):
+                    return label
+        break
+    return remembered or next((allowed[k] for k in ("miscellaneous", "other", "general expenses") if k in allowed), "")
+
+
 def classify_transactions(
     transactions: list[dict[str, Any]],
     *,

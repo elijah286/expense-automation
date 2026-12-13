@@ -1330,9 +1330,11 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
                         self.assertEqual(item.display_receipt.source_file, first["source_file"])
                         self.assertEqual(item.transaction.expense_type, "Employee meals")
                         self.assertEqual(item.transaction.rich_description, reply["description"])
-                        self.assertIsNone(item.receipt)
-                        self.assertEqual(item.transaction.match_status, "unmatched")
-                        self.assertEqual(self.service.approve_matches(["line-1"]), 0)
+                        # The leading scan has the exact charge and day. Matching and Submit
+                        # resolve it without changing the saved review or approving on read.
+                        self.assertEqual(item.receipt.source_file, first["source_file"])
+                        self.assertEqual(item.transaction.match_status, "medium")
+                        self.assertFalse(item.transaction.approved)
                         self.assertEqual(self.service.approve_all_high_confidence(), 0)
                         saved = load_receipt_line_matches(self.root)["line-1"]
                         self.assertNotIn("suggested_expense_type", saved)

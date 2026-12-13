@@ -68,6 +68,39 @@ def scrape(*, confirm_legacy_scope, on_status, browser_window, **kwargs):
         oracle_scope="synthetic-scope", confirm_legacy_scope=confirm_legacy_scope,
     )
 module.svc.run_scrape = scrape
+
+@module.app.post("/test/submission")
+def submission_fixture():
+    from PIL import Image
+    from expense_lines_cache import save_analyses_snapshot, save_receipt_line_matches
+    from persistence.atomic_json import atomic_write_json
+    svc = module.svc
+    group = svc.create_expense_report_group("Test report")
+    rows = [{"line_id": str(i), "merchant_name": merchant, "amount": amount,
+             "currency": "USD", "transaction_date": "2026-09-10"}
+            for i, (merchant, amount) in enumerate([("Players Restaurant", "5.00"), ("Uber Trip", "12.00"),
+                                                   ("Southwest", "69.00")])]
+    save_expense_lines_cache(app_dir, rows)
+    svc.assign_transactions_to_report(["0", "1", "2"], group.id)
+    atomic_write_json(svc._settings_path(), {"portal_expense_types": ["Meals", "Airfare", "Transportation"]})
+    path = str(app_dir / "dinner.png")
+    Image.new("RGB", (80, 100), "white").save(path)
+    save_analyses_snapshot(app_dir, [{"source_file": path, "vendor": "Hotel Dining",
+                                     "total_amount": 5.0, "currency": "USD", "receipt_date": "2026-09-10"}])
+    proposal = {"decision": "review", "reason": "Check seller", "review_receipts": [path],
+                "suggestion_scores": {path: 66}, "suggestion_details": {"source_file": path,
+                "suggested_expense_type": "Meals"}}
+    save_receipt_line_matches(app_dir, {"0": proposal, "2": proposal})
+    svc.mark_receipt_missing("1")
+    svc.get_settings = lambda: {"oracle_login_saved": True}
+    svc.run_submission = lambda *args, **kwargs: {"submitted": False}
+    return group.id
+
+@module.app.get("/test/approved")
+def confirmed():
+    from expense_lines_cache import load_approved_matches
+    return sorted(load_approved_matches(app_dir))
+
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -212,6 +245,25 @@ class TransactionsBrowserTests(unittest.TestCase):
             select_all.click()
             expect(page.get_by_text("6 selected", exact=True)).to_have_count(0)
             expect(checkbox("Bravo Trip")).not_to_be_checked()
+
+    def test_submit_uses_matching_receipt_without_another_review_step(self):
+        with self._transactions_page() as page:
+            report = page.request.post("/test/submission").json()
+            page.goto(f"/matching?report={report}&line=1")
+            rail = page.locator(".detail-side-drawer")
+            expect(rail.get_by_text("Transportation", exact=True)).to_be_visible()
+            rail.get_by_role("combobox").click()
+            page.get_by_role("option", name="Meals", exact=True).click()
+            expect(rail.get_by_text("Meals", exact=True)).to_be_visible()
+            page.goto(f"/submit?report={report}")
+            expect(page.get_by_text("No receipt matched")).to_have_count(0)
+            expect(page.get_by_text("Receipt amount differs", exact=False)).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile("Mark .*missing", re.I))).to_have_count(0)
+            self.assertEqual(page.request.get("/test/approved").json(), [])
+            page.get_by_role("button", name="Submit 2 Ready", exact=True).click()
+            page.get_by_role("button", name="VPN is on", exact=True).click()
+            expect(page.get_by_text("receipt(s) approved", exact=False)).to_be_visible()
+            self.assertEqual(page.request.get("/test/approved").json(), ["0"])
 
     def test_column_changes_preserve_selection_and_survive_sorting(self):
         with self._transactions_page() as page:

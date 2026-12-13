@@ -138,7 +138,7 @@ def payment_reference(match: dict[str, Any]) -> dict[str, str]:
 
 def receipt_reservations(
     analyses: list[dict[str, Any]], approved: dict[str, dict[str, Any]], matches: dict[str, dict[str, Any]],
-    *, excluding: str = "",
+    *, excluding: str = "", include_low_confidence: bool = False,
 ) -> dict[str, set[str]]:
     """Reserve the whole file when the saved payment no longer has matching evidence."""
     by_path = {str(receipt.get("source_file") or "").strip(): receipt for receipt in analyses}
@@ -149,7 +149,7 @@ def receipt_reservations(
             path = str(match.get(field) or "").strip()
             if not path or lid == excluding:
                 continue
-            if field == "best_receipt":
+            if field == "best_receipt" and not include_low_confidence:
                 try:
                     if not float(match.get("confidence") or 0) >= 0.60:
                         continue

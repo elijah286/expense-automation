@@ -54,12 +54,13 @@ from expense_lines_cache import (
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled, OracleRecovery
 from browser.runtime import BrowserWindow
+from classification.service import vendor_expense_type
 from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
 from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_details import suggest_receipt_details, valid_rich_description
-from matching.recommendations import rank_suggestions
+from matching.recommendations import rank_suggestions, review_payment
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from local_qwen import LocalResourceError, local_resource_message
@@ -89,6 +90,18 @@ def _line_expense_type(match: dict, options: list[str]) -> str:
     suggested = match.get("suggested_expense_type")
     eligible = match.get("best_receipt") or _receipt_missing_marked(match.get("reason"))
     return suggested if eligible and isinstance(suggested, str) and suggested in options else ""
+
+
+def _transaction_type(line: dict, match: dict, options: list[str], memory: dict[str, str]) -> str:
+    """A vendor guess supplies a category only. It never declares a receipt missing."""
+    if match.get("best_receipt"):
+        return _line_expense_type(match, options)
+    saved = match.get("suggested_expense_type")
+    if saved in options:
+        return saved
+    if match.get("review_receipts"):
+        return ""
+    return vendor_expense_type(line.get("merchant_name"), options, memory)
 
 
 def _suggestion_details(match: dict, options: list[str], rich: bool) -> dict[str, str]:
@@ -283,6 +296,7 @@ class ReportReadiness:
     receipt_missing_marked: int = 0
     needs_fix: int = 0
     needs_fix_line_ids: list[str] = field(default_factory=list)
+    no_receipt_line_ids: list[str] = field(default_factory=list)
     missing_justification: int = 0
     missing_justification_line_ids: list[str] = field(default_factory=list)
     attention_items: list[AttentionItem] = field(default_factory=list)
@@ -648,11 +662,12 @@ class ExpenseService:
     def get_transactions(self) -> list[TransactionRow]:
         lines, _ = load_expense_lines_cache(self.app_dir)
         inactive = inactive_receipt_filter(self.app_dir)
-        matches, approved = self._active_receipt_links(inactive)
         settings = self._load_settings_raw()
         rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
         options = _clean_expense_type_options(settings.get("portal_expense_types"))
+        matches, approved, issues = self._resolved_receipt_links(lines, options, inactive=inactive)
         rich = settings.get("generate_rich_descriptions") is True
+        vendor_types = load_vendor_expense_types_flat(self.app_dir)
         grouped_map = self.get_grouped_line_ids()
         report_groups = {g.id: g.name for g in self.get_expense_report_groups()}
 
@@ -674,7 +689,7 @@ class ExpenseService:
             status = confidence_level(conf) if has_file else ("unmatched" if checked else "not_scanned")
 
             merchant = str(line.get("merchant_name", "")).strip()
-            etype = _line_expense_type(m, options)
+            etype = _transaction_type(line, m, options, vendor_types)
 
             rid = grouped_map.get(lid, "")
             rname = report_groups.get(rid, "") if rid else ""
@@ -696,7 +711,7 @@ class ExpenseService:
                 currency=str(line.get("currency", "USD")).strip(),
                 match_status=status,
                 match_confidence=conf if has_file else 0.0,
-                match_reason=reason,
+                match_reason=issues.get(lid, reason),
                 translated_merchant_name=str(m.get("translated_merchant_name") or "").strip(),
                 matched_receipt=best,
                 has_rejections=lid in rejected,
@@ -783,8 +798,9 @@ class ExpenseService:
         Only includes line_ids that still exist in the transaction cache so
         that deleting a transaction immediately un-matches its receipt.
         """
-        matches = load_receipt_line_matches(self.app_dir, inactive_receipt=inactive)
-        valid_ids = self._get_valid_line_ids()
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        matches, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
+        valid_ids = {str(line.get("line_id") or "").strip() for line in lines}
         match_map: dict[str, list[str]] = {}
         for lid, block in matches.items():
             if lid not in valid_ids:
@@ -805,6 +821,71 @@ class ExpenseService:
             if not inactive(str(match.get("source_file") or ""))
         }
         return matches, approved
+
+    def _resolved_receipt_links(
+        self, lines: list[dict], options: list[str], *, inactive: Callable[[str], bool] | None = None,
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, str]]:
+        """Resolve the leading receipt once for Matching, approval and Submit, without writing on read."""
+        inactive = inactive or inactive_receipt_filter(self.app_dir)
+        matches, approved = self._active_receipt_links(inactive)
+        proposals: dict[str, dict] = {}
+        issues: dict[str, str] = {}
+        if not any(m.get("review_receipts") and not m.get("best_receipt") for m in matches.values()):
+            return matches, approved, issues
+        state = self._read_receipt_library()
+        library = self._receipt_library(inactive, state=state, for_work=True)
+        scans = [row for row in library.values() if row is not None]
+        reserved = receipt_reservations(scans, approved, matches, include_low_confidence=True)
+        rejected = state.get("rejected_receipts") or {}
+        for line in lines:
+            lid = str(line.get("line_id") or "").strip()
+            match = matches.get(lid, {})
+            paths = match.get("review_receipts")
+            if not isinstance(paths, list) or not paths or match.get("best_receipt"):
+                continue
+            if not lid or _receipt_missing_marked(match.get("reason")):
+                continue
+            path = next((p for p in paths if isinstance(p, str) and p in library and _receipt_file_exists(p)), "")
+            scan = library.get(path)
+            if not scan:
+                issues[lid] = "Suggested receipt unavailable. Choose another original or rescan it."
+                continue
+            if (match.get("reason") == "Rejected by user." or _pair_identity(line, scan) in rejected.get(lid, ())
+                    or lid in approved):
+                issues[lid] = "Check the previous receipt decision in Matching."
+                continue
+            details = _suggestion_details(match, options, rich=True)
+            if details.pop("source_file", None) != path:
+                details = {}
+            # Keep the visible type in the report counts even if a payment needs review.
+            if category := details.get("suggested_expense_type"):
+                match["suggested_expense_type"] = category
+            elif match.get("suggested_expense_type") in options:
+                details["suggested_expense_type"] = match["suggested_expense_type"]
+            payment, issue = review_payment(line, scan, match)
+            if issue:
+                issues[lid] = issue
+                continue
+            if payment_is_reserved(reserved, path, payment):
+                issues[lid] = "This payment is already linked to another transaction."
+                continue
+            hints = match.get("suggestion_reasons")
+            reason = hints.get(path) if isinstance(hints, dict) else None
+            proposals[lid] = {
+                "best_receipt": path, "confidence": match["suggestion_scores"][path] / 100,
+                "reason": reason or "Receipt amount and purchase date agree with this charge.",
+                "auto_matched": True, **details,
+                **({"receipt_payment": payment} if payment else {}),
+            }
+
+        # A single payment cannot be claimed by two transactions, even across reports.
+        counts = Counter((p["best_receipt"], p.get("receipt_payment")) for p in proposals.values())
+        for lid, proposal in proposals.items():
+            if counts[proposal["best_receipt"], proposal.get("receipt_payment")] > 1:
+                issues[lid] = "Multiple transactions suggest the same payment. Choose the correct link."
+            else:
+                matches[lid] = proposal
+        return matches, approved, issues
 
     def _read_receipt_library(self) -> dict[str, Any]:
         try:
@@ -995,9 +1076,8 @@ class ExpenseService:
                 receipts_by_path[path] for path in t.review_receipts
                 if path in receipts_by_path and receipts_by_path[path].scannable
             ] if not (receipt or t.receipt_missing or t.receipt_unavailable) else []
-            # Only the review view uses provisional details, and only for the original on display.
+            # Keep the preview description bound to its original.
             if alternatives and alternatives[0].source_file == t.suggestion_details.get("source_file"):
-                t.expense_type = t.suggestion_details.get("suggested_expense_type", "")
                 t.rich_description = t.suggestion_details.get("rich_description", "")
             items.append(MatchReviewItem(transaction=t, receipt=receipt, alternatives=alternatives))
 
@@ -1010,27 +1090,39 @@ class ExpenseService:
     # ------------------------------------------------------------------
 
     def approve_match(self, line_id: str) -> None:
-        with self._state_lock:
-            matches, approved = self._active_receipt_links()
-            best = str(matches.get(line_id, {}).get("best_receipt") or "").strip()
-            if _receipt_file_exists(best):
-                approved[line_id] = {"source_file": best, "approved": True, **payment_reference(matches[line_id])}
-                save_approved_matches(self.app_dir, approved)
+        self.approve_matches([line_id])
 
     def approve_matches(self, line_ids: list[str]) -> int:
+        return self._approve_receipts(line_ids)
+
+    def _approve_receipts(self, line_ids: list[str] | None) -> int:
+        """Approve selected matches, or only high-confidence ones when no selection is supplied."""
         with self._state_lock:
-            matches, approved = self._active_receipt_links()
-            count = 0
-            for line_id in line_ids:
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            matches, approved, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types())
+            if line_ids is None:
+                matches = {lid: row for lid, row in matches.items() if _float_safe(row.get("confidence")) >= 0.85}
+                scans = load_analyses_snapshot(self.app_dir)
+            updates = {}
+            selected = matches.keys() if line_ids is None else line_ids
+            for line_id in selected:
                 lid = str(line_id).strip()
-                best = str(matches.get(lid, {}).get("best_receipt") or "").strip()
+                match = matches.get(lid, {})
+                best = str(match.get("best_receipt") or "").strip()
                 if not lid or not _receipt_file_exists(best) or approved.get(lid, {}).get("source_file") == best:
                     continue
-                approved[lid] = {"source_file": best, "approved": True, **payment_reference(matches[lid])}
-                count += 1
-            if count:
+                if line_ids is None:
+                    reserved = receipt_reservations(scans, approved, matches, excluding=lid)
+                    if payment_is_reserved(reserved, best, payment_reference(match).get("receipt_payment", "")):
+                        continue
+                approved[lid] = {"source_file": best, "approved": True, **payment_reference(match)}
+                updates[lid] = match
+            if updates:
+                saved = load_receipt_line_matches(self.app_dir)
+                saved.update(updates)
+                save_receipt_line_matches(self.app_dir, saved)
                 save_approved_matches(self.app_dir, approved)
-            return count
+            return len(updates)
 
     def unapprove_matches(self, line_ids: list[str]) -> int:
         approved = load_approved_matches(self.app_dir)
@@ -1058,8 +1150,9 @@ class ExpenseService:
         with self._state_lock:
             matches = load_receipt_line_matches(self.app_dir)
             if line_id in matches:
-                path = matches[line_id].get("best_receipt")
                 lines, _ = load_expense_lines_cache(self.app_dir)
+                resolved, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types())
+                path = resolved.get(line_id, {}).get("best_receipt")
                 line = next((row for row in lines if row.get("line_id") == line_id), None)
                 scan = next((row for row in load_analyses_snapshot(self.app_dir)
                              if row.get("source_file") == path), None)
@@ -1095,10 +1188,20 @@ class ExpenseService:
         """Flag a transaction as 'receipt missing' so it can proceed without a receipt file."""
         with self._state_lock:
             matches = load_receipt_line_matches(self.app_dir)
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            line = next((row for row in lines if row.get("line_id") == line_id), {})
+            options = self.get_portal_expense_types()
+            previous = matches.get(line_id, {})
+            # Do not carry a category inferred from a discarded receipt into this charge.
+            category = _transaction_type(
+                line, {} if previous.get("best_receipt") or previous.get("review_receipts") else previous,
+                options, load_vendor_expense_types_flat(self.app_dir),
+            )
             matches[line_id] = {
                 "best_receipt": None,
                 "confidence": 0.0,
                 "reason": _USER_MARKED_RECEIPT_MISSING,
+                **({"suggested_expense_type": category} if category else {}),
             }
             save_receipt_line_matches(self.app_dir, matches)
             approved = load_approved_matches(self.app_dir)
@@ -1111,10 +1214,19 @@ class ExpenseService:
         with self._state_lock:
             matches = load_receipt_line_matches(self.app_dir)
             entry = matches.get(line_id, {})
-            reason = str(entry.get("reason", "")).lower()
-            if "receipt missing" in reason:
+            if _receipt_missing_marked(entry.get("reason")):
                 matches.pop(line_id, None)
                 save_receipt_line_matches(self.app_dir, matches)
+
+    def set_line_expense_type(self, line_id: str, category: str) -> None:
+        """Correct a category without changing the receipt decision or approving a line."""
+        with self._state_lock:
+            if category not in self.get_portal_expense_types() or line_id not in self._get_valid_line_ids():
+                raise ValueError("This transaction or expense type is no longer available.")
+            matches = load_receipt_line_matches(self.app_dir)
+            row = matches.setdefault(line_id, {})
+            row["suggested_expense_type"] = category
+            save_receipt_line_matches(self.app_dir, matches)
 
     def set_manual_match(self, line_id: str, receipt_path: str) -> None:
         with self._state_lock:
@@ -1161,23 +1273,7 @@ class ExpenseService:
             save_approved_matches(self.app_dir, approved)
 
     def approve_all_high_confidence(self) -> int:
-        with self._state_lock:
-            matches, approved = self._active_receipt_links()
-            analyses = load_analyses_snapshot(self.app_dir)
-            count = 0
-            eligible = {lid: row for lid, row in matches.items() if _float_safe(row.get("confidence")) >= 0.85}
-            for lid, m in eligible.items():
-                best = str(m.get("best_receipt") or "").strip()
-                if _receipt_file_exists(best) and approved.get(lid, {}).get("source_file") != best:
-                    # Do not bulk-accept a payment twice from an older match cache.
-                    reserved = receipt_reservations(analyses, approved, eligible, excluding=lid)
-                    if payment_is_reserved(reserved, best, payment_reference(m).get("receipt_payment", "")):
-                        continue
-                    approved[lid] = {"source_file": best, "approved": True, **payment_reference(m)}
-                    count += 1
-            if count:
-                save_approved_matches(self.app_dir, approved)
-            return count
+        return self._approve_receipts(None)
 
     # ------------------------------------------------------------------
     # Expense report groups
@@ -1281,110 +1377,67 @@ class ExpenseService:
         return mapping
 
     def get_report_readiness(self, report_id: str) -> ReportReadiness:
-        """Check whether a report is ready to submit.
+        """Preview the same card lines that submission will prepare, without approving them."""
+        return self._report_plan(report_id)[0]
 
-        A line is OK if it has a receipt file on disk OR its match reason
-        indicates it was explicitly marked 'receipt missing'.
-        """
-        groups = load_expense_report_groups(self.app_dir)
-        group = groups.get(report_id)
+    def _report_plan(self, report_id: str) -> tuple[ReportReadiness, dict[str, dict]]:
+        group = load_expense_report_groups(self.app_dir).get(report_id)
         if not group:
-            return ReportReadiness()
-
-        line_ids = group.get("line_ids", [])
-        lid_set = {str(x).strip() for x in line_ids if str(x).strip()}
-        if not lid_set:
-            return ReportReadiness(
-                submission_status=get_report_submission_status(self.app_dir, report_id),
-            )
-
+            return ReportReadiness(), {}
+        ids = {str(x).strip() for x in group.get("line_ids", []) if str(x).strip()}
+        report = ReportReadiness(total_lines=len(ids), submission_status=get_report_submission_status(self.app_dir, report_id))
+        if not ids:
+            return report, {}
         lines, _ = load_expense_lines_cache(self.app_dir)
-        lines_by_id = {str(l.get("line_id", "")).strip(): l for l in lines if isinstance(l, dict)}
-        matches, approved = self._active_receipt_links()
+        by_id = {str(line.get("line_id") or "").strip(): line for line in lines}
         options = self.get_portal_expense_types()
-
-        with_receipt = 0
-        receipt_missing_marked = 0
-        matched_count = 0
-        approved_count = 0
-        classified_count = 0
-        submittable_line_ids: set[str] = set()
-        needs_fix: list[str] = []
-        missing_justification: list[str] = []
-        attention: list[AttentionItem] = []
-
-        for lid in sorted(lid_set):
-            m = matches.get(lid, {})
-            best = str(m.get("best_receipt") or "").strip()
-            reason = str(m.get("reason") or "").strip().lower()
-            conf = _float_safe(m.get("confidence"))
-            is_receipt_missing = "receipt missing" in reason
-
-            line = lines_by_id.get(lid, {})
-            merchant = str(line.get("merchant_name", "")).strip()
-            etype = _line_expense_type(m, options)
-
-            if best:
-                matched_count += 1
-                if lid in approved:
-                    approved_count += 1
-            elif is_receipt_missing:
-                matched_count += 1
-                approved_count += 1
-            if etype:
-                classified_count += 1
-
-            if best and Path(best).expanduser().is_file():
-                with_receipt += 1
-                submittable_line_ids.add(lid)
-            elif is_receipt_missing:
-                receipt_missing_marked += 1
-                submittable_line_ids.add(lid)
+        memory = load_vendor_expense_types_flat(self.app_dir)
+        matches, approved, issues = self._resolved_receipt_links(lines, options)
+        staged = {}
+        for lid in sorted(ids):
+            line = by_id.get(lid, {})
+            match = matches.get(lid, {})
+            best = str(match.get("best_receipt") or "").strip()
+            missing = _receipt_missing_marked(match.get("reason"))
+            category = _transaction_type(line, match, options, memory)
+            issue = ""
+            if missing:
+                report.receipt_missing_marked += 1
+                report.approved += 1
+            elif _receipt_file_exists(best):
+                report.with_receipt += 1
+                report.approved += approved.get(lid, {}).get("source_file") == best
             else:
-                needs_fix.append(lid)
-                if not best:
-                    issue = "No receipt matched"
-                elif conf < 0.60:
-                    issue = f"Low confidence ({int(conf * 100)}%)"
-                else:
+                report.needs_fix_line_ids.append(lid)
+                if best:
                     issue = "Receipt file missing from disk"
-                attention.append(AttentionItem(
-                    line_id=lid,
-                    merchant=merchant,
-                    date=str(line.get("transaction_date", "")).strip(),
-                    amount=str(line.get("amount", "")).strip(),
-                    currency=str(line.get("currency", "USD")).strip(),
-                    issue=issue,
-                ))
+                elif lid in issues:
+                    issue = issues[lid]
+                else:
+                    report.no_receipt_line_ids.append(lid)
+                    issue = "No receipt matched"
 
-            if not etype and lid in submittable_line_ids:
-                missing_justification.append(lid)
-                attention.append(AttentionItem(
-                    line_id=lid,
-                    merchant=merchant,
-                    date=str(line.get("transaction_date", "")).strip(),
-                    amount=str(line.get("amount", "")).strip(),
-                    currency=str(line.get("currency", "USD")).strip(),
-                    issue="No expense type yet. Rerun matching with available receipt details.",
+            if category:
+                report.classified += 1
+            if not issue:
+                report.matched += 1
+                if category:
+                    staged[lid] = {**match, "suggested_expense_type": category}
+                else:
+                    report.missing_justification_line_ids.append(lid)
+                    issue = "Choose an expense type in Matching." if options else "Add your Oracle expense types in Settings."
+            if issue:
+                report.attention_items.append(AttentionItem(
+                    line_id=lid, merchant=str(line.get("merchant_name") or ""),
+                    date=str(line.get("transaction_date") or ""), amount=str(line.get("amount") or ""),
+                    currency=str(line.get("currency") or "USD"), issue=issue,
                 ))
-
-        return ReportReadiness(
-            ready=len(needs_fix) == 0 and len(missing_justification) == 0 and len(lid_set) > 0,
-            submittable=bool(submittable_line_ids) and len(missing_justification) == 0,
-            total_lines=len(lid_set),
-            submittable_lines=len(submittable_line_ids),
-            matched=matched_count,
-            approved=approved_count,
-            classified=classified_count,
-            with_receipt=with_receipt,
-            receipt_missing_marked=receipt_missing_marked,
-            needs_fix=len(needs_fix),
-            needs_fix_line_ids=needs_fix,
-            missing_justification=len(missing_justification),
-            missing_justification_line_ids=missing_justification,
-            attention_items=attention,
-            submission_status=get_report_submission_status(self.app_dir, report_id),
-        )
+        report.needs_fix = len(report.needs_fix_line_ids)
+        report.missing_justification = len(report.missing_justification_line_ids)
+        report.submittable_lines = len(staged)
+        report.ready = len(staged) == len(ids)
+        report.submittable = bool(staged) and not report.missing_justification
+        return report, staged
 
     def delete_report_completely(self, report_id: str) -> dict[str, Any]:
         """Delete a report, its transactions, and associated receipt documents.
@@ -1556,60 +1609,33 @@ class ExpenseService:
             )
 
     def prepare_report_for_submission(self, report_id: str) -> dict[str, Any]:
-        """Approve all matched lines in this report so they are ready for Oracle automation.
+        """Persist the reviewed receipt, payment and type together before building the Oracle payload."""
+        with self._state_lock:
+            if report_id not in load_expense_report_groups(self.app_dir):
+                return {"error": "Report not found"}
+            report, staged = self._report_plan(report_id)
+            if not report.total_lines:
+                return {"error": "Report has no transactions"}
+            if report.missing_justification:
+                return {"error": f"{report.missing_justification} transaction(s) still need an expense type."}
+            if not staged:
+                return {"error": "Report has no transactions ready to submit"}
 
-        Returns summary of what was approved. Lines marked receipt-missing are
-        left without an approval entry (Oracle will get 'Original Receipt Missing').
-        Lines without a usable receipt and without a receipt-missing flag are
-        skipped during submission.
-        """
-        groups = load_expense_report_groups(self.app_dir)
-        group = groups.get(report_id)
-        if not group:
-            return {"error": "Report not found"}
-
-        line_ids = group.get("line_ids", [])
-        lid_set = {str(x).strip() for x in line_ids if str(x).strip()}
-        if not lid_set:
-            return {"error": "Report has no transactions"}
-
-        options = self.get_portal_expense_types()
-        matches, approved = self._active_receipt_links()
-        receipt_approved = 0
-        receipt_missing_marked = 0
-        skipped_missing_receipt = 0
-        missing_type = 0
-
-        for lid in lid_set:
-            m = matches.get(lid, {})
-            reason = str(m.get("reason") or "").strip().lower()
-            etype = _line_expense_type(m, options)
-            if "receipt missing" in reason:
-                receipt_missing_marked += 1
-                missing_type += not etype
-                continue
-            best = str(m.get("best_receipt") or "").strip()
-            if best and Path(best).expanduser().is_file():
-                approved[lid] = {"source_file": best, "approved": True, **payment_reference(m)}
-                receipt_approved += 1
-                missing_type += not etype
-            else:
-                skipped_missing_receipt += 1
-
-        if missing_type:
-            return {"error": f"{missing_type} transaction(s) have no expense type. Rerun matching before submitting."}
-        save_approved_matches(self.app_dir, approved)
-        ready_total = receipt_approved + receipt_missing_marked
-        if ready_total <= 0:
-            return {"error": "Report has no transactions ready to submit"}
-        return {
-            "approved": receipt_approved,
-            "receipt_missing_marked": receipt_missing_marked,
-            "skipped_missing_receipt": skipped_missing_receipt,
-            "classified": ready_total,
-            "ready_total": ready_total,
-            "total": len(lid_set),
-        }
+            matches = load_receipt_line_matches(self.app_dir)
+            approved = load_approved_matches(self.app_dir)
+            for lid, match in staged.items():
+                if best := match.get("best_receipt"):
+                    approved[lid] = {"source_file": best, "approved": True, **payment_reference(match)}
+                else:
+                    approved.pop(lid, None)
+            matches.update(staged)
+            save_receipt_line_matches(self.app_dir, matches)
+            save_approved_matches(self.app_dir, approved)
+            return {
+                "approved": report.with_receipt, "receipt_missing_marked": report.receipt_missing_marked,
+                "skipped_missing_receipt": report.needs_fix, "classified": len(staged),
+                "ready_total": len(staged), "total": report.total_lines,
+            }
 
     def _recover_printed_match_fields(
         self, lines: list[dict[str, Any]], analyses: list[dict[str, Any]], available: list[dict[str, Any]],
@@ -1768,8 +1794,8 @@ class ExpenseService:
     def _save_matching_results(self, matches: dict[str, dict[str, Any]], analyses: list[dict]) -> None:
         with self._state_lock:
             # Matching can span several minutes. Recheck the evidence before publishing links.
-            previous = load_receipt_line_matches(self.app_dir)
-            approved = load_approved_matches(self.app_dir)
+            inactive = inactive_receipt_filter(self.app_dir)
+            previous, approved = self._active_receipt_links(inactive)
             current = {r.get("source_file"): _scan_identity(r) for r in load_analyses_snapshot(self.app_dir)}
             original = {r.get("source_file"): _scan_identity(r) for r in analyses}
             rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
@@ -1798,7 +1824,7 @@ class ExpenseService:
                         matches[lid] = previous[lid]
                     else:
                         del matches[lid]
-            _exclude_archived_matches(matches, inactive_receipt_filter(self.app_dir))
+            _exclude_archived_matches(matches, inactive)
             for lid in matches.keys() - self._get_valid_line_ids():
                 matches.pop(lid)
             save_receipt_line_matches(self.app_dir, matches)
@@ -1813,13 +1839,15 @@ class ExpenseService:
         from web.activity_log import activity_log
 
         options = self.get_portal_expense_types()
+        memory = load_vendor_expense_types_flat(self.app_dir)
         by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
+        updates: dict[str, tuple[dict, dict[str, Any]]] = {}
         pending = []
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             path = str(match.get("best_receipt") or "")
             preview = None
-            if not path and not _receipt_missing_marked(match.get("reason")):
+            if not path and not _receipt_missing_marked(match.get("reason")) and match.get("review_receipts"):
                 paths = match.get("review_receipts")
                 if not isinstance(paths, list):
                     continue
@@ -1831,22 +1859,26 @@ class ExpenseService:
                     preview = {"source_file": path}
             elif path and not _receipt_file_exists(path):
                 continue
+            elif not path and (not match or not line.get("merchant_name")):
+                continue
             details = preview if preview is not None else match
             needs_type = bool(options) and details.get("suggested_expense_type") not in options
+            if needs_type and not path and (guess := vendor_expense_type(line.get("merchant_name"), options, memory)):
+                updates[str(line["line_id"]).strip()] = (match, {"suggested_expense_type": guess})
+                continue
             needs_description = ai.generate_rich_descriptions and bool(path) and not valid_rich_description(
                 details.get("rich_description"),
             )
             if needs_type or needs_description:
                 pending.append((line, match, path, preview))
-        if not pending:
+        if not pending and not updates:
             return
         if not options:
             activity_log.emit("warning", "Add your Oracle expense types in Settings to suggest categories.")
-        if ai.mode == "openai" and not ai.api_key:
+        if pending and ai.mode == "openai" and not ai.api_key:
             activity_log.emit("warning", ai.missing_key_message)
-            return
+            pending.clear()
 
-        updates: dict[str, tuple[dict, dict[str, Any]]] = {}
         resource_failure = ""
         for i, (line, match, path, preview) in enumerate(pending, start=1):
             if activity_log.is_cancel_requested():
@@ -1900,6 +1932,19 @@ class ExpenseService:
                 "Review missing categories and descriptions before submitting."
             )
 
+    def _classify_without_receipts(self, lines: list[dict], matches: dict, ai: ReceiptAIConfig) -> bool:
+        """Categorize unlinked charges without replacing existing receipt decisions."""
+        candidates = [
+            line for line in lines if line.get("merchant_name") and line.get("line_id")
+            and not matches.get(line["line_id"], {}).get("best_receipt")
+        ]
+        if not candidates or not self.get_portal_expense_types():
+            return False
+        for line in candidates:
+            matches.setdefault(line["line_id"], {"decision": "no_match", "reason": "No receipts scanned."})
+        self._save_matches_with_details(candidates, [], matches, ai)
+        return True
+
     def run_full_matching_pipeline(self, on_status=None, *, ai: ReceiptAIConfig | None = None) -> dict[str, Any]:
         """Match by rule first, then use the selected model for remaining items."""
         from local_qwen import LocalScanCancelled
@@ -1932,7 +1977,9 @@ class ExpenseService:
                 on_status(f"REVIEW REQUIRED: {warning}")
             else:
                 activity_log.emit("warning", warning)
-        if not analyses and not any(_receipt_missing_marked(m.get("reason")) for m in existing_matches.values()):
+        if not analyses:
+            if self._classify_without_receipts(lines, existing_matches, ai or self.get_receipt_ai_config()):
+                return {"deterministic_updated": 0, "llm_updated": 0, "total": len(lines), **input_notice}
             error = "No available receipts have been scanned."
             activity_log.emit("error", error)
             return {"error": error, **input_notice}
@@ -1987,14 +2034,13 @@ class ExpenseService:
 
         if ai.mode == "openai" and not ai.api_key:
             rank_suggestions(targets, available_analyses, existing_matches, approved, aliases)
-        self._save_matching_results(existing_matches, analyses)
+            self._save_matches_with_details(lines, analyses, existing_matches, ai)
+        else:
+            self._save_matching_results(existing_matches, analyses)
         det_updated = len(deterministic_ids)
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
 
         # -- Phase 2: LLM for remaining --
-        if not analyses:
-            self._save_matches_with_details(lines, analyses, existing_matches, ai)
-            return {"deterministic_updated": det_updated, "llm_updated": 0, "total": len(lines), **input_notice}
         if ai.mode == "openai" and not ai.api_key:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
             return {
@@ -2215,7 +2261,8 @@ class ExpenseService:
             log(f"No transactions needed rescanning; kept {len(selected_lines)} approved or marked receipt missing.")
             return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
         if not analyses:
-            self._save_matches_with_details(selected_lines, analyses, matches, ai)
+            if self._classify_without_receipts(selected_lines, matches, ai):
+                return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
             return {"error": "No available receipts have been scanned. Existing matches were not changed.", **input_notice}
         previous = {lid: matches.pop(lid) for lid in lid_set if lid in matches}
 
@@ -3105,6 +3152,7 @@ class ExpenseService:
         matches, approved = self._active_receipt_links()
         options = _clean_expense_type_options(raw.get("portal_expense_types"))
         rich = raw.get("generate_rich_descriptions") is True
+        memory = load_vendor_expense_types_flat(self.app_dir)
 
         submission_lines: list[SubmissionLine] = []
         assisted_receipts: dict[str, str] = {}
@@ -3116,18 +3164,13 @@ class ExpenseService:
                 continue
 
             m = matches.get(lid, {})
-            reason = str(m.get("reason") or "").strip().lower()
-            is_missing = "receipt missing" in reason
-
-            receipt_path: str | None = None
-            if lid in approved:
-                receipt_path = str(approved[lid].get("source_file", "") or "").strip() or None
-
-            if not receipt_path and not is_missing:
+            is_missing = _receipt_missing_marked(m.get("reason"))
+            accepted = _approved_receipt_match(m, approved.get(lid, {}))
+            receipt_path = None if is_missing else accepted.get("best_receipt")
+            if not is_missing and not _receipt_file_exists(receipt_path):
                 continue
 
-            accepted = _approved_receipt_match(m, approved.get(lid, {}))
-            expense_type = _line_expense_type(accepted, options)
+            expense_type = _transaction_type(line, accepted, options, memory)
             if not expense_type:
                 missing_type += 1
                 continue

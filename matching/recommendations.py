@@ -12,6 +12,41 @@ from matching.pipeline import (
     merchant_name_similarity, receipt_match_evidence,
 )
 from matching.receipt_place import compatible_symbol
+from matching.receipt_dates import shows_cancellation
+
+
+def review_payment(line: dict, scan: dict, match: dict) -> tuple[str, str]:
+    """Return the payment key and any reason this suggestion needs individual review."""
+    if scan.get("transaction_canceled") or shows_cancellation("", scan.get("purchase_facts")):
+        return "", "Receipt marked canceled. Check the posted charge."
+    if match.get("possible_split") or scan.get("equal_payment_hint"):
+        return "", "Check the separate payments before linking this receipt."
+    if any(scan.get(k) for k in ("currency_conflict", "currency_unrecognized", "card_charge_conflict",
+                                  "total_amount_conflict", "incomplete_pages")):
+        return "", "Check the conflicting or incomplete receipt fields."
+    evidence = receipt_match_evidence(line, scan)
+    # Compare a compatible printed symbol in the card's unit without changing the scan.
+    unit = _txn_currency(line)
+    if (not scan.get("currency") and scan.get("currency_symbol") and unit
+            and compatible_symbol(scan["currency_symbol"], unit)
+            and not any(scan.get(k) for k in ("card_payments", "card_charged_amount", "explicit_card_charge"))):
+        evidence = receipt_match_evidence(line, {**scan, "currency": unit})
+    if not evidence.exact_amount:
+        if evidence.separate_payments:
+            return "", "Choose the correct individual receipt payment."
+        if evidence.amount_delta is not None:
+            amount = scan.get("card_charged_amount") if scan.get("explicit_card_charge") else scan.get("total_amount")
+            if amount is None:
+                amount = scan.get("matched_amount")
+            return "", f"Receipt amount differs ({amount} {unit}). Choose the correct receipt."
+        return "", "Check the receipt amount and currency before linking."
+    if evidence.date_gap is None or evidence.date_gap > DEFAULT_DATE_WINDOW_DAYS:
+        return "", "Check the purchase date before linking this receipt."
+    scores = match.get("suggestion_scores")
+    score = scores.get(scan["source_file"]) if isinstance(scores, dict) else None
+    if match.get("decision") == "no_match" or type(score) is not int or not 60 <= score <= 100:
+        return "", "Review this receipt in Matching before linking."
+    return evidence.receipt_payment, ""
 
 
 def rank_suggestions(

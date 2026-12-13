@@ -56,10 +56,11 @@ usage or savings metrics anywhere.
 
 During **Matching**, the selected model chooses an Oracle expense type for each
 matched card charge using its transaction and receipt details. A hotel stay and
-a restaurant meal at the same hotel can get different types. The app does not
-ask you to pick a category. If it cannot determine a type, check the available
-receipt details and rerun matching. Charges marked **Receipt Missing** can also
-be categorized from the available transaction details.
+a restaurant meal at the same hotel can get different types. For charges
+without receipts, Matching uses the vendor name and past categories to suggest
+an Oracle type. Auto-Match can use the selected model for unfamiliar vendors.
+You can change a vendor guess in **Match details**. Choosing a type leaves
+the receipt status unchanged. Use **Mark Missing** for a missing original.
 
 Enter the exact dropdown labels, one per line, in **Settings > Oracle expense
 types**. Report runs also read the current options from Oracle. No generic
@@ -303,7 +304,7 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
    If a total is marked only with `$`, the local scan keeps that symbol. A printed seller address or country can confirm a single local currency that uses `$`, such as USD, CAD, or AUD. A stated currency code takes precedence. If the symbol cannot be resolved, **Documents** shows the amount with `$` but leaves its currency unconfirmed for matching.
    Local matching can break an otherwise equal tie using a printed seller city plus region or country when Oracle includes those merchant fields. It can also corroborate explicitly supplied Oracle merchant coordinates with a photo taken near the merchant on the printed purchase day. Location never replaces merchant, date, or charge evidence. GPS is read only for local ties and is not saved to receipt scans or passed to a model. Review location-assisted matches before accepting them.
    If Auto-Match reports an overlap with **History**, check Oracle before matching or submitting those charges again. The notice compares merchant, date, currency and amount; it does not reuse archived receipts or mark charges submitted.
-4. **Create & submit the report** — one click fills out the expense report in the portal for you.
+4. **Create & submit the report** — Submit uses the receipts, types and descriptions shown in Matching. Previously scanned suggestions with a medium or high score, exact charge, compatible currency and purchase date within three days count as matches when the payment is available and uncontested. You can change the receipt in Matching before submitting. The attention list distinguishes conflicting amounts and shared payments from missing receipts. A partial submission includes only the ready lines.
 
 A complete scrape refreshes the active transaction list for the same signed-in
 Oracle account and iExpenses responsibility. Transactions no longer available
