@@ -84,12 +84,19 @@ TABLE_COLUMNS_HEAD = """
     display: none;
     gap: 4px;
     width: min(220px, calc(100vw - 32px));
+    box-sizing: border-box;
+    max-height: max(0px, calc(100dvh - var(--activity-panel-height, 0px) - var(--ea-column-menu-bottom, 0px) - 12px));
+    overflow-y: auto;
     padding: 10px;
     border: 1px solid var(--border-default);
     border-radius: 8px;
     background: var(--bg-card);
     box-shadow: 0 4px 16px #0002;
     font-size: .8rem;
+}
+.ea-column-options[data-open-above] {
+    inset: auto auto calc(100% + 4px) 0;
+    max-height: var(--ea-column-menu-room-above);
 }
 .ea-column-options p { margin: 0 0 4px; color: var(--text-muted); }
 .ea-column-options label { display: flex; align-items: center; gap: 8px; padding: 2px 4px; cursor: pointer; }
@@ -126,6 +133,26 @@ TABLE_COLUMNS_HEAD = """
     const minWidth = column => Math.min(48, column.width);
     const clamp = (width, column) => Math.max(minWidth(column), Math.min(maxWidth, Math.round(width)));
     const expandedToggle = '.ea-column-toggle[aria-expanded="true"]';
+
+    function fitOptions(toggle) {
+        const options = toggle.nextElementSibling;
+        const {top, bottom} = toggle.getBoundingClientRect();
+        const header = document.querySelector(".report-header-bar") ?? document.querySelector(".ea-header");
+        const footer = document.querySelector(".activity-footer");
+        const headerBottom = header?.getBoundingClientRect().bottom ?? 0;
+        const above = Math.max(0, top - headerBottom - 12);
+        const below = (footer?.getBoundingClientRect().top ?? window.innerHeight) - bottom - 12;
+        options.style.setProperty("--ea-column-menu-bottom", `${bottom}px`);
+        options.style.setProperty("--ea-column-menu-room-above", `${above}px`);
+        options.toggleAttribute("data-open-above", below < options.scrollHeight && above > below);
+    }
+
+    function fitOpenOptions(event) {
+        if (event.target instanceof Element && event.target.closest(".ea-column-options")) return;
+        for (const toggle of document.querySelectorAll(expandedToggle)) fitOptions(toggle);
+    }
+    window.addEventListener("resize", fitOpenOptions);
+    document.addEventListener("scroll", fitOpenOptions, {capture: true, passive: true});
 
     document.addEventListener("click", event => {
         for (const button of document.querySelectorAll(expandedToggle)) {
@@ -290,7 +317,10 @@ TABLE_COLUMNS_HEAD = """
             save();
         });
         const isOpen = () => toggle.getAttribute("aria-expanded") === "true";
-        const setOpen = open => toggle.setAttribute("aria-expanded", String(open));
+        const setOpen = open => {
+            toggle.setAttribute("aria-expanded", String(open));
+            if (open) fitOptions(toggle);
+        };
         toggle.addEventListener("click", () => setOpen(!isOpen()));
         menu.addEventListener("focusout", event => {
             if (event.relatedTarget && !menu.contains(event.relatedTarget)) setOpen(false);
