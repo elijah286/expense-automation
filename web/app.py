@@ -1445,10 +1445,10 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
     flex: none;
     order: 1;
     position: sticky;
-    top: var(--detail-header-offset, 0px);
+    top: var(--table-sticky-top, 0px);
     width: clamp(var(--detail-rail-min), var(--detail-rail-width, 440px), calc(100% - var(--detail-list-min)));
     /* The page clearance includes 24px beyond the fixed Status panel. */
-    height: max(48px, calc(100dvh - var(--detail-header-offset, 0px) - var(--terminal-clearance, 64px) + 24px));
+    height: max(48px, calc(100dvh - var(--table-sticky-top, 0px) - var(--terminal-clearance, 64px) + 24px));
     box-sizing: border-box;
     border-inline-start: 1px solid var(--border-default);
     background: var(--bg-card);
@@ -1479,16 +1479,16 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
 .detail-side-drawer:not(.detail-rail-expanded) .detail-rail-contract,
 .detail-rail-expanded .detail-rail-expand { display: none; }
 @container detail-workspace (max-width: 820px) {
-    .detail-workspace { flex-direction: column; overflow-anchor: none; }
-    .detail-workspace > .page-container { flex: none; }
     .detail-side-drawer {
-        order: 0;
-        position: relative;
+        position: fixed;
         top: auto;
-        width: 100%;
-        border-inline-start: none;
-        border-bottom: 1px solid var(--border-default);
-        scroll-margin-top: var(--detail-header-offset, 0px);
+        inset-inline-end: 0;
+        inset-block-end: calc(var(--terminal-clearance, 64px) - 24px);
+        width: min(100%, 440px);
+        max-height: 55dvh;
+        z-index: 12;
+        border-top: 1px solid var(--border-default);
+        box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.12);
     }
     .detail-rail-resize, .detail-rail-width-button { display: none !important; }
 }
@@ -1666,10 +1666,19 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     align-items: center;
     border-left: 3px solid transparent; /* Reserve the status accent in every grid. */
 }
-.table-selection-toolbar, .table-selection-slot {
+.table-selection-slot {
+    display: grid;
+    overflow-anchor: none;
+}
+.table-selection-slot:not(:has(> .table-selection-empty)) {
     position: sticky;
-    top: var(--detail-header-offset, 0px);
+    top: var(--table-sticky-top, 0px);
     z-index: 11;
+}
+.table-selection-slot > * { grid-area: 1 / 1; }
+.table-selection-empty,
+.table-selection-toolbar:not(.table-selection-empty) + .table-selection-hint {
+    visibility: hidden;
 }
 .table-selection-toolbar {
     display: flex;
@@ -1682,6 +1691,7 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
     background: var(--bg-row-selected);
     color: var(--text-primary);
 }
+.table-selection-count { min-width: 13ch; white-space: nowrap; }
 .table-selection-toolbar .q-btn { min-height: 32px; }
 .table-selection-toolbar .selection-destructive { color: var(--badge-low-color); }
 .receipt-list-header,
@@ -1811,7 +1821,7 @@ html.ea-dark .receipt-translation-toggle { color: #93c5fd; }
     padding-inline: 12px;
     align-items: center;
 }
-.match-row-selected { background: var(--bg-row-selected); }
+.table-row-selected { background: var(--bg-row-selected); }
 .match-list {
     background: var(--bg-card);
     border-radius: 12px;
@@ -2024,7 +2034,7 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
     background: var(--bg-card);
     border-bottom: 1px solid var(--border-default);
     position: sticky;
-    top: 0;
+    top: var(--app-header-height, 0px);
     z-index: 5;
 }
 .report-step-indicator {
@@ -2470,14 +2480,34 @@ def _row_activity_html(item_id: str, label: str, idle_html: str, *, waits_for_re
 def _table_selection_toolbar(
     name: str, clear: Callable[[], None],
 ) -> tuple[ui.element, ui.label, ui.row]:
-    with ui.element("div").classes("table-selection-toolbar").props(f'role=group aria-label="{name}"') as bar:
-        with ui.row().classes("items-center gap-1 flex-nowrap"):
-            ui.button(icon="close", color=None, on_click=clear).props(
-                'flat dense round size=sm aria-label="Clear selection"'
-            ).tooltip("Clear selection")
-            count = ui.label().classes("text-sm font-semibold tabular-nums").props("role=status")
-        actions = ui.row().classes("items-center gap-1")
+    with ui.element("div").classes("w-full table-selection-slot"):
+        with ui.element("div").classes("table-selection-toolbar table-selection-empty").props(
+            f'role=group aria-label="{name}"'
+        ) as bar:
+            with ui.row().classes("items-center gap-1 flex-nowrap"):
+                ui.button(icon="close", color=None, on_click=clear).props(
+                    'flat dense round size=sm aria-label="Clear selection"'
+                ).tooltip("Clear selection")
+                count = ui.label("0 selected").classes(
+                    "table-selection-count text-sm font-semibold tabular-nums"
+                ).props("role=status")
+            actions = ui.row().classes("items-center gap-1")
+        ui.label("Select rows for bulk actions").classes("table-selection-hint self-center px-3 text-sm text-slate-500")
     return bar, count, actions
+
+
+def _set_table_selection(toolbar: ui.element, label: ui.label, count: int) -> None:
+    label.set_text(f"{count} selected")
+    # Reserve the same space when the tools are hidden so the rows below stay in place.
+    toolbar.classes(add="table-selection-empty" if not count else None, remove="table-selection-empty" if count else None)
+
+
+def _sync_grid_selection(rows: dict[str, tuple[ui.element, ui.checkbox]], selected: set[str]) -> None:
+    for lid, (row, checkbox) in rows.items():
+        checked = lid in selected
+        if checked != ("table-row-selected" in row.classes):
+            row.classes(toggle="table-row-selected")
+        checkbox.set_value(checked)
 
 
 def _img_url(path: str) -> str:
@@ -3198,6 +3228,25 @@ _THEME_SWITCHER_HTML = """
 """
 
 
+_TABLE_STICKY_TOP_JS = """
+(() => {
+    const header = document.querySelector(".ea-header");
+    const reportHeader = document.querySelector(".report-header-bar");
+    const style = document.documentElement.style;
+    function sync() {
+        const headerHeight = header?.getBoundingClientRect().height ?? 0;
+        const reportHeight = reportHeader?.getBoundingClientRect().height ?? 0;
+        style.setProperty("--app-header-height", `${headerHeight}px`);
+        style.setProperty("--table-sticky-top", `${headerHeight + reportHeight}px`);
+    }
+    const observer = new ResizeObserver(() => requestAnimationFrame(sync));
+    if (header) observer.observe(header);
+    if (reportHeader) observer.observe(reportHeader);
+    sync();
+})();
+"""
+
+
 def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
     ui.add_head_html(_DARK_MODE_JS)
@@ -3209,6 +3258,8 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     nav_drawer = shared_nav(active, report_id)
     _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
+    if active in {"Documents", "Matching", "Transactions"}:
+        ui.run_javascript(_TABLE_STICKY_TOP_JS)
     if active not in {"Dashboard", "Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     return report_select
@@ -3220,21 +3271,19 @@ _DETAIL_RAIL_JS = """
     const rail = workspace.querySelector(".detail-side-drawer");
     const grip = rail.querySelector(".detail-rail-resize");
     const widthButton = rail.querySelector(".detail-rail-width-button");
-    const header = document.querySelector(".ea-header");
-    const reportHeader = document.querySelector(".report-header-bar");
     const style = getComputedStyle(workspace);
     const minWidth = parseFloat(style.getPropertyValue("--detail-rail-min"));
     const listMin = parseFloat(style.getPropertyValue("--detail-list-min"));
     const maxWidth = () => Math.max(minWidth, workspace.clientWidth - listMin);
-    const stacked = () => getComputedStyle(grip).display === "none";
+    const overlay = () => getComputedStyle(grip).display === "none";
     let restoreWidth;
-    let listScroll;
+    let wasOpen = false;
 
     grip.setAttribute("aria-controls", rail.id);
     grip.setAttribute("aria-valuemin", minWidth);
 
     function updateWidth() {
-        if (stacked() || !rail.offsetWidth) return;
+        if (overlay() || !rail.offsetWidth) return;
         const width = rail.offsetWidth;
         grip.setAttribute("aria-valuemax", maxWidth());
         grip.setAttribute("aria-valuenow", width);
@@ -3242,26 +3291,14 @@ _DETAIL_RAIL_JS = """
     }
 
     function syncLayout() {
-        const headerHeight = header?.getBoundingClientRect().height ?? 0;
-        const reportHeight = reportHeader?.getBoundingClientRect().height ?? 0;
-        if (reportHeader) reportHeader.style.top = `${headerHeight}px`;
-        workspace.style.setProperty("--detail-header-offset", `${headerHeight + reportHeight}px`);
         const open = rail.getClientRects().length > 0;
-        if (stacked() && open) {
-            if (listScroll === undefined) {
-                listScroll = window.scrollY;
-                rail.scrollIntoView({block: "start", inline: "nearest"});
-                if (!rail.contains(document.activeElement)) {
-                    rail.querySelector(".detail-rail-title").focus({preventScroll: true});
-                }
-            }
-        } else if (listScroll !== undefined) {
-            window.scrollTo(0, listScroll);
-            listScroll = undefined;
-            if (!open && (document.activeElement === document.body || rail.contains(document.activeElement))) {
-                workspace.querySelector(".page-container .data-table-scroll")?.focus({preventScroll: true});
-            }
+        if (overlay() && open && !wasOpen && !rail.contains(document.activeElement)) {
+            rail.querySelector(".detail-rail-title").focus({preventScroll: true});
+        } else if (overlay() && !open && wasOpen &&
+                   (document.activeElement === document.body || rail.contains(document.activeElement))) {
+            workspace.querySelector(".page-container .data-table-scroll")?.focus({preventScroll: true});
         }
+        wasOpen = open;
         updateWidth();
     }
 
@@ -3311,8 +3348,6 @@ _DETAIL_RAIL_JS = """
 
     const resizeObserver = new ResizeObserver(() => requestAnimationFrame(syncLayout));
     resizeObserver.observe(workspace);
-    if (header) resizeObserver.observe(header);
-    if (reportHeader) resizeObserver.observe(reportHeader);
     new MutationObserver(syncLayout).observe(rail, {attributes: true, attributeFilter: ["class"]});
     syncLayout();
 })();
@@ -4261,8 +4296,7 @@ async def page_documents(request: Request):
                     row.classes(toggle="receipt-selected")
                 checkbox.set_value(checked)
 
-            selection_count.set_text(f"{len(selected)} selected")
-            selection_toolbar.set_visibility(bool(selected))
+            _set_table_selection(selection_toolbar, selection_count, len(selected))
             clear_selected_scans.set_enabled(any(receipt_snapshot[path].analyzed for path in selected))
             rescan_selection_button.set_enabled(any(receipt_snapshot[path].scannable for path in selected))
             table_header.style("border-radius:0" if selected else "border-radius:8px 8px 0 0")
@@ -6091,14 +6125,6 @@ def page_transactions(request: Request):
                     visible.sort(key=fn, reverse=not state["sort_asc"])
             return visible
 
-        def _toggle_select_all(txns: list[TransactionRow], checked: bool):
-            if checked:
-                state["selected"] = {t.line_id for t in txns}
-            else:
-                state["selected"] = set()
-            state["selection_anchor"] = None
-            _render_table()
-
         def _change_report_inline(line_id: str, target_id: str):
             if target_id == "__new__":
                 _open_create_report_dialog(preselected_line_ids=[line_id])
@@ -6128,20 +6154,40 @@ def page_transactions(request: Request):
             selected.intersection_update(t.line_id for t in visible)
             if state["selection_anchor"] not in selected:
                 state["selection_anchor"] = None
-            checkboxes: dict[str, ui.checkbox] = {}
+            row_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
 
             def _select_all_value() -> bool | None:
-                return True if len(selected) == len(visible) else None if selected else False
+                if not selected:
+                    return False
+                return True if len(selected) == len(row_controls) else None
+
+            def _sync_selection():
+                _sync_grid_selection(row_controls, selected)
+                select_all.set_value(_select_all_value())
+                _set_table_selection(selection_toolbar, selection_count, len(selected))
+
+            def _clear_visible_selection():
+                selected.clear()
+                state["selection_anchor"] = None
+                _sync_selection()
+
+            def _toggle_select_all(e):
+                if e.value == _select_all_value():
+                    return
+                if e.value:
+                    selected.update(row_controls)
+                    state["selection_anchor"] = None
+                    _sync_selection()
+                else:
+                    _clear_visible_selection()
 
             def _toggle_select(e: events.GenericEventArguments, line_id: str):
                 checked, shift = e.args
                 anchor: str | None = state["selection_anchor"]
-                if shift and anchor is not None and anchor in checkboxes:
-                    line_ids = list(checkboxes)
+                if shift and anchor in row_controls:
+                    line_ids = list(row_controls)
                     lo, hi = sorted((line_ids.index(anchor), line_ids.index(line_id)))
-                    for lid in line_ids[lo : hi + 1]:
-                        selected.add(lid)
-                        checkboxes[lid].set_value(True)
+                    selected.update(line_ids[lo : hi + 1])
                 elif checked:
                     selected.add(line_id)
                     state["selection_anchor"] = line_id
@@ -6149,8 +6195,7 @@ def page_transactions(request: Request):
                     selected.discard(line_id)
                     if anchor == line_id:
                         state["selection_anchor"] = None
-                select_all.set_value(_select_all_value())
-                _render_action_bar(action_bar)
+                _sync_selection()
 
             with table_container:
                 total_count = len(list(all_txns))
@@ -6236,8 +6281,7 @@ def page_transactions(request: Request):
                     )
                     return
 
-                action_bar = ui.element("div").classes("w-full table-selection-slot")
-                _render_action_bar(action_bar)
+                selection_toolbar, selection_count = _build_transaction_actions(_clear_visible_selection)
 
                 report_select_options: dict[str, str] = {"__unassigned__": "—"}
                 for g in groups:
@@ -6254,10 +6298,9 @@ def page_transactions(request: Request):
                         "font-size:0.75rem;font-weight:600;text-transform:uppercase;"
                         "letter-spacing:0.05em;color:var(--text-muted);"
                     ):
-                        select_all = ui.checkbox(value=_select_all_value()).props(
+                        select_all = ui.checkbox(on_change=_toggle_select_all).props(
                             'dense aria-label="Select all transactions"'
                         ).style("margin:0;padding:0")
-                        select_all.on("update:model-value", lambda e: _toggle_select_all(visible, e.args), [None])
                         sc, sa = state["sort_col"], state["sort_asc"]
                         for col_key, col_label, *_ in _TRANSACTION_COLUMNS[1:-1]:
                             ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}").props(
@@ -6268,15 +6311,13 @@ def page_transactions(request: Request):
                         ui.element("div").props("data-ea-column=approved")
 
                     for t in visible:
-                        is_sel = t.line_id in state["selected"]
-                        bg = "background:var(--bg-row-selected);" if is_sel else ""
                         with ui.element("div").classes("txn-grid").style(
-                            f"gap:0;padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
-                            f"align-items:center;font-size:0.875rem;color:var(--text-secondary);"
-                            f"transition:background 0.1s;{bg}"
-                        ):
-                            checkbox = ui.checkbox(value=is_sel).props("dense").style("margin:0;padding:0")
-                            checkboxes[t.line_id] = checkbox
+                            "gap:0;padding:10px 20px;border-bottom:1px solid var(--border-subtle);"
+                            "align-items:center;font-size:0.875rem;color:var(--text-secondary);"
+                            "transition:background 0.1s;"
+                        ) as row:
+                            checkbox = ui.checkbox().props("dense").style("margin:0;padding:0")
+                            row_controls[t.line_id] = row, checkbox
                             # Quasar includes the initiating mouse or keyboard event after the new value.
                             checkbox.on(
                                 "update:model-value",
@@ -6315,6 +6356,8 @@ def page_transactions(request: Request):
                                 if t.approved:
                                     ui.icon("verified").classes("text-green-600 text-base")
 
+            _sync_selection()
+
         def _apply_status_filter(f: str):
             state["status_filter"] = f
             _clear_selection()
@@ -6323,32 +6366,26 @@ def page_transactions(request: Request):
             state["report_filter"] = f
             _clear_selection()
 
-        def _render_action_bar(container: ui.element):
-            container.clear()
-            selected = state["selected"]
-            if not selected:
-                return
-            with container:
-                _, count, actions = _table_selection_toolbar("Transaction selection", _clear_selection)
-                count.set_text(f"{len(selected)} selected")
-                with actions:
-                    move_options: dict[str, str] = {"__unassigned__": "Unassigned"}
-                    for g in groups:
-                        move_options[g.id] = g.name
-                    move_options["__new__"] = "+ New Report"
+        def _build_transaction_actions(clear: Callable[[], None]) -> tuple[ui.element, ui.label]:
+            toolbar, count, actions = _table_selection_toolbar("Transaction selection", clear)
+            move_options = {"__unassigned__": "Unassigned", **{g.id: g.name for g in groups}, "__new__": "+ New Report"}
 
-                    ui.select(
-                        options=move_options,
-                        label="Assign to...",
-                        on_change=lambda e: _do_move(e.value),
-                    ).props("dense outlined").style("min-width:180px")
+            def assign(e):
+                if e.value is not None:
+                    assignment.set_value(None)
+                    _do_move(e.value)
 
-                    ui.button(
-                        "Delete",
-                        icon="delete_outline",
-                        color=None,
-                        on_click=_confirm_delete_selected,
-                    ).props('flat no-caps size=sm aria-label="Delete selected"').classes("selection-destructive")
+            with actions:
+                assignment = ui.select(
+                    options=move_options, label="Assign to...", on_change=assign,
+                ).props("dense outlined").style("min-width:180px")
+                ui.button(
+                    "Delete",
+                    icon="delete_outline",
+                    color=None,
+                    on_click=_confirm_delete_selected,
+                ).props('flat no-caps size=sm aria-label="Delete selected"').classes("selection-destructive")
+            return toolbar, count
 
         def _do_move(target_id: str):
             if not state["selected"]:
@@ -6773,11 +6810,7 @@ def page_matching(request: Request):
         # --- Filter chips ---
         filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
 
-        with table_columns("matching", "Matches", _MATCH_COLUMNS, grid_inset=24):
-            selection_slot = ui.element("div").classes("w-full table-selection-slot")
-            layout_container = ui.element("div").classes("data-table-scroll").props(
-                'tabindex=0 role=region aria-label="Matches table"'
-            )
+        column_layout = table_columns("matching", "Matches", _MATCH_COLUMNS, grid_inset=24)
 
         def _filtered_queue():
             f = state["filter"]
@@ -6867,13 +6900,8 @@ def page_matching(request: Request):
                 state["selection_anchor"] = None
             if len(selected) != 1 or state["selected_lid"] not in selected:
                 state["selected_lid"] = None
-            for lid, (row, checkbox) in row_selection_controls.items():
-                checked = lid in selected
-                if checked != ("match-row-selected" in row.classes):
-                    row.classes(toggle="match-row-selected")
-                checkbox.set_value(checked)
-            selection_count.set_text(f"{len(selected)} selected")
-            selection_toolbar.set_visibility(bool(selected))
+            _sync_grid_selection(row_selection_controls, selected)
+            _set_table_selection(selection_toolbar, selection_count, len(selected))
             if select_all is not None:
                 select_all.set_value(_select_all_value())
 
@@ -7462,8 +7490,11 @@ def page_matching(request: Request):
                             ).classes("action-btn")
             return update_approval
 
-        with selection_slot:
+        with column_layout:
             selection_toolbar, selection_count = _build_match_selection_toolbar()
+            layout_container = ui.element("div").classes("data-table-scroll").props(
+                'tabindex=0 role=region aria-label="Matches table"'
+            )
         _render_all()
         ui.run_javascript(_RECEIPT_LIST_PREVIEWS_JS.replace("__LIST_ID__", str(layout_container.id)))
         ui.timer(1.0, _live_match_update)

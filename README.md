@@ -374,9 +374,8 @@ losing your other selections. The table header checkbox selects all receipts
 in the current view, including when a search or report filter is active. Use
 the toolbar above the list to **Rescan**, **Remove**, or **Clear selection**.
 **Matching** and **Transactions** put their bulk actions in the same place;
-the side panel is reserved for an individual preview.
-In **Matching**, switching between rows updates the preview without moving the
-table from your current scroll position.
+the side panel is reserved for an individual preview. Selecting or clearing
+rows keeps the table in place. Switching previews does not scroll the list.
 
 Open **Columns** above any app table to show or hide data columns. Selection
 checkboxes and row action buttons stay available. Drag a header's right edge
@@ -385,11 +384,12 @@ On narrow windows, scroll the table sideways. Layouts are saved separately for
 each table in the current browser or desktop window; **Reset columns** restores
 that table's defaults.
 
-The **Documents** and **Matching** side panels resize the table instead of covering
-it. Drag the divider to resize the panel, or focus it and use the Left and Right
-arrow keys. **Widen panel** in Matching gives the preview more room. On narrow
-windows, details open above the table rather than beside it. The title and close
-button stay visible while you scroll through the panel.
+On wide windows, the **Documents** and **Matching** side panels resize the table
+instead of covering it. Drag the divider to resize the panel, or focus it and use
+the Left and Right arrow keys. **Widen panel** in Matching gives the preview more
+room. On narrow windows, the preview opens over the lower-right corner without
+scrolling the table. The title and close button stay visible while you scroll
+through the panel.
 
 In the Matching receipt panel, outlined **Accept** and **Reject** buttons are actions,
 not selected states. Accepting changes the button to **Accepted** and updates approval

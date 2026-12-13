@@ -139,22 +139,37 @@ if sys.argv[6] == "suggested":
         "generate_rich_descriptions": True, "portal_expense_types": ["Meals"],
     })
     paths = [a["source_file"] for a in analyses]
-    save_expense_lines_cache(root, [{"line_id": "suggested", "merchant_name": "Cafe card charge"}])
-    save_receipt_line_matches(root, {"suggested": {
-        "decision": "review", "review_receipts": paths,
-        "suggestion_scores": {path: 82 - i for i, path in enumerate(paths)},
-        "suggestion_details": {"source_file": paths[0], "suggested_expense_type": "Meals",
-                               "rich_description": "Two cappuccinos at the airport"},
-    }})
+    if count := int(sys.argv[12]):
+        rows = [
+            {"line_id": f"charge-{i}", "merchant_name": f"Travel charge {i:02d}",
+             "transaction_date": f"2026-09-{i+1:02d}", "amount": "42.00"}
+            for i in range(count)
+        ]
+        save_expense_lines_cache(root, rows)
+        pdf = paths[1]
+        save_receipt_line_matches(root, {
+            f"charge-{i}": {
+                "decision": "review", "review_receipts": [pdf], "suggestion_scores": {pdf: score},
+                "suggestion_details": {"source_file": pdf, "suggested_expense_type": "Meals",
+                                       "rich_description": "Meal while traveling"},
+            }
+            for i, score in [(4, 44), (9, 95)]
+        })
+        report = module.svc.create_expense_report_group("Synthetic travel")
+        module.svc.assign_transactions_to_report([row["line_id"] for row in rows], report.id)
+    else:
+        save_expense_lines_cache(root, [{"line_id": "suggested", "merchant_name": "Cafe card charge"}])
+        save_receipt_line_matches(root, {"suggested": {
+            "decision": "review", "review_receipts": paths,
+            "suggestion_scores": {path: 82 - i for i, path in enumerate(paths)},
+            "suggestion_details": {"source_file": paths[0], "suggested_expense_type": "Meals",
+                                   "rich_description": "Two cappuccinos at the airport"},
+        }})
 if sys.argv[6] == "linked":
     module.svc.save_settings(generate_rich_descriptions=True)
     save_expense_lines_cache(root, [
         {"line_id": "matched", "merchant_name": "Cafe card charge"},
         {"line_id": "used", "merchant_name": "Other card charge"},
-        *[
-            {"line_id": f"charge-{i}", "merchant_name": f"Card charge {i:02d}", "amount": "10.00"}
-            for i in range(int(sys.argv[12]))
-        ],
     ])
     save_receipt_line_matches(root, {
         "matched": {
@@ -740,28 +755,36 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail).to_be_hidden()
             self.assertAlmostEqual(table.bounding_box()["width"], closed_width, delta=1)
 
-    def test_narrow_documents_open_details_above_list_and_return_to_the_row(self):
+    def test_narrow_documents_open_and_close_details_without_moving_the_list(self):
         with self._documents_page(count=36) as page:
             page.set_viewport_size({"width": 640, "height": 640})
             page.reload(wait_until="domcontentloaded")
             page.wait_for_function("window.did_handshake === true")
             target = page.get_by_text("Hotel 025", exact=True)
-            target.scroll_into_view_if_needed()
+            table = page.get_by_role("region", name="Receipts table")
+            target.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 210)")
+            scroll_x = table.evaluate("node => { node.scrollLeft = 24; return node.scrollLeft; }")
             scroll = page.evaluate("scrollY")
             self.assertGreater(scroll, 1000)
+            self.assertGreater(scroll_x, 0)
+            row_y = target.bounding_box()["y"]
+            table_width = table.bounding_box()["width"]
             target.click()
 
             rail = self._assert_full_width_detail_rail(page)
             expect(rail.locator(".detail-rail-resize")).to_be_hidden()
             expect(rail.get_by_label("Vendor", exact=True)).to_have_value("Hotel 025")
-            table = page.get_by_role("region", name="Receipts table")
-            bounds = rail.bounding_box()
-            self.assertGreaterEqual(table.bounding_box()["y"], bounds["y"] + bounds["height"])
+            self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
+            self.assertAlmostEqual(target.bounding_box()["y"], row_y, delta=2)
+            self.assertEqual(table.bounding_box()["width"], table_width)
+            self.assertEqual(table.evaluate("node => node.scrollLeft"), scroll_x)
             rail.get_by_role("button", name="Close panel").click()
             expect(rail).to_be_hidden()
             expect(target).to_be_in_viewport()
             expect(table).to_be_focused()
             self.assertAlmostEqual(page.evaluate("scrollY"), scroll, delta=2)
+            self.assertAlmostEqual(target.bounding_box()["y"], row_y, delta=2)
+            self.assertEqual(table.evaluate("node => node.scrollLeft"), scroll_x)
 
     def test_matching_previews_each_suggested_photo_and_pdf_inline(self):
         with self._documents_page(count=4, include_suggestions=True, first_receipt_rotation=1) as page:
@@ -805,36 +828,49 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail.get_by_text("Two cappuccinos at the airport", exact=True)).to_be_visible()
             expect(rail.get_by_role("button", name="Accept", exact=True)).to_have_count(0)
 
-    def test_switching_match_rows_keeps_table_and_scroll_in_place(self):
-        with self._documents_page(count=2, include_linked=True, extra_transactions=50) as page:
-            page.set_viewport_size({"width": 1280, "height": 740})
+    def test_switching_pdf_suggestions_keeps_match_rows_in_place(self):
+        with self._documents_page(count=2, include_suggestions=True, extra_transactions=25) as page:
+            page.set_viewport_size({"width": 1240, "height": 700})
             page.goto("/matching")
+            page.locator(".report-header-bar").get_by_role("combobox").click()
+            page.get_by_role("option", name=re.compile("Synthetic travel")).click()
+            page.wait_for_url(re.compile(r"/matching\?report="))
             table = page.get_by_role("region", name="Matches table")
+            table.get_by_text("Date", exact=True).click()
+            expect(table.get_by_text("Date ▲", exact=True)).to_be_visible()
             toolbar = page.get_by_role("group", name="Matching selection")
             rail = page.get_by_role("complementary", name="Match details")
-            first = table.locator(".match-grid").filter(has_text="Card charge 34")
-            second = table.locator(".match-grid").filter(has_text="Card charge 35")
+            first = table.locator(".match-grid").filter(has_text="Travel charge 04")
+            second = table.locator(".match-grid").filter(has_text="Travel charge 09")
             row_id = first.get_attribute("id")
-            first.get_by_text("Card charge 34", exact=True).click()
-            expect(rail.get_by_text("Card charge 34", exact=True)).to_be_visible()
-            second.scroll_into_view_if_needed()
+            first.get_by_text("Travel charge 04", exact=True).click()
+            expect(rail.get_by_text("Travel charge 04", exact=True)).to_be_visible()
+            preview = rail.locator(".match-receipt-preview img")
+            expect(preview).to_have_js_property("naturalWidth", 1200)
+            first.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 270)")
             scroll_x = table.evaluate("element => { element.scrollLeft = 40; return element.scrollLeft; }")
             scroll_y = page.evaluate("scrollY")
             self.assertGreater(scroll_x, 0)
-            self.assertGreater(scroll_y, 1000)
+            self.assertGreater(scroll_y, 200)
             toolbar_id = toolbar.get_attribute("id")
+            row_y = second.bounding_box()["y"]
 
-            for previous, current, merchant in (
-                (first, second, "Card charge 35"),
-                (second, first, "Card charge 34"),
+            for previous, current, merchant, score in (
+                (first, second, "Travel charge 09", "95% High"),
+                (second, first, "Travel charge 04", "44% Low"),
             ):
-                current.get_by_text(merchant, exact=True).click()
+                cell = current.get_by_text(merchant, exact=True)
+                box = cell.bounding_box()
+                page.mouse.click(box["x"] + 12, box["y"] + box["height"] / 2)
                 expect(rail.get_by_text(merchant, exact=True)).to_be_visible()
+                expect(rail.get_by_text(score, exact=True).first).to_be_visible()
+                expect(preview).to_have_js_property("naturalWidth", 1200)
                 expect(current.get_by_role("checkbox")).to_be_checked()
                 expect(previous.get_by_role("checkbox")).not_to_be_checked()
                 expect(toolbar).to_contain_text("1 selected")
                 self.assertAlmostEqual(page.evaluate("scrollY"), scroll_y, delta=2)
                 self.assertEqual(table.evaluate("element => element.scrollLeft"), scroll_x)
+                self.assertAlmostEqual(second.bounding_box()["y"], row_y, delta=2)
                 self.assertEqual(first.get_attribute("id"), row_id)
                 self.assertEqual(toolbar.get_attribute("id"), toolbar_id)
 
@@ -888,7 +924,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(rail.get_by_role("button", name="Widen panel")).to_be_hidden()
             expect(rail.get_by_role("button", name="Close panel")).to_be_in_viewport(ratio=1)
             bounds = rail.bounding_box()
-            self.assertGreaterEqual(table.bounding_box()["y"], bounds["y"] + bounds["height"])
+            self.assertGreater(bounds["y"], 0)
+            self.assertLessEqual(bounds["y"] + bounds["height"], 640)
 
     def test_matching_notice_opens_unavailable_documents_and_removal_persists(self):
         with self._documents_page(count=2, scan_mode="local", missing_originals=True, include_linked=True) as page:

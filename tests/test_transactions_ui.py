@@ -35,6 +35,7 @@ save_expense_lines_cache(app_dir, [
     {"line_id": str(i), "merchant_name": merchant, "amount": "10.00"}
     for i, merchant in enumerate((
         "Delta Trip", "Bravo Trip", "Charlie Shop", "Alpha Cafe", "Echo Trip", "Foxtrot Trip",
+        *(f"Card charge {i:02d}" for i in range(int(sys.argv[3]))),
     ))
 ])
 scrape_window = None
@@ -77,7 +78,7 @@ def _transaction_row(page, merchant):
 
 class TransactionsBrowserTests(unittest.TestCase):
     @contextmanager
-    def _transactions_page(self):
+    def _transactions_page(self, *, extra_transactions=0):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -87,7 +88,7 @@ class TransactionsBrowserTests(unittest.TestCase):
             url = f"{base}/transactions"
             with open(Path(temp) / "server.log", "w+") as log:
                 server = subprocess.Popen(
-                    [sys.executable, "-c", _SERVER, temp, str(port)],
+                    [sys.executable, "-c", _SERVER, temp, str(port), str(extra_transactions)],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "HOME": temp, "USERPROFILE": temp},
                 )
@@ -234,6 +235,41 @@ class TransactionsBrowserTests(unittest.TestCase):
             expect(grip).to_have_attribute("aria-valuenow", str(width))
             expect(chosen).to_be_checked()
             expect(table.get_by_text("Report", exact=True)).to_be_hidden()
+
+    def test_select_and_clear_transactions_without_moving_the_table(self):
+        with self._transactions_page(extra_transactions=24) as page:
+            page.set_viewport_size({"width": 900, "height": 700})
+            table = page.get_by_role("region", name="Transactions table")
+            select_all = table.get_by_role("checkbox", name="Select all transactions")
+            row = _transaction_row(page, "Delta Trip")
+            row.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 360)")
+            row_y = row.bounding_box()["y"]
+            table_id = table.get_attribute("id")
+            scroll_y = page.evaluate("scrollY")
+            self.assertGreater(scroll_y, 0)
+            toolbar = page.get_by_role("group", name="Transaction selection")
+
+            select_all.click()
+            expect(toolbar).to_contain_text("30 selected")
+            expect(row.get_by_role("checkbox")).to_be_checked()
+            self.assertEqual(table.get_attribute("id"), table_id)
+            self.assertAlmostEqual(row.bounding_box()["y"], row_y, delta=2)
+            self.assertAlmostEqual(page.evaluate("scrollY"), scroll_y, delta=2)
+
+            row = _transaction_row(page, "Card charge 14")
+            row.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 360)")
+            row_y = row.bounding_box()["y"]
+            scroll_y = page.evaluate("scrollY")
+            self.assertGreater(scroll_y, 1000)
+            clear = toolbar.get_by_role("button", name="Clear selection")
+            header = page.locator(".report-header-bar").bounding_box()
+            self.assertGreaterEqual(clear.bounding_box()["y"] + 1, header["y"] + header["height"])
+            clear.click()
+            expect(toolbar).to_be_hidden()
+            expect(row.get_by_role("checkbox")).not_to_be_checked()
+            self.assertEqual(table.get_attribute("id"), table_id)
+            self.assertAlmostEqual(row.bounding_box()["y"], row_y, delta=2)
+            self.assertAlmostEqual(page.evaluate("scrollY"), scroll_y, delta=2)
 
     def test_new_report_and_assignment_counts_appear_in_header_without_reload(self):
         with self._transactions_page() as page:
