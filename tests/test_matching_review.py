@@ -228,11 +228,11 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(self.service.approve_all_high_confidence(), 0)
 
-    async def test_linked_receipt_indicator_updates_when_scan_data_is_cleared(self):
+    async def test_detail_receipt_scan_indicator_updates_when_scan_data_is_cleared(self):
         def receipt_status():
             return next(
                 e.content for e in self.client.elements.values()
-                if isinstance(e, ui.html) and "match-receipt-cell" in e.parent_slot.parent.classes
+                if isinstance(e, ui.html) and 'data-processing-item="receipt:' in e.content
             )
 
         self.assertIn('aria-label="Scanned"', receipt_status())

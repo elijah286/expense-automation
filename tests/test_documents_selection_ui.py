@@ -816,7 +816,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(row.locator("[data-ea-column=type]")).to_have_text("Meals")
             expect(row.locator("[data-ea-column=description]")).to_have_text("Two cappuccinos at the airport")
             cell = row.locator(".match-receipt-cell")
-            expect(cell.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+            expect(cell.get_by_role("img", name="Scanned", exact=True)).to_have_count(0)
             expect(cell.locator(".receipt-thumbnail img")).to_have_attribute("src", re.compile(r"receipt-000.png.*thumbnail=true"))
             expect(cell).to_contain_text("Cafe 000")
             expect(row).not_to_contain_text("/100")
@@ -984,17 +984,26 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(evaluating).to_have_count(0)
             expect(waiting).to_have_count(0)
 
-    def test_matching_shows_scan_check_next_to_the_linked_receipt_thumbnail(self):
+    def test_matching_row_check_only_marks_an_approved_receipt(self):
         with self._documents_page(count=3, include_linked=True) as page:
             page.goto("/matching")
-            cell = page.locator(".match-receipt-cell").filter(has_text="Cafe 000")
-            check = cell.get_by_role("img", name="Scanned", exact=True)
+            row = page.locator(".match-grid").filter(has_text="Cafe 000")
+            cell = row.locator(".match-receipt-cell")
+            approved = cell.get_by_role("img", name="Approved receipt match", exact=True)
             thumbnail = cell.locator(".receipt-thumbnail img")
-            expect(check).to_be_in_viewport(ratio=1)
             expect(thumbnail).to_have_attribute("src", re.compile(r"&thumbnail=true$"))
-            bounds = thumbnail.bounding_box()
-            self.assertAlmostEqual(check.bounding_box()["x"], bounds["x"] + bounds["width"] + 6, delta=1)
-            expect(page.get_by_role("region", name="Matches table").get_by_role("img", name="Scanned")).to_have_count(1)
+            source = thumbnail.get_attribute("src")
+            expect(approved).to_be_hidden()
+            expect(cell.get_by_role("img", name="Scanned", exact=True)).to_have_count(0)
+            row.get_by_role("checkbox").click()
+            page.get_by_role("button", name="Approve selected", exact=True).click()
+            expect(approved).to_be_visible()
+            expect(thumbnail).to_have_attribute("src", source)
+            page.reload()
+            expect(approved).to_be_visible()
+            row.get_by_role("checkbox").click()
+            page.get_by_role("button", name="Unapprove selected", exact=True).click()
+            expect(approved).to_be_hidden()
 
     def test_matching_shows_rich_description_in_table_and_detail(self):
         with self._documents_page(count=3, include_linked=True) as page:

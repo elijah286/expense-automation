@@ -6739,7 +6739,7 @@ def page_matching(request: Request):
         n_approved = sum(1 for q in queue if q.transaction.approved)
         n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
         n_missing = sum(1 for q in queue if _needs_receipt_link(q))
-        row_approval_icons: dict[str, ui.icon] = {}
+        row_approval_icons: dict[str, ui.element] = {}
         row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
         select_all: ui.checkbox | None = None
         shown_detail_lid: str | None = None
@@ -7308,10 +7308,12 @@ def page_matching(request: Request):
                         with ui.element("div").classes("match-receipt-cell").props("data-ea-column=receipt"):
                             if doc := item.display_receipt:
                                 _receipt_thumbnail(doc)
-                                ui.html(_receipt_scan_status_html(doc.analyzed, path=doc.source_file))
                                 with ui.row().classes("items-center flex-nowrap gap-1 min-w-0 text-xs text-slate-500"):
                                     if item.receipt:
-                                        approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
+                                        with ui.element("span").classes("inline-flex shrink-0").props(
+                                            'role=img aria-label="Approved receipt match"'
+                                        ).tooltip("Approved receipt match") as approved_icon:
+                                            ui.icon("verified", color="positive")
                                         approved_icon.set_visibility(t.approved)
                                         row_approval_icons[t.line_id] = approved_icon
                                     _scanned_text(doc.vendor or doc.filename, doc.vendor_english, "truncate")
