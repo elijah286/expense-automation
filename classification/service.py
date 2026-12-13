@@ -103,6 +103,30 @@ def item_expense_type(items: list[dict], options: list[str]) -> str:
     return ""
 
 
+def compatible_expense_types(items: list[dict], options: list[str]) -> list[str]:
+    """Rule out contradictory categories only when the items identify a main purchase.
+
+    Keep unfamiliar portal labels available for interpretation. For example, a
+    seller's historical lodging type cannot classify a clearly itemized meal
+    just because the portal has no standard meal label.
+    """
+    if not items:
+        return options
+    families = {hints[0]: hints for _, hints in _CUES}
+    main = item_expense_type(items, list(families))
+    if not main:
+        return options
+    compatible = set(families[main])
+    known = set().union(*families.values())
+    allowed = []
+    for label in options:
+        base = _words(label.split(":", 1)[0].split(" (", 1)[0])
+        if base in known and base not in compatible and not base.startswith("miscellaneous "):
+            continue
+        allowed.append(label)
+    return allowed
+
+
 def classify_transactions(
     transactions: list[dict[str, Any]],
     *,

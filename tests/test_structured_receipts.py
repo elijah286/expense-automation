@@ -12,7 +12,7 @@ from classification.service import item_expense_type, vendor_expense_type
 from expense_lines_cache import load_approved_matches, save_analyses_snapshot, save_expense_lines_cache
 from local_receipts import _merge_pages, _with_printed_facts, analyze_receipts_locally
 from matching.pipeline import match_transactions_to_receipts, receipt_match_evidence
-from matching.receipt_details import document_details
+from matching.receipt_details import document_details, suggest_receipt_details
 from matching.recommendations import review_payment
 from matching.structured_receipts import structured_receipt
 from receipt_ai import ReceiptAIConfig
@@ -197,6 +197,39 @@ class DocumentEvidenceTests(TestCase):
         details = document_details(_LINE, _scan(), ["Other", "Taxi", "Travel"], True)
         self.assertNotIn("suggested_expense_type", details)
         self.assertIn("2 toner", details["rich_description"])
+
+    def test_contradictory_types_are_excluded_from_both_models_and_old_guesses(self):
+        for item, inappropriate in (("Plumbing repairs", "Hotel"), ("Toner", "Airfare"), ("Dinner", "Parking")):
+            receipt = _scan(_ORDER.replace("Toner", item))
+            options = [inappropriate, "Business purchases"]
+            old = {"moonlight": inappropriate}
+            self.assertNotIn("suggested_expense_type", document_details(_LINE, receipt, options, True, old))
+            for mode in ("local", "openai"):
+                with self.subTest(item=item, mode=mode), patch("local_receipts.read_receipt_details_locally") as local, patch(
+                    "browser_automation.build_openai_client"
+                ) as cloud:
+                    warnings = []
+                    answer = {"expense_type": inappropriate}
+                    local.return_value = [answer]
+                    api = cloud.return_value.__enter__.return_value.responses.create
+                    api.return_value.output_text = json.dumps(answer)
+                    result = suggest_receipt_details(
+                        _LINE, receipt, options, ReceiptAIConfig("fixture", "fake", mode=mode, generate_rich_descriptions=True),
+                        Path("."), cancel_check=lambda: False, on_warning=warnings.append,
+                    )
+                    schema = (local.call_args.args[3] if mode == "local"
+                              else api.call_args.kwargs["text"]["format"]["schema"])
+                    self.assertEqual(schema["properties"]["expense_type"]["enum"], ["Business purchases", None])
+                    self.assertNotIn("suggested_expense_type", result)
+                    self.assertIn(item.lower(), result["rich_description"])
+                    self.assertTrue(warnings)
+
+    def test_prior_general_category_survives_when_no_specific_option_fits(self):
+        options = ["Miscellaneous Supplies", "Hotel", "Airfare"]
+        receipt = _scan(_ORDER.replace("Toner", "Ventilation cleaning"))
+        result = document_details(_LINE, receipt, options, True, {"moonlight": "Miscellaneous Supplies"})
+        self.assertEqual(result["suggested_expense_type"], "Miscellaneous Supplies")
+        self.assertIn("cleaning", result["rich_description"])
 
 
 class BillingEvidenceTests(TestCase):
