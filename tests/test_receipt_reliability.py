@@ -15,6 +15,7 @@ import local_receipts
 from browser_automation import analyze_receipts_with_llm
 from expense_lines_cache import (
     load_approved_matches, load_receipt_line_matches, save_analyses_snapshot, save_expense_lines_cache,
+    save_receipt_line_matches,
 )
 from matching.assignment import _solve
 from matching.payments import separate_card_payments
@@ -244,12 +245,59 @@ class Receipts(unittest.TestCase):
         service.run_full_matching_pipeline(ai=OFFLINE)
         self.assertEqual(load_receipt_line_matches(self.root)["a"]["best_receipt"], str(self.photo))
 
+    def test_report_auto_match_limits_both_passes_progress_and_writes_to_two_of_49(self):
+        from web.activity_log import activity_log
+        save_expense_lines_cache(self.root, [dict(LINE, line_id=str(i)) for i in range(49)])
+        report = self.service.create_expense_report_group("Two meals")
+        self.service.assign_transactions_to_report(["5", "9"], report.id)
+        save_analyses_snapshot(self.root, [self.scan])
+        other = {"0": {"best_receipt": str(self.photo), "confidence": .88, "reason": "Another report"}}
+        save_receipt_line_matches(self.root, other)
+
+        def check(**kwargs):
+            self.assertEqual({line["line_id"] for line in kwargs["transactions"]}, {"5", "9"})
+            self.assertEqual(kwargs["analyses"], [])  # the other report reserves the only receipt
+            # Simulate a manual edit outside this report during the worker.
+            latest = load_receipt_line_matches(self.root)
+            latest["0"]["reason"] = "Edited while matching"
+            save_receipt_line_matches(self.root, latest)
+            return {"best_receipt": None, "decision": "no_match", "reason": "No eligible receipts"}
+
+        with (
+            patch("receipt_matching.match_one_expense_line_to_receipts", side_effect=check) as model,
+            patch("matching.pipeline.match_transactions_to_receipts", return_value=[]) as rules,
+            patch.object(activity_log, "set_progress") as progress,
+            patch.object(self.service, "get_portal_expense_types", return_value=[]),
+        ):
+            result = self.service.run_full_matching_pipeline(report_id=report.id, ai=CLOUD)
+        self.assertEqual(result["total"], 2)
+        self.assertEqual([line["line_id"] for line in rules.call_args.args[0]], ["5", "9"])
+        self.assertEqual([call.kwargs["line"]["line_id"] for call in model.call_args_list], ["5", "9"])
+        progress.assert_any_call(1.0, "2/2 checked")
+        saved = load_receipt_line_matches(self.root)
+        self.assertEqual(set(saved), {"0", "5", "9"})
+        self.assertEqual(saved["0"]["reason"], "Edited while matching")
+        self.assertEqual(saved["0"]["best_receipt"], str(self.photo))
+
+    def test_empty_stale_and_uncategorized_filters_never_expand_to_all_reports(self):
+        save_expense_lines_cache(self.root, [LINE, dict(LINE, line_id="b")])
+        report = self.service.create_expense_report_group("Trip")
+        self.service.assign_transactions_to_report(["a"], report.id)
+        for ids in ([], ["b"], ["deleted"]):
+            self.assertIn("error", self.service.run_full_matching_pipeline(
+                report_id=report.id, line_ids=ids, ai=OFFLINE,
+            ))
+        self.assertIn("error", self.service.run_full_matching_pipeline(report_id="deleted", ai=OFFLINE))
+        with patch.object(self.service, "_classify_without_receipts", return_value=True) as classify:
+            self.service.run_full_matching_pipeline(report_id="__uncategorized__", ai=OFFLINE)
+        self.assertEqual([line["line_id"] for line in classify.call_args.args[0]], ["b"])
+
     def test_edit_during_matching_cannot_restore_an_obsolete_link(self):
         save_expense_lines_cache(self.root, [LINE])
         save_analyses_snapshot(self.root, [self.scan])
         self.service.update_receipt_fields(str(self.photo), {"receipt_date": "2026-01-01"})
         stale = {"a": {"best_receipt": str(self.photo), "auto_matched": True, "confidence": 1}}
-        self.service._save_matching_results(stale, [self.scan])
+        self.service._save_matching_results(stale, [self.scan], target_ids={"a"})
         self.assertEqual(load_receipt_line_matches(self.root), {})
 
 

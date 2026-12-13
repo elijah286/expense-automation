@@ -103,6 +103,30 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         with self.client:
             callback()
 
+    async def test_run_auto_match_uses_visible_report_lines(self):
+        report = self.service.create_expense_report_group("Meals")
+        self.service.assign_transactions_to_report(["one"], report.id)
+        self.build_page(f"report={report.id}".encode())
+        with (
+            patch.object(matching.run, "io_bound", return_value=[]),
+            patch.object(matching, "_run_receipt_ai_job") as job,
+            patch.object(self.service, "run_full_matching_pipeline") as pipeline,
+        ):
+            self.click(self.button("Run Auto-Match"))
+            await asyncio.sleep(0)
+            job.assert_awaited_once()
+            worker = job.call_args.args[2]
+            worker("fixture", None)
+            pipeline.assert_called_once_with(
+                on_status=None, ai="fixture", report_id=report.id, line_ids=["one"],
+            )
+            self.assertIn(report.id, job.call_args.kwargs["target"])
+
+    async def test_empty_filter_cannot_trigger_global_matching(self):
+        with patch.object(matching, "_run_receipt_ai_job") as job:
+            await matching._start_auto_match(report_id="empty", visible_ids=[])
+            job.assert_not_awaited()
+
     async def test_accept_preserves_preview_selection_and_polling(self):
         preview = self.preview()
         parent = preview.parent_slot.parent
