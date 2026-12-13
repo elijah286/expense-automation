@@ -247,6 +247,7 @@ _COPY_EVIDENCE_FIELDS = (
     "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
     "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
     "card_charge_conflict", "merchant_location", "photo_taken_date", "currency_inferred", "total_reconciled",
+    "transaction_canceled", "date_month_day", "date_basis", "total_from_closeup",
 )
 
 
@@ -451,6 +452,7 @@ def receipt_match_evidence(
         receipt_payment=payment_key,
         photo_days_after=photo_days_after,
         needs_confirmation=bool(receipt.get("currency_inferred") or receipt.get("total_reconciled")
+                                or receipt.get("transaction_canceled") or receipt.get("total_from_closeup")
                                 or receipt.get("date_source") == "transcription_unverified"),
     )
 
@@ -590,7 +592,7 @@ def match_transactions_to_receipts(
                 amount_only.add(r_key)
 
             # Near misses are review evidence only, even with the same merchant and date.
-            if not evidence.merchant_matches or gap is None or not (near and exact):
+            if receipt.get("transaction_canceled") or not evidence.merchant_matches or gap is None or not (near and exact):
                 continue
             date_score = 1.0 - gap / max(date_window_days, 1)
             score = 0.70 + 0.30 * date_score
@@ -602,8 +604,11 @@ def match_transactions_to_receipts(
                     score -= 0.02
             if evidence.needs_confirmation:
                 confirmation[r_key] = (
+                    "Check the estimated year against the original." if receipt.get("date_month_day") else
+                    "Confirm the date order suggested by the photo date." if receipt.get("date_basis") == "photo_order" else
                     "Check the currency inferred from the seller location." if receipt.get("currency_inferred") else
                     "Check the transcribed purchase date against the original." if receipt.get("date_source") == "transcription_unverified" else
+                    "Check the total recovered from the close-up." if receipt.get("total_from_closeup") else
                     "Check the tipped total recovered from the printed amounts."
                 )
             entry = (score, not evidence.merchant_variant)

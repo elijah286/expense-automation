@@ -56,13 +56,15 @@ _CLOCK = (
     r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d{1,6})?)?(?:[ \t]*[AP]\.?[ \t]*M\.?)?"
     r"(?:[ \t]*(?:Z|(?:(?:UTC|GMT)[ \t]*)?[+-](?:[01]?\d|2[0-3])(?::?[0-5]\d)?|\([A-Z]{2,5}\))|[ \t]+(?-i:[A-Z]{2,5}))?"
 )
-_TIMESTAMP = re.compile(rf"(?P<day>.+?)(?:[ \t]*(?:,|T)[ \t]*|[ \t]+(?:(?:-|at)[ \t]+)?){_CLOCK}", re.IGNORECASE)
+_TIMESTAMP = re.compile(
+    rf"(?P<day>.+?)(?:[ \t]*(?:T|[^\w\s:/]{{1,4}})[ \t]*|[ \t]+(?:at[ \t]+)?){_CLOCK}", re.IGNORECASE,
+)
 _SALE_TIME_LABEL = re.compile(r"^(?:trans(?:action)?|sale)[ \t]+time[ \t]*:[ \t]*", re.IGNORECASE)
 _OPEN_TIME_LABEL = re.compile(r"^open(?:ed)?[ \t]*:[ \t]*", re.IGNORECASE)
 _CHECK_NUMBER = re.compile(r"\b(?:chk|check)[ \t:#]+\d+\b", re.IGNORECASE)
 _NON_PURCHASE_DATE = re.compile(
     r"\b(?:receipt[ \t]*generated[ \t]*on|print(?:ed|ing|\s+date)?|reprint(?:ed)?|generated|valid\s+(?:from|until)|expires?|"
-    r"due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
+    r"expiry|expiration|due\s+date|check[ -]?(?:in|out)|delivery\s+date|return\s+date|arrival|departure|"
     r"impression|imprim[ée]|druckdatum|druckzeit|impresi[oó]n|fecha de vencimiento|"
     r"data de impressão|datum van afdruk|дата печати|تاريخ الطباعة)\b|打印日期|列印日期|印刷日時|인쇄일",
     re.IGNORECASE,
@@ -104,10 +106,15 @@ _CANADIAN_SELLER_ADDRESS = re.compile(
 _ORDERS = {"dmy", "mdy", "ymd"}
 
 
+def clean_date_text(text: str) -> str:
+    """Treat misread list bullets and other control bytes as gaps. Keep line boundaries."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]+", " ", text)
+
+
 def _normalized(text: str) -> str:
     return "".join(
         str(unicodedata.decimal(c)) if c.isdecimal() else c
-        for c in unicodedata.normalize("NFKC", text).replace("’", "'")
+        for c in unicodedata.normalize("NFKC", clean_date_text(text)).replace("’", "'")
         if unicodedata.category(c) != "Cf"
     )
 
@@ -317,8 +324,10 @@ def _date_candidates(value: str, *, declared: str = "", region: str = "", locale
 def _dates_without_weekday(value: str, declared: str, region: str, locale: Locale | None) -> set[date] | None:
     if match := _EAST_ASIAN_NUMERIC.fullmatch(value):
         return _calendar_date(match[1], int(match[2]), int(match[3]))
-    # Some registers use spaces between fields and a dot only before the year.
-    value = re.sub(r"^(\d{1,2})[ \t]+(\d{1,2})\.[ \t]*(\d{4})$", r"\1.\2.\3", value)
+    # Separators often fade independently. Only accept three whole fields and
+    # a four-digit year when the separators are mixed or entirely whitespace.
+    value = re.sub(r"^(\d{1,2})[ \t./-]+(\d{1,2})[ \t./-]+(\d{4})$", r"\1.\2.\3", value)
+    value = re.sub(r"^(\d{4})[ \t./-]+(\d{1,2})[ \t./-]+(\d{1,2})$", r"\1.\2.\3", value)
     if match := _NUMERIC.fullmatch(value):
         parts = match[1], match[3], match[4]
 
@@ -369,6 +378,114 @@ def agreeing_printed_day(first: object, second: object, *, seller_territory: str
         for value in (first, second)
     )
     return _plausible_purchase_day(a & b) if a and b else ""
+
+
+_SCREENSHOT_DATE = re.compile(
+    r"^(?:screenshot|screen shot|capture d['’]écran|captura de pantalla|bildschirmfoto)[ _-]+"
+    r"(\d{4}-\d{2}-\d{2}|\d{8})(?!\d).*\.(?:png|jpe?g|heic|webp)$", re.I,
+)
+_STATUS_CLOCK = re.compile(r"\d{1,3}\s*%.*\d{1,2}:\d{2}")
+_CANCELED = re.compile(
+    r"(?:^|[·•|–—-]\s*|(?:status|transaction|trip|payment|ride)\s*:?\s+)"
+    r"(?:cancelled|canceled|cancelad[oa]|annulée?|storniert|annullat[oa]|已取消|キャンセル済み)[.!]?$", re.I,
+)
+
+
+def shows_cancellation(text: str, facts: object) -> bool:
+    """Require a status, not a mention of a cancellation policy or fee."""
+    rows = text.splitlines()
+    if isinstance(facts, list):
+        rows.extend(f.get("original") if isinstance(f, dict) else f for f in facts)
+    return any(isinstance(row, str) and _CANCELED.search(row.strip()) for row in rows)
+
+
+def _month_day(value: str, locale: Locale | None) -> tuple[str, set[int]] | None:
+    """Use a leap year only for validation. Never persist the placeholder year."""
+    if stamp := _TIMESTAMP.fullmatch(value):
+        value = stamp["day"].strip()
+    weekdays = set()
+    if match := re.fullmatch(r"(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]", value):
+        days = _calendar_date("2000", int(match[1]), int(match[2]))
+    else:
+        days = _named_date(value + " 2000", locale)
+        if not days and (prefix := _WEEKDAY.fullmatch(value)):
+            if weekdays := _weekdays().get(prefix[1].casefold()):
+                days = _named_date(prefix[2] + " 2000", locale)
+    if days and len(days) == 1:
+        return next(iter(days)).isoformat()[5:], weekdays
+    return None
+
+
+def contextual_date_fields(
+    literal: object, text: str, *, filename: str, capture: str, seller_territory: str = "",
+) -> dict:
+    """Recover a review suggestion without consulting card lines, file mtime or today's year."""
+    text = _normalized(text)
+    if _NON_PURCHASE_DATE.search(text) or _BOOKING.search(text):
+        return {}
+    declared, region, locale, _ = _header_hints(text, seller_territory)
+    labels = list(_PURCHASE_LABEL.finditer(text))
+    if len(declared) > 1 or any(label["format"] for label in labels):
+        return {}
+    if labels and not locale:
+        locale = _locale(_LABEL_LANGUAGE[labels[0]["label"].casefold()])
+    values = [label["value"].strip() for label in labels]
+    if not values:
+        # Keep the clock in a device's status bar out of the transaction.
+        rows = [row.strip(" \t~") for row in text.splitlines()]
+        if any(_STATUS_CLOCK.search(row) for row in rows[:3]):
+            return {}
+        values = []
+        for row in rows:
+            if len(row) > 160:
+                continue
+            label = _CLOSED.match(row) or _TRANS_DATE.match(row) or _SALE_TIME_LABEL.match(row)
+            if label:
+                row = row[label.end():].strip(" :|*=-.")
+            if (label or _TIMESTAMP.fullmatch(row)) and (_month_day(row, locale) or _date_candidates(row)):
+                values.append(row)
+    model = _normalized(literal[:160]).strip() if isinstance(literal, str) else ""
+    if model:
+        values.append(model)
+    if not values:
+        return {}
+    partial = [_month_day(value, locale) for value in values]
+    if all(partial):
+        keys = {item[0] for item in partial}
+        if len(keys) != 1:
+            return {}
+        key = keys.pop()
+        result = {"date_month_day": key}
+        if not model:
+            result["printed_date"] = values[0]
+        basis = "photo_year"
+        if not capture and (match := _SCREENSHOT_DATE.fullmatch(filename)):
+            capture, basis = match[1], "screenshot_year"
+        try:
+            anchor = date.fromisoformat(capture)
+        except ValueError:
+            return result
+        month, day = map(int, key.split("-"))
+        # Include December receipts captured in January. A distant archive
+        # screenshot cannot establish the year of an older transaction.
+        nearby = {
+            d for year in (anchor.year - 1, anchor.year, anchor.year + 1)
+            for d in _calendar_date(str(year), month, day) if -1 <= (anchor - d).days <= 90
+            and all(not weekdays or d.weekday() in weekdays for _, weekdays in partial)
+        }
+        if proposed := _plausible_purchase_day(nearby):
+            result.update(receipt_date=proposed, date_basis=basis, date_source="transcription_unverified")
+        return result
+    if not capture or declared or region or any(partial):
+        return {}
+    # For ambiguous numeric dates every complete reading must allow the
+    # same two orders. A capture can endorse one, never supply missing digits.
+    candidates = [_date_candidates(value) or set() for value in values]
+    if len(candidates[0]) != 2 or any(days != candidates[0] for days in candidates):
+        return {}
+    if day := _plausible_purchase_day({d for d in candidates[0] if d.isoformat() == capture}):
+        return dict(receipt_date=day, date_source="transcription_unverified", date_basis="photo_order")
+    return {}
 
 
 def date_from_literal(
@@ -427,6 +544,21 @@ _EMBEDDED_STAMP = re.compile(
 )
 _TRANS_DATE = re.compile(r"^trans(?:action)? date\s*:", re.I)
 _ORDERED = re.compile(r"^[\s*=|.-]*ordered\s*:", re.I)
+
+
+def payment_stamp_day(text: str, territory: str) -> str:
+    """Read a full calendar date next to a clock, even if OCR lost the punctuation."""
+    stamps = re.findall(
+        r"(?<!\d)(\d{1,2}[ ./-]+\d{1,2}[ ./-]+\d{4})[ \t]+(?:[01]?\d|2[0-3])[: ]"
+        r"[0-5]\d[: -][0-5]\d(?!\d)", _normalized(text),
+    )
+    days = {d for s in stamps if (d := read_printed_date(s, seller_territory=territory))}
+    return days.pop() if len(days) == 1 else ""
+
+
+def can_recheck_payment_stamp(text: str) -> bool:
+    return bool(not _NON_PURCHASE_DATE.search(text) and not _BOOKING.search(text)
+                and not _PURCHASE_LABEL.search(text))
 
 
 # A lodging bill often repeats its checkout day above the line items. A booking

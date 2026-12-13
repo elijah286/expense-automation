@@ -58,6 +58,46 @@ def sharpened_bands(image: Image.Image) -> Iterator[Image.Image]:
             yield Image.fromarray(np.clip(restored, 0, 255).astype("uint8"))
 
 
+def payment_stamp_views(image: Image.Image) -> Iterator[Image.Image]:
+    """Re-read the right-hand payment column of a blurry, upright thermal slip."""
+    if min(image.size) < 1200:
+        return
+    import cv2
+    import numpy as np
+
+    w, h = image.size
+    column = image.crop((int(w * .38), int(h * .53), int(w * .77), int(h * .94)))
+    column.thumbnail((1600, 2000))
+    gray = np.asarray(column.convert("L"))
+
+    def view(pixels, sx, sy, scale):
+        # Smooth JPEG ringing and compress tall, vertically smeared digits.
+        clean = cv2.GaussianBlur(pixels, (0, 0), sx, sigmaY=sy)
+        return Image.fromarray(cv2.resize(clean, None, fx=scale, fy=scale * .72, interpolation=cv2.INTER_AREA))
+
+    yield view(gray, 2.5, 2.5, .8)
+    yield view(gray, 4, .6, .8)
+
+    # Estimate the tilt by finding the orientation that concentrates the ink
+    # into horizontal lines. Try two nearby rotations to allow for perspective.
+    small = cv2.resize(gray, None, fx=.33, fy=.33, interpolation=cv2.INTER_AREA)
+    ink = cv2.adaptiveThreshold(small, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 39, 20)
+
+    def turn(pixels, angle, flags):
+        height, width = pixels.shape
+        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
+        return cv2.warpAffine(pixels, matrix, (width, height), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+
+    def alignment(angle):
+        lines = turn(ink, angle, cv2.INTER_NEAREST).sum(axis=1, dtype=float)
+        return np.sum(np.diff(lines) ** 2)
+
+    angle = max(range(-15, 16), key=alignment)
+    if abs(angle) >= 3:
+        yield view(turn(gray, angle, cv2.INTER_LINEAR), 3, 1, .55)
+        yield view(turn(gray, int(round(angle * .8)), cv2.INTER_LINEAR), 3, 1, .8)
+
+
 def rotate(image: Image.Image, turns: int) -> Image.Image:
     transform = _TURNS[turns % 4]
     return image if transform is None else image.transpose(transform)

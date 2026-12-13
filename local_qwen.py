@@ -92,6 +92,7 @@ RECEIPT_SCAN_PROMPT = (
     f"location as follows. {SELLER_PLACE_PROMPT}"
     "Copy the printed purchase or payment date verbatim, including any written month. Do not reformat "
     "a numeric date or use a print, delivery, stay, or expiry date. Check for a check closed, paid or ordered timestamp. "
+    "Keep month and day without adding a missing year. Ignore device clocks. Copy a canceled status into purchase_facts. "
     "total_amount is the final amount paid in the receipt currency, not subtotal, tax, change, "
     "a separately converted card charge, or zero balance after payment. Copy the stated ISO currency code. "
     "If the total is marked only with a dollar sign, return \"$\" as currency instead of guessing a code. "

@@ -57,6 +57,7 @@ from browser.runtime import BrowserWindow
 from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
 from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence
+from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_details import suggest_receipt_details, valid_rich_description
 from matching.recommendations import rank_suggestions
 from persistence.atomic_json import atomic_write_json
@@ -197,6 +198,10 @@ class ReceiptDoc:
     def display_vendor(self) -> str:
         return self.vendor_english or self.vendor
 
+    @property
+    def display_date(self) -> str:
+        return self.date or _partial_date_label(self.raw_analysis)
+
 
 @dataclass
 class MatchReviewItem:
@@ -269,7 +274,27 @@ def _float_safe(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _partial_date_label(scan: dict) -> str:
+    if key := scan.get("date_month_day"):
+        try:
+            day = date.fromisoformat(f"2000-{key}")
+        except ValueError:
+            return ""
+        return day.strftime("%b ") + str(day.day)
+    return ""
+
+
 def purchase_date_review_message(scan: dict) -> str:
+    if scan.get("date_basis") == "screenshot_year":
+        return "The year was estimated from the screenshot filename. Confirm the date."
+    if scan.get("date_basis") == "photo_year":
+        return "The receipt omits the year. Confirm the year suggested by the photo date."
+    if scan.get("date_basis") == "photo_order":
+        return "The photo date helped distinguish day from month. Confirm the date order."
+    if scan.get("date_basis") == "payment_stamp":
+        return "Two close-up readings agree on the payment date. Check the original."
+    if scan.get("date_month_day") and not scan.get("receipt_date"):
+        return "The receipt shows the month and day. Enter the full date to confirm the year."
     if scan.get("date_basis") == "hotel_bill":
         return "The bill date agrees with checkout. Confirm when the card was charged."
     if scan.get("date_basis") == "hotel_checkout":
@@ -289,6 +314,10 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
         "currency": str(parsed.get("currency") or "").strip(),
     }
     missing = [label for label, value in fields.items() if not value]
+    if not fields["purchase date"] and (partial := _partial_date_label(parsed)):
+        fields["purchase date"] = partial + " (year unknown)"
+        missing.remove("purchase date")
+        missing.append("year")
     conflicts = receipt_scan_conflicts(parsed)
     dollar_unconfirmed = not fields["currency"] and parsed.get("currency_symbol") == "$"
     if fields["total"] and fields["currency"]:
@@ -311,12 +340,17 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
         details.append("Confirm currency inferred from seller location")
     if parsed.get("date_source") == "transcription_unverified":
         details.append(purchase_date_review_message(parsed))
+    if parsed.get("transaction_canceled"):
+        details.append("Marked canceled. Check whether a charge posted before linking.")
     if parsed.get("total_reconciled"):
         details.append("Confirm tipped total recovered from printed amounts")
+    if parsed.get("total_from_closeup"):
+        details.append("Confirm the total and currency read from the close-up.")
     if conflicts:
         details.append(f"Conflicting evidence: {', '.join(conflicts)}")
     filename = " ".join(Path(parsed["source_file"]).name.split())
-    requires_review = bool(missing or conflicts or parsed.get("currency_inferred") or parsed.get("total_reconciled")
+    requires_review = bool(missing or conflicts or parsed.get("transaction_canceled")
+                           or parsed.get("currency_inferred") or parsed.get("total_reconciled") or parsed.get("total_from_closeup")
                            or parsed.get("date_source") == "transcription_unverified" or parsed.get("items_incomplete"))
     prefix = "REVIEW REQUIRED: " if requires_review else ""
     return f"{prefix}Scanned {filename}: {'; '.join(details)}", requires_review
@@ -338,10 +372,29 @@ def _receipt_file_exists(path: object) -> bool:
         return False
 
 
+def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
+    """Use legacy transcriptions in Documents and matching without changing the saved scan."""
+    if not analysis:
+        return analysis
+    if not analysis.get("transaction_canceled") and shows_cancellation("", analysis.get("purchase_facts")):
+        analysis = {**analysis, "transaction_canceled": True}
+    if (not analysis.get("vendor") or not analysis.get("printed_date") or analysis.get("total_amount") is None
+            or any(analysis.get(k) for k in ("receipt_date", "transaction_date", "date_edited", "date_source",
+                                              "date_month_day", "incomplete_pages"))):
+        return analysis
+    hint = contextual_date_fields(analysis["printed_date"], "", filename=Path(path).name, capture=taken)
+    if hint:
+        return {**analysis, **hint, "transaction_date": hint.get("receipt_date")}
+    return analysis
+
+
 def _receipt_analysis_with_taken_date(analysis: dict[str, Any], path: str) -> dict[str, Any]:
+    taken = ""
     if not (analysis.get("receipt_date") or analysis.get("transaction_date")):
-        if taken := photo_taken_date(Path(path).expanduser()):
-            return {**analysis, "photo_taken_date": taken}
+        taken = photo_taken_date(Path(path).expanduser())
+    analysis = _saved_date_evidence(analysis, path, taken)
+    if taken and not analysis.get("receipt_date"):
+        return {**analysis, "photo_taken_date": taken}
     if "photo_taken_date" in analysis:
         return {key: value for key, value in analysis.items() if key != "photo_taken_date"}
     return analysis
@@ -392,7 +445,8 @@ def _scan_identity(receipt: dict) -> str:
         "card_charge_conflict", "currency_conflict", "total_amount_conflict", "incomplete_pages", "vendor_from_header",
     )
     # Preserve existing rejection identities for unaltered scans.
-    fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint") if receipt.get(k))
+    fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint",
+                                "transaction_canceled", "date_month_day") if receipt.get(k))
     return _receipt_assessment_key([{key: receipt.get(key) for key in fields}])
 
 
@@ -775,6 +829,8 @@ class ExpenseService:
             a = scan or {}
             available = _receipt_file_exists(sf)
             path = Path(sf).expanduser()
+            taken = photo_taken_date(path) if available else ""
+            a = _saved_date_evidence(a, sf, taken)
             used_by = usage_map.get(receipt_path_key(sf), []) if usage_map else []
             matched_lines = match_map.get(sf, [])
             total = a.get("total_amount")
@@ -785,7 +841,7 @@ class ExpenseService:
                 filename=Path(sf).name,
                 vendor=str(a.get("vendor") or "").strip(),
                 date=str(a.get("receipt_date") or "").strip(),
-                photo_taken_date=photo_taken_date(path) if available else "",
+                photo_taken_date=taken,
                 currency=str(a.get("currency") or "").strip(),
                 total=str(total).strip() if total is not None else "",
                 confidence=_float_safe(a.get("confidence")),
@@ -2619,6 +2675,7 @@ class ExpenseService:
                     if "receipt_date" in updates:
                         a.pop("date_from_enhanced_ocr", None)
                         a.pop("date_basis", None)
+                        a.pop("date_month_day", None)
                         day = str(updates["receipt_date"] or "").strip()
                         if day and not _valid_manual_day(day):
                             return False
@@ -2628,6 +2685,7 @@ class ExpenseService:
                         a.pop("currency_inferred", None)
                     if "total_amount" in updates and updates["total_amount"] != a.get("total_amount"):
                         a.pop("total_reconciled", None)
+                        a.pop("total_from_closeup", None)
                     a.update(updates)
                     self._forget_unapproved_suggestions(source_file)
                     save_analyses_snapshot(self.app_dir, analyses)

@@ -1,6 +1,7 @@
 """Rank unresolved receipts without treating a review score as permission to attach."""
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,10 @@ def rank_suggestions(
             if unknown and (total := parse_amount(scan.get("total_amount"), unit)) is not None and total > 0:
                 delta = round(abs(total - charge), 6)
             near = gap is not None and gap <= 3
+            partial_gap = None
+            if day and gap is None and (key := scan.get("date_month_day")) and not scan.get("date_edited"):
+                partial_gap = min((abs(i) for i in range(-3, 4)
+                                   if (day + timedelta(days=i)).isoformat()[5:] == key), default=None)
             if path not in existing and not (delta is not None and delta <= .05):
                 continue
             # A year can be badly transcribed. Require the same printed
@@ -79,7 +84,7 @@ def rank_suggestions(
             similar = merchant_name_similarity(str(line.get("merchant_name") or ""), str(scan.get("vendor") or ""))
             seller = e.merchant_matches or similar >= .75
             if path not in existing and not (
-                (near and (seller or delta == 0)) or (photo == 0 and (seller or delta == 0))
+                (near or partial_gap is not None or photo == 0) and (seller or delta == 0)
             ):
                 continue
 
@@ -104,6 +109,9 @@ def rank_suggestions(
             if near:
                 score += 25 - 4 * gap
                 hints.append("same day" if gap == 0 else f"{gap} day{'s' if gap != 1 else ''} apart")
+            elif partial_gap is not None:
+                score += 15 - 3 * partial_gap
+                hints.append("month and day agree" if not partial_gap else "nearby month and day")
             elif photo is not None:
                 score += 10 - 2 * photo
                 hints.append("photo timing only" if gap is None else "photo date agrees, printed date differs")
@@ -119,13 +127,20 @@ def rank_suggestions(
                 hints.append("verify charge and currency")
             if not seller:
                 hints.append("check seller")
-            if gap is None and photo is None:
+            if scan.get("transaction_canceled"):
+                hints.append("marked canceled, verify charge")
+            if scan.get("date_month_day"):
+                hints.append("check estimated year" if gap is not None else "year unknown")
+            elif scan.get("date_basis") == "photo_order":
+                hints.append("check date order")
+            elif gap is None and photo is None:
                 hints.append("date unconfirmed")
             if path in model:
                 score += round(model[path] / 10)
             # Rank the evidence, even for a model tie. Leave approval eligibility
             # and the confidence of actual links entirely separate.
-            scores[path] = min(84 if split else 100, score)
+            limit = 84 if split or scan.get("date_month_day") or scan.get("date_source") == "transcription_unverified" else 100
+            scores[path] = min(49 if scan.get("transaction_canceled") else limit, score)
             reasons[path] = " · ".join(hints) or "Check the original"
         order = sorted(scores, key=lambda p: (-scores[p], -model.get(p, 0), p))[:6]
         match["review_receipts"] = order

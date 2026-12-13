@@ -118,6 +118,27 @@ class DocumentsSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(cells, r'<div\b[^>]*\btitle="Photo capture date"[^>]*>2026-03-20</div>')
         self.assertIn('aria-label="Scanning"', cells)
 
+    def test_saved_screenshot_dates_are_visible_and_manual_corrections_survive(self):
+        path = self.data_dir / "Screenshot 2025-08-10 at 9.10.05 AM.png"
+        Image.new("RGB", (50, 50), "white").save(path)
+        save_analyses_snapshot(self.data_dir, [{
+            "source_file": str(path), "total_amount": 30, "currency_symbol": "$",
+            "vendor": "Ride", "printed_date": "Jul 23 \x00\x0012:15 PM", "purchase_facts": ["Canceled"],
+        }])
+        receipt, = self.service.get_receipts()
+        cells = documents._receipt_cells_html(receipt, scan_state=None)
+        self.assertIn("2025-07-23", cells)
+        self.assertIn("Year estimated", cells)
+        self.assertIn("Canceled", cells)
+        scans, _ = self.service._matching_receipt_inputs(lambda _: False)
+        self.assertEqual(scans[0]["receipt_date"], receipt.date)
+        self.assertTrue(scans[0]["transaction_canceled"])
+        for day in ("2024-07-23", ""):
+            self.assertTrue(self.service.update_receipt_fields(str(path), {"receipt_date": day}))
+            receipt, = self.service.get_receipts()
+            self.assertEqual(receipt.display_date, day)
+            self.assertNotIn("Year estimated", documents._receipt_cells_html(receipt, scan_state=None))
+
     def test_receipt_without_confirmed_currency_shows_the_scanned_symbol(self):
         path = str(self.data_dir / "store.jpg")
         save_analyses_snapshot(self.data_dir, [{

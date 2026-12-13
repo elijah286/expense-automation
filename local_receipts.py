@@ -25,17 +25,18 @@ from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
 from matching.receipt_dates import (
-    agreeing_printed_day, date_from_literal, has_explicit_locale, has_possible_printed_date,
-    is_lodging_bill, lodging_bill_date, printed_purchase_date, printed_seller_territory, read_printed_date,
-    seller_header_rows,
+    agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, contextual_date_fields, date_from_literal,
+    has_explicit_locale, has_possible_printed_date, is_lodging_bill, lodging_bill_date,
+    payment_stamp_day, printed_purchase_date, printed_seller_territory, read_printed_date,
+    seller_header_rows, shows_cancellation,
 )
 from matching.receipt_details import purchase_facts
 from matching.receipt_place import (
-    contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
+    compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
 )
 from receipt_ai import english_translation, json_object_schema, purchased_items, receipt_scan_conflicts
 from receipt_previews import PDF_RENDERER
-from receipt_orientation import document_turns, photo_turns, rotate, sharpened_bands
+from receipt_orientation import document_turns, payment_stamp_views, photo_turns, rotate, sharpened_bands
 
 if TYPE_CHECKING:
     from pymupdf import Page
@@ -446,6 +447,40 @@ def _only(values: set):
     return next(iter(values)) if len(values) == 1 else None
 
 
+_DOLLAR_CODE = re.compile(rf"\$[ \t]*({_PRINTED_MONEY})[ \t]+([A-Z]{{3}})\b", re.I)
+_DOLLAR_TOTAL = re.compile(rf"^\s*(?:grand |final )?total\s*:?\s*\$[ \t]*({_PRINTED_MONEY})\b", re.M | re.I)
+
+
+def _check_symbol_total(path: Path, result: dict, text: str) -> None:
+    """Require two reads of a missing dollar total and a compatible printed ISO code."""
+    if (result.get("total_amount") is not None or result.get("total_amount_conflict")
+            or result.get("incomplete_pages") or result.get("currency_conflict")
+            or result.get("currency_unrecognized") or path.suffix.lower() not in _PHOTO_EXTENSIONS
+            or not _DOLLAR_CODE.search(text) or not supports_purchase_date_recovery(path)):
+        return
+    try:
+        image = next(_images(path, pixels=_MAX_IMAGE_PIXELS))
+        w, h = image.size
+        center = image.crop((int(w * .2), int(h * .15), int(w * .8), int(h * .75)))
+        center.thumbnail((_PIXELS, _PIXELS))
+        second = _recognize_photo(center)
+    except (ImportError, OSError, RuntimeError, ValueError, MemoryError):
+        return
+    combined = text + "\n" + second
+    codes = {_currency(code) for _, code in _DOLLAR_CODE.findall(combined)} - {""}
+    if len(codes) != 1:
+        return
+    code = codes.pop()
+    if not compatible_symbol("$", code) or result.get("currency") not in ("", None, code):
+        return
+    amount = _only({parse_amount(s, code) for s in _DOLLAR_TOTAL.findall(combined)})
+    if amount:
+        prices = re.compile(rf"\$[ \t]*({_PRINTED_MONEY})")
+        if (all(amount in {parse_amount(n, code) for n in prices.findall(view)} for view in (text, second))
+                and any(parse_amount(n, code) == amount and _currency(c) == code for n, c in _DOLLAR_CODE.findall(combined))):
+            result.update(total_amount=amount, matched_amount=amount, currency=code, total_from_closeup=True)
+
+
 def _original_total_amounts(result: dict, text: str, territory: str) -> set[float]:
     totals = _printed_amounts(text, _PRINTED_TOTAL)
     codes = {unit for _, unit in totals if unit != "$"}
@@ -512,6 +547,8 @@ def _scan_notes(result: dict) -> str:
 
 def with_recovered_purchase_date(receipt: dict, day: str) -> dict:
     updated = {**receipt, "receipt_date": day, "transaction_date": day, "date_source": "original"}
+    updated.pop("date_month_day", None)
+    updated.pop("date_basis", None)
     updated.pop("photo_taken_date", None)
     if receipt.get("notes") == _scan_notes(receipt):
         updated["notes"] = _scan_notes(updated)
@@ -720,9 +757,10 @@ def _check_photo_date(
     path: Path, result: dict, territory: str, text: str, reader: _DateReader,
     on_status: Callable[[str], None],
 ) -> None:
-    """Camera time can trigger a reread. It never supplies digits or determines date order."""
+    """Reread suspicious full dates before accepting a machine transcription."""
     if (
-        path.suffix.lower() not in _PHOTO_EXTENSIONS or result.get("total_amount") is None
+        path.suffix.lower() not in _PHOTO_EXTENSIONS or result.get("incomplete_pages")
+        or (result.get("total_amount") is None and not (result.get("vendor") and result.get("printed_date")))
         or result.get("date_source") in {"original", "seller_locale", "ambiguous"}
         or not (result.get("printed_date") or result.get("vendor"))
     ):
@@ -755,6 +793,17 @@ def _check_photo_date(
                     result.update(receipt_date=stamps[0], date_source="transcription_unverified", date_from_enhanced_ocr=True)
                     result.pop("photo_taken_date", None)
                     return
+            if (result.get("printed_date") or has_possible_printed_date(text)) and can_recheck_payment_stamp(text):
+                # Require two complete timestamp reads independent of the model.
+                # An invalid month or a missing digit is never replaced from EXIF.
+                views = payment_stamp_views(image)
+                for a, b in zip(views, views):
+                    if ((stamp := payment_stamp_day(_recognize_photo(a), territory)) == capture
+                            and payment_stamp_day(_recognize_photo(b), territory) == capture):
+                        result.update(receipt_date=stamp, date_source="transcription_unverified",
+                                      date_basis="payment_stamp")
+                        result.pop("photo_taken_date", None)
+                        return
         parking = bool(_PARKING.search(_text(result.get("vendor"))) or (
             _PARKING.search(text) and re.search(r"\b(?:entry|exit|stay)\b", text, re.I)
         ))
@@ -803,6 +852,8 @@ def _with_printed_facts(
             result["vendor"] = seller
     # Parse OCR independently. A bad model transcription must not block the
     # seller's date order when the printed check itself has a legible timestamp.
+    if isinstance(raw_day := result.get("printed_date"), str):
+        result["printed_date"] = clean_date_text(raw_day)
     supported = date_from_literal(result.get("printed_date"), text, seller_territory=territory)
     day = printed_purchase_date(
         text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"],
@@ -829,18 +880,33 @@ def _with_printed_facts(
         if capture_day := photo_taken_date(path, on_status):
             if capture_day == result["receipt_date"] == read_printed_date(result.get("printed_date")):
                 # Retain an independently readable date if OCR missed the line.
-                # The camera timestamp never supplies or disambiguates a date.
+                # This is a complete reading, independently supported by capture.
                 result["date_source"] = "transcription_unverified"
                 on_status(f"REVIEW REQUIRED: Check the transcribed date on {path.name}.")
             else:
-                on_status(f"REVIEW REQUIRED: No printed purchase date was verified in {path.name}. Kept the photo taken date separately.")
                 result.update(receipt_date="", photo_taken_date=capture_day)
     if result["receipt_date"]:
         result.setdefault("date_source", "transcription")
     if not result["receipt_date"] and "photo_taken_date" not in result:
         if capture_day := photo_taken_date(path, on_status):
             result["photo_taken_date"] = capture_day
-    if date_reader and not result.get("date_basis"):
+    if shows_cancellation(text, result.get("purchase_facts")):
+        result["transaction_canceled"] = True
+    _check_symbol_total(path, result, text)
+    if not result["receipt_date"] and not result.get("incomplete_pages") and (
+        result.get("total_amount") is not None or result.get("vendor")
+    ):
+        hint = contextual_date_fields(
+            result.get("printed_date"), text, filename=path.name, capture=result.get("photo_taken_date") or "",
+            seller_territory=territory,
+        )
+        if hint:
+            result.update(hint)
+            if result["receipt_date"]:
+                result.pop("photo_taken_date", None)
+        elif result.get("printed_date"):
+            result.setdefault("date_source", "unresolved")
+    if date_reader and not result.get("date_basis") and not result.get("date_month_day"):
         _check_photo_date(path, result, territory, text, date_reader, on_status)
     totals = _original_total_amounts(result, text, territory)
     if result.get("total_amount") is None and len(totals) == 1:

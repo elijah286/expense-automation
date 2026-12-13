@@ -618,6 +618,8 @@ def analyze_receipts_with_llm(
             f"{SELLER_PLACE_PROMPT}"
             "Copy the printed purchase or transaction date verbatim into printed_date. Include any timestamp "
             "on that line. Look for check closed, paid, and ordered timestamps, including below the card details. "
+            "Keep a printed month and day even if no year is shown. Never add a year. "
+            "Copy an explicit canceled status into purchase_facts. Ignore the device status bar. "
             "Do not reorder digits, expand a two-digit year, translate a month name, or use "
             "a print, receipt-generation, stay, or expiry date. For parking or lodging, prefer the actual "
             "payment or checkout charge timestamp to an entry or arrival date. If the printed purchase date "

@@ -4438,7 +4438,7 @@ async def page_documents(request: Request):
                 def _matches(r: ReceiptDoc) -> bool:
                     haystack = " ".join([
                         r.vendor, r.vendor_english, r.filename, r.display_total,
-                        r.date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
+                        r.display_date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
                         "unavailable" if not r.available else "used" if r.used else "",
                         receipt_scans.get(r.source_file, ""),
                         *merchant_place(r.raw_analysis.get("merchant_location")).values(),
@@ -4482,7 +4482,8 @@ async def page_documents(request: Request):
             for r in receipts:
                 path = r.source_file
                 signature = (
-                    r.filename, r.vendor, r.vendor_english, r.display_total, r.date, r.photo_taken_date, r.date_added,
+                    r.filename, r.vendor, r.vendor_english, r.display_total, r.display_date, r.photo_taken_date, r.date_added,
+                    r.raw_analysis.get("date_basis"), r.raw_analysis.get("transaction_canceled"),
                     r.confidence, r.available, r.analyzed, r.used, r.matched, r.is_image, r.rotation,
                     len(r.used_by_line_ids), len(r.matched_line_ids),
                     r.rescan_pending, receipt_scans.get(path),
@@ -4523,8 +4524,8 @@ async def page_documents(request: Request):
                 return
             raw = doc.raw_analysis or {}
 
-            async def _save_field(field: str, value: str, current: str, label: str):
-                if value == current:
+            async def _save_field(field: str, value: str, current: str, label: str, *, confirm=False):
+                if value == current and not confirm:
                     return
                 async with _documents_mutation_lock:
                     updated = await run.io_bound(svc.update_receipt_fields, doc.source_file, {field: value})
@@ -4584,7 +4585,7 @@ async def page_documents(request: Request):
                         date_input = ui.input(
                             label="Purchase date",
                             value=doc.date or "",
-                            placeholder="YYYY-MM-DD",
+                            placeholder=doc.display_date if not doc.date and doc.display_date else "YYYY-MM-DD",
                         ).props("dense outlined").classes("flex-1").style(
                             "max-width:160px;font-size:0.85rem;"
                         )
@@ -4597,11 +4598,23 @@ async def page_documents(request: Request):
 
                     if isinstance(literal := raw.get("printed_date"), str) and literal.strip() and literal != doc.date:
                         label = "First reading" if raw.get("date_from_enhanced_ocr") or raw.get("date_basis") else "Transcribed date"
-                        ui.label(f"{label}: {literal[:160]}").classes("text-xs text-slate-500")
+                        reading = " ".join("".join(c if c.isprintable() else " " for c in literal[:160]).split())
+                        ui.label(f"{label}: {reading}").classes("text-xs text-slate-500")
+                    if raw.get("transaction_canceled"):
+                        ui.label("Marked canceled. Check whether a charge posted before linking.").classes(
+                            "text-xs font-semibold text-amber-700")
+                    if raw.get("total_from_closeup"):
+                        ui.label("Confirm the total and currency read from the close-up.").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "seller_locale":
                         ui.label("Date order from the printed seller location or format").classes("text-xs text-slate-500")
-                    if raw.get("date_source") == "transcription_unverified":
+                    if raw.get("date_source") == "transcription_unverified" or raw.get("date_month_day"):
                         ui.label(purchase_date_review_message(raw)).classes("text-xs text-slate-500")
+                        if doc.date:
+                            async def _confirm_date():
+                                if (date_input.value or "").strip() == doc.date:
+                                    await _save_field("receipt_date", doc.date, doc.date, "Date", confirm=True)
+
+                            ui.button("Confirm date", on_click=_confirm_date).props("flat dense no-caps size=sm")
                     elif doc.analyzed and not doc.date and not raw.get("date_edited"):
                         message = "No purchase date verified."
                         if doc.photo_taken_date:
@@ -5190,7 +5203,12 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         f'<span class="font-semibold text-slate-800 tabular-nums">{escape(r.display_total)}</span>'
         if r.total else '<span class="text-slate-300">&mdash;</span>'
     )
-    date_label = escape(r.date) or "&mdash;"
+    date_label = escape(r.display_date) or "&mdash;"
+    if r.raw_analysis.get("date_month_day"):
+        note = "Year estimated" if r.date else "Year unknown"
+        date_label += f'<div class="text-xs text-amber-700">{note}</div>'
+    elif r.raw_analysis.get("date_basis") in ("photo_order", "payment_stamp"):
+        date_label += '<div class="text-xs text-amber-700">Check date</div>'
     parse = '<span class="text-sm text-slate-300">&mdash;</span>'
     if r.analyzed and r.confidence:
         level = "high" if r.confidence >= 0.85 else "medium" if r.confidence >= 0.6 else "low"
@@ -5213,6 +5231,8 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
         count = len(r.matched_line_ids)
         status = f"Matched ({count})" if count > 1 else "Matched"
         icon, colors = "link", "background:#dbeafe;color:#1d4ed8"
+    elif r.raw_analysis.get("transaction_canceled"):
+        status, icon, colors = "Canceled", "block", "background:var(--badge-medium-bg);color:var(--badge-medium-color)"
     else:
         status, icon, colors = "Unmatched", "link_off", "background:var(--badge-unmatched-bg);color:var(--badge-unmatched-color)"
     scanned = _receipt_scan_status_html(r.analyzed) if r.available else "&mdash;"

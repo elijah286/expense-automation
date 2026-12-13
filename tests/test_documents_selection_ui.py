@@ -123,6 +123,9 @@ for i in range(int(sys.argv[3])):
                      "total_amount": "12.50", "currency": "USD", "confidence": 0.99})
 if analyses and (rotation := int(sys.argv[8])):
     analyses[0]["display_rotation_quarter_turns"] = rotation
+if sys.argv[11] == "partial":
+    analyses[0].update(printed_date="Mar 19 10:15 AM", date_month_day="03-19", date_basis="photo_year",
+                       receipt_date="2026-03-19", date_source="transcription_unverified", transaction_canceled=True)
 if sys.argv[10] == "translated":
     analyses[0].update(
         vendor='東京茶館 "本店" <西口>', vendor_english="Tokyo Tea House & West Exit Branch",
@@ -188,7 +191,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
     def _documents_page(
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
-        include_translations=False,
+        include_translations=False, partial_date=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -205,6 +208,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         str(first_receipt_rotation),
                         "hold-matching" if hold_matching else "match",
                         "translated" if include_translations else "untranslated",
+                        "partial" if partial_date else "complete",
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -396,6 +400,20 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(item.get_by_text("Tip", exact=True)).to_be_visible()
             rail.get_by_role("button", name="Reset columns").click()
             expect(item.get_by_text("USD 2.5", exact=True)).to_be_visible()
+
+    def test_confirm_estimated_year_preserves_cancellation_and_capture(self):
+        with self._documents_page(count=1, partial_date=True) as page:
+            row = page.locator(".receipt-card").filter(has_text="receipt-000.png")
+            expect(row.get_by_text("Year estimated")).to_be_visible()
+            row.locator(".receipt-vendor").click()
+            rail = page.locator(".detail-side-drawer")
+            expect(rail.get_by_label("Purchase date")).to_have_value("2026-03-19")
+            expect(rail.get_by_text("Marked canceled.", exact=False)).to_be_visible()
+            rail.get_by_role("button", name="Confirm date").click()
+            expect(row.get_by_text("Year estimated")).to_have_count(0)
+            expect(row.locator('[data-ea-column="date"]')).to_have_text("2026-03-19")
+            expect(row.locator(".receipt-taken")).to_have_text("2026-03-20")
+            expect(row.get_by_text("Canceled")).to_be_visible()
 
     def test_scanned_column_shows_scan_state_and_sorts_both_ways(self):
         with self._documents_page(count=2, include_unscanned=True) as page:

@@ -245,7 +245,10 @@ class OpenAIReceiptTests(unittest.TestCase):
             ("Riverton, UT 84065\nTrans Time: 09/10/26 16:02:13", "09/10/26", "2009-10-26", "2026-09-10"),
             ("RIVERTON UT 84065\n10/06/26 09:50:49", "10/06/26", "2010-06-26", "2026-10-06"),
             ("Country: GB\nPurchase date: 09/10/26", "09/10/26", "2009-10-26", "2026-10-09"),
-            ("Trans Time: 09/10/26 16:02:13", "09/10/26", "2009-10-26", None),
+            # Without a locale, only the exact capture-day interpretation can
+            # be suggested, and it must stay below bulk acceptance confidence.
+            ("Trans Time: 09/10/26 16:02:13", "09/10/26", "2009-10-26", "2026-09-10"),
+            ("Trans Time: 09/11/26 16:02:13", "09/11/26", "2009-11-26", None),
             ("", "19.03.26", "2019-03-26", "2026-03-19"),
             ("", None, "2009-10-26", None),
         )
@@ -266,6 +269,10 @@ class OpenAIReceiptTests(unittest.TestCase):
                     receipt, = analyze_receipts_with_llm([str(image)], "gpt-4.1-mini", "test-key")
                     self.assertEqual(receipt["printed_date"], literal)
                     self.assertEqual((receipt["receipt_date"], receipt["transaction_date"]), (expected, expected))
+                    if text.startswith("Trans Time:") and expected:
+                        self.assertEqual(receipt["date_source"], "transcription_unverified")
+                        self.assertEqual(receipt["date_basis"], "photo_order")
+                        self.assertTrue(receipt_match_evidence({}, receipt).needs_confirmation)
                     if expected is None:
                         self.assertEqual(receipt["photo_taken_date"], "2026-09-10")
 

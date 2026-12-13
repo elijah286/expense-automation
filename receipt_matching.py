@@ -137,7 +137,8 @@ class _Candidate:
     def can_link(self) -> bool:
         e = self.evidence
         return (
-            e.merchant_matches and e.date_gap is not None and e.date_gap <= _AI_DATE_WINDOW_DAYS
+            not self.analysis.get("transaction_canceled")
+            and e.merchant_matches and e.date_gap is not None and e.date_gap <= _AI_DATE_WINDOW_DAYS
             and e.exact_amount
         )
 
@@ -145,6 +146,7 @@ class _Candidate:
     def can_reread(self) -> bool:
         return (
             _can_reread(self.evidence, self.seller_similarity)
+            and not self.analysis.get("transaction_canceled")
             and not (self.analysis.get("date_edited") and not self.analysis.get("receipt_date"))
             and not self.analysis.get("incomplete_pages")
             and self.analysis.get("card_charge_conflict") is not True
@@ -455,7 +457,8 @@ def _reread_candidate(
         if old_currency and new_currency and old_currency != new_currency:
             return candidate
         analysis = {**candidate.analysis, **{
-            key: reread[key] for key in ("vendor", "receipt_date", "merchant_location") if reread.get(key)
+            key: reread[key] for key in ("vendor", "receipt_date", "merchant_location", "date_source",
+                                         "date_month_day", "date_basis", "transaction_canceled") if reread.get(key)
         }}
     evidence = receipt_match_evidence(line, analysis, merchant_aliases)
     verified = replace(candidate, analysis=analysis, evidence=evidence, seller_similarity=_seller_similarity(line, analysis, evidence))
@@ -503,6 +506,8 @@ def _no_link(reason: str, *, review: bool = False) -> dict[str, Any]:
 
 
 def _unverified_reason(candidate: _Candidate, *, check_original: bool) -> str:
+    if candidate.analysis.get("transaction_canceled"):
+        return "Marked canceled. Verify that a charge actually posted before linking."
     if check_original and candidate.can_reread and not Path(candidate.path).is_file():
         return "The original file for the strongest candidate is unavailable."
     evidence = candidate.evidence
@@ -525,10 +530,16 @@ def _linked_result(
     selected: _Candidate, score: int, translated_merchant_name: object, *, location_tiebreak: bool,
 ) -> dict[str, Any]:
     gap = selected.evidence.date_gap
-    if selected.analysis.get("currency_inferred"):
+    if selected.analysis.get("date_month_day"):
+        reason = "Confirm the estimated year before accepting."
+    elif selected.analysis.get("date_basis") == "photo_order":
+        reason = "Confirm the date order suggested by the photo date."
+    elif selected.analysis.get("currency_inferred"):
         reason = "Check the currency inferred from the seller location before accepting."
     elif selected.analysis.get("date_source") == "transcription_unverified":
         reason = "Check the transcribed purchase date against the original."
+    elif selected.analysis.get("total_from_closeup"):
+        reason = "Check the total recovered from the close-up."
     elif selected.analysis.get("total_reconciled"):
         reason = "Check the tipped total recovered from the printed amounts."
     elif location_tiebreak:
