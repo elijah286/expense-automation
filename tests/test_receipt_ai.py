@@ -402,6 +402,56 @@ class OpenAIReceiptTests(unittest.TestCase):
                 self.assertFalse(document.analyzed)
                 self.assertFalse(document.raw_analysis)
 
+    def test_html_scan_sends_a_static_pdf_and_keeps_the_original_in_documents(self):
+        html = b"""<html><head><title>Mail archive metadata</title><body>
+            <h1>Sample Air &amp; Rail</h1>
+            <table>
+              <tr><td>Purchase date:</td><td>2026-09-10</td></tr>
+              <tr><td>Paid by card</td><td><strong>USD</strong>&nbsp;42.00</td></tr>
+            </table>
+            <div hidden><div>Hidden preheader</div></div>
+            <span style="display: none">Hidden amount</span>
+            <script>Script text</script><style>CSS text</style>
+            <a href="https://receipt.example.test">Booking receipt</a>
+            </body></html>"""
+        client = Mock()
+        client.files.create.return_value.id = "static-pdf"
+        client.responses.create.return_value.output_text = json.dumps({
+            "vendor": "Sample Air & Rail", "printed_date": None, "total_amount": 42, "currency": "USD",
+        })
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ):
+            service = ExpenseService(Path(temp))
+            source = service.import_uploaded_content("seat-receipt.HTML", html)
+            self.assertEqual(service.analyze_receipts(ai=ReceiptAIConfig("fixture", "fixture-key")), {"analyzed": 1})
+            doc = ExpenseService(Path(temp)).get_receipt_by_path(source)
+            self.assertEqual((doc.filename, doc.vendor, doc.date), ("seat-receipt.HTML", "Sample Air & Rail", "2026-09-10"))
+            self.assertEqual(Path(source).read_bytes(), html)
+            name, data, mime = client.files.create.call_args.kwargs["file"]
+            self.assertEqual((name, mime), ("seat-receipt.pdf", "application/pdf"))
+            with pymupdf.open(stream=data, filetype="pdf") as pdf:
+                self.assertEqual(
+                    pdf[0].get_text().splitlines(),
+                    ["Sample Air & Rail", "Purchase date: 2026-09-10", "Paid by card USD 42.00", "Booking receipt"],
+                )
+                self.assertEqual(pdf[0].get_links(), [])
+            client.files.delete.assert_called_once_with("static-pdf")
+
+    def test_html_without_receipt_text_requires_a_pdf_or_image_without_sending_anything(self):
+        client = Mock()
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "browser_automation.build_openai_client", return_value=client,
+        ):
+            root = Path(temp)
+            service = ExpenseService(root)
+            source = service.import_uploaded_content("empty.htm", b"<script>Dynamic receipt</script><img src='logo.png'>")
+            result = service.analyze_receipts(ai=ReceiptAIConfig("fixture", "fixture-key"))
+            self.assertIn("No readable receipt text in empty.htm. Save the receipt as a PDF or image.", result["error"])
+            self.assertFalse(service.get_receipt_by_path(source).analyzed)
+            client.files.create.assert_not_called()
+            client.responses.create.assert_not_called()
+
     def test_scan_records_printed_evidence_without_guessed_exchange_rates(self):
         client = Mock()
         client.responses.create.return_value.output_text = json.dumps({

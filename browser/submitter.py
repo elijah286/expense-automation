@@ -27,6 +27,8 @@ from browser.scraper import TransactionScraper, _blob_shows_wizard_step
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 from expense_match_normalize import normalize_date_for_match, normalize_merchant
 from matching.receipt_details import valid_rich_description
+from receipt_html import HTML_RECEIPT_EXTENSIONS, render_html_receipt_pdf
+from receipt_previews import PDF_RENDERER
 
 APP_DIR = Path.home() / ".expense-automator"
 
@@ -2342,6 +2344,10 @@ class ReportSubmitter(TransactionScraper):
         staging_dir = APP_DIR / "staged-uploads"
         staging_dir.mkdir(parents=True, exist_ok=True)
         dest = staging_dir / f"{line_id}_{source.name}"
+        if source.suffix.lower() in HTML_RECEIPT_EXTENSIONS:
+            dest = dest.with_suffix(".pdf")
+            dest.write_bytes(PDF_RENDERER.submit(render_html_receipt_pdf, source).result())
+            return dest
         try:
             shutil.copy2(str(source), str(dest))
             return dest if dest.is_file() else None
@@ -2632,8 +2638,8 @@ class ReportSubmitter(TransactionScraper):
                 # attach, then let the caller re-scan (the page may re-render
                 # or reset to the first page after Oracle's partial refresh).
                 pre_attach_count = _count_attached_matches(current_rows, entry)
-                staged = self._stage_attachment_file(f"s6_{attached}", entry.path)
                 try:
+                    staged = self._stage_attachment_file(f"s6_{attached}", entry.path)
                     if not staged:
                         raise RuntimeError("Could not prepare the receipt file for upload.")
                     self.set_status(f"Step 6: clicking attach for '{entry.merchant}'…")

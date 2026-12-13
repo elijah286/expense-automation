@@ -442,6 +442,40 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertEqual((receipt["vendor"], receipt["receipt_date"]), ("River Cafe", "2025-03-19"))
         self.assertEqual((receipt["total_amount"], receipt["currency"]), (18.50, "GBP"))
 
+    def test_local_html_scan_recovers_printed_payment_and_matches_the_original(self):
+        html = b"""<h1>Sample Cafe</h1>
+            <p>Print date: 2026-03-20</p>
+            <table><tr><td>Purchase date:</td><td>2026-03-19</td></tr>
+            <tr><td>Total</td><td>EUR 16.25</td></tr>
+            <tr><td>Paid by card</td><td>USD 18.50</td></tr></table>"""
+
+        def read(picture, _cancelled):
+            with Image.open(picture) as page:
+                self.assertEqual(page.format, "JPEG")
+            return {**_RECEIPT, "receipt_date": None, "total_amount": 16.25, "currency": "EUR"}
+
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "local_receipts.local_reader", return_value=read,
+        ), patch("browser_automation.build_openai_client") as cloud:
+            root = Path(temp)
+            service = ExpenseService(root)
+            source = service.import_uploaded_content("receipt.htm", html)
+            save_expense_lines_cache(root, [{
+                "line_id": "card", "merchant_name": "Sample Cafe", "transaction_date": "2026-03-19",
+                "amount": "18.50", "currency": "USD",
+            }])
+            ai = ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local")
+            self.assertEqual(service.analyze_receipts(ai=ai), {"analyzed": 1})
+            receipt, = load_analyses_snapshot(root)
+            self.assertEqual(
+                (receipt["source_file"], receipt["receipt_date"], receipt["card_charged_amount"],
+                 receipt["card_charged_currency"]),
+                (source, "2026-03-19", 18.50, "USD"),
+            )
+            self.assertEqual(service.run_full_matching_pipeline(ai=ai)["deterministic_updated"], 1)
+            self.assertEqual(load_receipt_line_matches(root)["card"]["best_receipt"], source)
+            cloud.assert_not_called()
+
     def test_printed_facts_recover_a_separate_card_payment_without_guessing_dates_or_fx(self):
         extraction = {
             **_RECEIPT, "receipt_date": "2026-04-03", "total_amount": 63.50,

@@ -1,4 +1,4 @@
-"""Use the on-device vision reader on photos and rendered PDF pages."""
+"""Use the on-device vision reader on photos and rendered receipt documents."""
 
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ from matching.receipt_place import (
     compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
 )
 from receipt_ai import english_translation, json_object_schema, purchased_items, receipt_scan_conflicts
-from receipt_previews import PDF_RENDERER
+from receipt_html import HTML_RECEIPT_EXTENSIONS, RECEIPT_DOCUMENT_EXTENSIONS, HtmlReceiptError, read_html_receipt_text
+from receipt_previews import PDF_RENDERER, open_receipt_pdf
 from receipt_orientation import document_turns, payment_stamp_views, photo_turns, rotate, sharpened_bands
 
 if TYPE_CHECKING:
@@ -80,9 +81,7 @@ def _region(height: int, region: ReceiptRegion | None) -> tuple[int, int]:
 
 
 def _pdf_pages(path: Path, convert: Callable[[Page], _Page]) -> Generator[_Page, None, None]:
-    import pymupdf
-
-    with pymupdf.open(path) as document:
+    with open_receipt_pdf(path) as document:
         if document.needs_pass or not 1 <= len(document) <= _MAX_PAGES:
             raise RuntimeError(f"{path.name} must be an unlocked PDF with 1 to {_MAX_PAGES} pages.")
         for page in document:
@@ -114,7 +113,7 @@ def _pdf_image(page: Page, region: ReceiptRegion | None = None) -> Image.Image:
 def _images(path: Path, region: ReceiptRegion | None = None, *, pixels: int = _PIXELS) -> Iterator[Image.Image]:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise RuntimeError(f"{path.name} is too large for local scanning (limit: 64 MiB).")
-    if path.suffix.lower() == ".pdf":
+    if path.suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS:
         yield from _on_pdf_worker(_pdf_pages(path, lambda page: _pdf_image(page, region)))
         return
     try:
@@ -379,7 +378,9 @@ def _photo_text_on_macos(path: Path) -> str:
 
 def supports_purchase_date_recovery(path: Path) -> bool:
     suffix = path.suffix.lower()
-    return suffix == ".pdf" or ((sys.platform == "darwin" or _use_tesseract()) and suffix in _PHOTO_EXTENSIONS)
+    return suffix in RECEIPT_DOCUMENT_EXTENSIONS or (
+        (sys.platform == "darwin" or _use_tesseract()) and suffix in _PHOTO_EXTENSIONS
+    )
 
 
 class _PartialReceiptText(RuntimeError):
@@ -398,12 +399,15 @@ def _recognize_photo(photo: Image.Image) -> str:
 
 
 def read_receipt_text(path: Path) -> str:
-    """Read receipt text on-device; searchable PDFs do not require an OCR runtime."""
+    """Read receipt text on-device; HTML and searchable PDFs do not require OCR."""
     if not supports_purchase_date_recovery(path):
         return ""
+    suffix = path.suffix.lower()
+    if suffix in HTML_RECEIPT_EXTENSIONS:
+        return read_html_receipt_text(path)
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise ValueError("The receipt exceeds the file size limit for date recovery.")
-    if path.suffix.lower() != ".pdf":
+    if suffix != ".pdf":
         # OCR needs more detail than the local vision model, particularly for small POS timestamps.
         photo = next(_images(path, pixels=2400))
         return _recognize_photo(photo)
@@ -425,7 +429,7 @@ def read_receipt_text(path: Path) -> str:
 
 
 def purchase_date_from_receipt_text(path: Path, text: str) -> str:
-    return printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf") or ""
+    return printed_purchase_date(text, allow_timestamp=path.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS) or ""
 
 
 def recover_purchase_date(path: Path) -> str:
@@ -592,7 +596,7 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
     text = read_receipt_text(path)
     update = receipt
     if needs_date:
-        day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() != ".pdf")
+        day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS)
         if day:
             update = with_recovered_purchase_date(update, day)
         elif bill := _lodging_date(path, text, printed_seller_territory(text)):
@@ -856,7 +860,8 @@ def _with_printed_facts(
         result["printed_date"] = clean_date_text(raw_day)
     supported = date_from_literal(result.get("printed_date"), text, seller_territory=territory)
     day = printed_purchase_date(
-        text, allow_timestamp=path.suffix.lower() != ".pdf", fallback_day=result["receipt_date"],
+        text, allow_timestamp=path.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS,
+        fallback_day=result["receipt_date"],
         seller_territory=territory if supported or path.suffix.lower() in _PHOTO_EXTENSIONS else "",
     )
     if not day and not result.get("incomplete_pages") and (bill := _lodging_date(path, text, territory)):
@@ -1042,7 +1047,7 @@ def analyze_receipts_locally(
                     ) from exc
                 if len(receipt_paths) == 1:
                     raise
-                reason = str(exc) if isinstance(exc, RuntimeError) else "Check that the file opens and retry."
+                reason = str(exc) if isinstance(exc, (RuntimeError, HtmlReceiptError)) else "Check that the file opens and retry."
                 on_status(f"{LOCAL_WARNING_PREFIX}Could not scan {path.name}. {reason}")
                 continue
             if cancel_check():

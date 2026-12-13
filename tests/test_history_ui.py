@@ -42,28 +42,36 @@ with fitz.open() as document:
     for text in ('Receipt page one', 'Receipt page two'):
         document.new_page().insert_text((72, 72), text)
     document.save(pdf)
+html = root / 'seat.html'
+html.write_text('<h1>Sample Air</h1><p>Paid by card USD 42.00</p>')
 report = module.svc.create_expense_report_group('Conference')
 save_expense_lines_cache(root, [
     {'line_id': 'hotel', 'merchant_name': 'Hotel One', 'transaction_date': '2026-10-12',
      'amount': '89.40', 'currency': 'USD', 'justification': 'Customer meeting'},
     {'line_id': 'meal', 'merchant_name': 'Cafe Two', 'transaction_date': '2026-10-13',
      'amount': '12.50', 'currency': 'USD'},
+    {'line_id': 'seat', 'merchant_name': 'Sample Air', 'transaction_date': '2026-10-14',
+     'amount': '42.00', 'currency': 'USD'},
 ])
-module.svc.assign_transactions_to_report(['hotel', 'meal'], report.id)
+module.svc.assign_transactions_to_report(['hotel', 'meal', 'seat'], report.id)
 save_receipt_line_matches(root, {
     'hotel': {'best_receipt': str(image), 'confidence': .99, 'suggested_expense_type': 'Hotel'},
     'meal': {'best_receipt': str(pdf), 'confidence': .99, 'suggested_expense_type': 'Meals'},
+    'seat': {'best_receipt': str(html), 'confidence': .99, 'suggested_expense_type': 'Airfare'},
 })
 save_approved_matches(root, {
     'hotel': {'source_file': str(image)}, 'meal': {'source_file': str(pdf)},
+    'seat': {'source_file': str(html)},
 })
 save_analyses_snapshot(root, [
     {'source_file': str(image), 'vendor': 'Hotel One', 'notes': 'Breakfast included',
      'receipt_date': '2026-10-12', 'total_amount': '89.40', 'currency': 'USD'},
     {'source_file': str(pdf), 'vendor': 'Cafe Two', 'notes': 'Client lunch',
      'receipt_date': '2026-10-13', 'total_amount': '12.50', 'currency': 'USD'},
+    {'source_file': str(html), 'vendor': 'Sample Air', 'notes': 'Seat upgrade',
+     'receipt_date': '2026-10-14', 'total_amount': '42.00', 'currency': 'USD'},
 ])
-atomic_write_json(root / 'settings.json', {'portal_expense_types': ['Hotel', 'Meals']})
+atomic_write_json(root / 'settings.json', {'portal_expense_types': ['Hotel', 'Meals', 'Airfare']})
 module.ui.run(host='127.0.0.1', port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -164,6 +172,7 @@ class HistoryBrowserTests(unittest.TestCase):
                         page.get_by_role("button", name="Close", exact=True).click()
                         (Path(temp) / "hotel.png").unlink()
                         (Path(temp) / "meal.pdf").unlink()
+                        (Path(temp) / "seat.html").unlink()
                         page.reload()
                         expect(page.get_by_text("Conference", exact=True)).to_be_visible()
                         expect(amount_grip).to_have_attribute("aria-valuenow", str(width))
@@ -171,9 +180,15 @@ class HistoryBrowserTests(unittest.TestCase):
                         receipts = page.locator(".q-table__container").filter(
                             has=page.get_by_role("button", name="Open receipt", exact=True),
                         )
-                        expect(receipts.get_by_role("cell", name="USD", exact=True)).to_have_count(2)
+                        expect(receipts.get_by_role("cell", name="USD", exact=True)).to_have_count(3)
                         self.assertEqual(page.request.get(base + image_url).status, 200)
                         self.assertEqual(page.request.get(base + pdf_url).status, 200)
+                        page.get_by_label("Search receipts", exact=True).fill("Seat upgrade")
+                        open_receipt = page.get_by_role("button", name="Open receipt", exact=True)
+                        expect(open_receipt).to_have_count(1)
+                        open_receipt.click()
+                        expect(page.get_by_role("dialog").get_by_text("Paid by card USD 42.00")).to_be_visible()
+                        page.keyboard.press("Escape")
                         page.get_by_label("Search receipts", exact=True).fill("not present")
                         expect(page.get_by_role("button", name="Open receipt", exact=True)).to_have_count(0)
                         self.assertEqual(errors, [])

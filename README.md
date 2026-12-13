@@ -18,7 +18,7 @@ Both scan modes first apply camera orientation and check the direction of the pr
 This app does **exactly what you would do by hand** — it opens a real browser window, logs into Oracle with your credentials, reads your credit-card transactions, and types values into the expense-report form. You can watch every step happen live on screen.
 
 - **Passwords are stored in your system keychain** (macOS Keychain / Windows Credential Manager) — the same secure vault your OS uses for Wi-Fi passwords and website logins. They are **never** written to plain-text files, logs, or sent anywhere other than the Oracle login page itself.
-- **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import and on-device receipt processing do not send data to a cloud AI. In OpenAI mode, scans send full images or PDFs. Matching and categorization send extracted receipt and transaction fields and, for categorization, Oracle's available expense types. The app also checks GitHub for software updates.
+- **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import and on-device receipt processing do not send data to a cloud AI. In OpenAI mode, scans send full images and PDFs, or a PDF made from readable HTML receipt text. Matching and categorization send extracted receipt and transaction fields and, for categorization, Oracle's available expense types. The app also checks GitHub for software updates.
 - **The code is open-source** — you (or anyone you trust) can read every line to verify there is no data collection, telemetry, or hidden network calls.
 
 Click **Expense Automator** in the top-left corner of the app to open About for privacy and scan-cost details, feedback and contribution links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. The [download site](https://expense-automation-production-d3f7.up.railway.app/) also has an About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
@@ -37,7 +37,7 @@ To work on the code or docs, start with the [contributor guide](CONTRIBUTING.md)
 
 Once setup is complete, the dashboard shows your open card transactions,
 receipt files, and matches to review across active reports and unassigned
-transactions. Drop photos or PDFs on the dashboard or choose files to add
+transactions. Drop photos, PDFs, or HTML receipts on the dashboard or choose files to add
 them to Documents. If you already have receipts, run **Auto-Match** to check
 them before treating unmatched transactions as missing receipts. Charges
 you explicitly mark as receipt missing are excluded from the receipt-gap count.
@@ -86,7 +86,7 @@ are included; unsubmitted local drafts are not.
 
 - Search the submissions table by report name, submission date, expense, or receipt.
 - Open a report to search its expenses and extracted receipt metadata, view expense
-  details, and open receipt images (with zoom) or full, multi-page PDFs.
+  details, and open receipt images (with zoom), full multi-page PDFs, or HTML receipt text.
 - History remains unchanged if you edit, restore, or delete active reports or
   original receipts. Restoring and re-submitting a report creates another snapshot.
 - Archived receipts stay out of **Documents**, scans, and matching after cleanup.
@@ -225,8 +225,8 @@ On macOS, if you previously enabled secure storage, the app asks before trying t
 
 **On first launch, connect Oracle in Settings** — enter your Oracle portal URL and approver display name. You don't need an API key or a local model to open the workspace, import transactions, or organize documents. Under **Receipt AI**, set up either provider, both, or neither. Each Settings card saves independently.
 
-- **Local Qwen** uses Qwen3-VL-2B-Instruct to read photos and PDFs and review possible matches. Receipt AI processing stays on your device, with no API key or per-token charges. **Install local Qwen** downloads about 1.6 GB of verified model weights and scans a built-in sample receipt. The desktop installer includes the runtime; you don't need Ollama or Python. On supported 64-bit Macs and Windows PCs, use **16 GB of RAM or more** for best results (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal. CPU-only processing can take longer, and large batches may slow other apps and drain the battery faster. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts.
-- **OpenAI** is preselected for new users and defaults to `gpt-4.1-mini`. It uses less of your computer's resources but needs internet and an [OpenAI API key](https://platform.openai.com/api-keys). Speed depends on your connection and the service; API charges vary by model and token usage. Scans send full images or PDFs. Matching and categorization send extracted fields and, where needed, Oracle expense types. **Do not send confidential purchase information or data your organization hasn't approved for sharing.** For more detail, choose **What is sent to AI?** in Settings.
+- **Local Qwen** uses Qwen3-VL-2B-Instruct to read photos, PDFs, and HTML receipts and review possible matches. Receipt AI processing stays on your device, with no API key or per-token charges. **Install local Qwen** downloads about 1.6 GB of verified model weights and scans a built-in sample receipt. The desktop installer includes the runtime; you don't need Ollama or Python. On supported 64-bit Macs and Windows PCs, use **16 GB of RAM or more** for best results (8 GB minimum) and 1.7 GB of free storage. Apple Silicon uses Metal. CPU-only processing can take longer, and large batches may slow other apps and drain the battery faster. Plug in laptops, start with a small batch, and verify fields and matches. If you already used the OCR beta, install Qwen to scan new receipts.
+- **OpenAI** is preselected for new users and defaults to `gpt-4.1-mini`. It uses less of your computer's resources but needs internet and an [OpenAI API key](https://platform.openai.com/api-keys). Speed depends on your connection and the service; API charges vary by model and token usage. Scans send full images and PDFs, or a PDF made from readable HTML receipt text. Matching and categorization send extracted fields and, where needed, Oracle expense types. **Do not send confidential purchase information or data your organization hasn't approved for sharing.** For more detail, choose **What is sent to AI?** in Settings.
 
 Before a scan, rescan, or match, choose a provider and review what it will do. **Continue** uses that provider for this run only. Select **Do not ask again** before continuing to make it the default and skip future prompts. You can still select **Change** next to a run action, or turn **Ask me every time** back on in **Receipt AI** settings. Changing the default in Settings turns the prompt back on unless you explicitly switch it off again. If a provider isn't ready, the app offers setup or lets you choose the other provider; it never switches on its own.
 
@@ -279,8 +279,8 @@ If Oracle rejects the saved login, reports an expired password, or locks the acc
 Once you've entered your credentials, the Dashboard unlocks and the workflow is:
 
 1. **Scrape transactions** — the app pulls your credit-card lines from Oracle.
-2. **Import & analyze receipts** — point the app at your receipt photos and it reads amounts/dates.
-   Both scan modes use the same original-document checks after transcription. They recover labeled seller details, purchase dates, totals, and card charges from searchable PDFs. They also check photos and image-only PDF pages on the device using macOS Vision or the bundled Windows Tesseract Latin-script model. Windows setup downloads and verifies the language data once. The scanner never downloads OCR data. Other scripts still rely on the selected vision model on Windows. This check makes no additional cloud requests. If the total, currency, or card payment evidence conflicts, **Documents** shows what needs review and matching does not use that payment evidence. Missing optional details stay blank.
+2. **Import & analyze receipts** — add photos, PDFs, or HTML documents so the app can read amounts and dates.
+   Both scan modes use the same original-document checks after transcription. They recover labeled seller details, purchase dates, totals, and card charges from HTML receipts and searchable PDFs. They also check photos and image-only PDF pages on the device using macOS Vision or the bundled Windows Tesseract Latin-script model. Windows setup downloads and verifies the language data once. The scanner never downloads OCR data. Other scripts still rely on the selected vision model on Windows. This check makes no additional cloud requests. If the total, currency, or card payment evidence conflicts, **Documents** shows what needs review and matching does not use that payment evidence. Missing optional details stay blank.
    Both models save purchased items separately from card payments. The Documents panel shows quantities, unit prices and line totals when available. Qwen requests up to 16 items per page. The app keeps up to 100 items per document. Older scans keep their original fields until rescanned.
    If an itemized hotel bill has no verified payment date, checkout can suggest a date for review, but it does not verify when the card was charged. On parking receipts, the scanner can reread a printed payment or exit timestamp separately from the entry time.
    When a receipt shows a month and day without a year, **Documents** can suggest the year from a nearby original capture date or a dated screenshot filename. It labels the estimate and keeps the month and day visible even when the year is unknown. A photo date can also help distinguish two possible readings of a numeric date when one agrees exactly. Check the explanation in the preview, then select **Confirm date** or edit the field. These suggestions stay below the high-confidence threshold. Items marked canceled require manual linking. Check whether the card was charged before attaching one.
@@ -320,10 +320,16 @@ keep their receipt matches and report assignments even if they move to another
 row or page. Review the matches and assignments of identical-looking charges
 when the app cannot tell them apart.
 
-Drop receipt images or PDFs onto any app tab, or use **Add Files** in
+Drop receipt images, PDFs, HTML documents (`.html` or `.htm`), or exported
+email (`.eml`) onto any app tab, or use **Add Files** in
 **Documents**. After importing, the app opens **Documents**, highlights the new
 receipts, and scrolls to the first one. If you're viewing a specific report,
 the new receipts are added to that report.
+
+Saved HTML receipts are read as static text without running scripts or loading
+images or other resources. The app keeps the original HTML and attaches a
+text-only PDF copy in Oracle. If receipt details are only available online or
+stored as images inside the HTML, save the receipt as a PDF or image before adding it.
 
 **Documents** shows one USD total from the Oracle transactions linked to the
 visible receipts, after search and report filters. Each transaction counts once.

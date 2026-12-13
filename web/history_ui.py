@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from nicegui import ui
 
 from persistence.report_history import ReportHistoryStore
+from receipt_html import HTML_RECEIPT_EXTENSIONS
 from web.service import ReceiptDoc
 from web.table_columns import Column, table_columns
 
@@ -126,6 +127,7 @@ def history_screen(
                     total=str(analysis.get("total_amount") or analysis.get("matched_amount") or ""),
                     rotation=int(analysis.get("display_rotation_quarter_turns", 0) or 0),
                     notes=str(analysis.get("notes", "")),
+                    is_image=path.suffix.lower() not in HTML_RECEIPT_EXTENSIONS,
                 ))
 
         def expense_receipts(expense: dict[str, Any]) -> list[dict[str, Any]]:

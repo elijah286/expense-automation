@@ -35,6 +35,7 @@ from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
 from receipt_ai import ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
+from receipt_html import HTML_RECEIPT_EXTENSIONS, RECEIPT_DOCUMENT_EXTENSIONS, HtmlReceiptError, read_html_receipt_text
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_photo, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
@@ -187,10 +188,14 @@ def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-a
             "connection and the service. Requires internet and an API key; API charges vary by model and token usage."
         )
         if use is None:
-            ui.label("Scans send full receipt files. Matching and categorization send extracted details, not files.")
+            ui.label(
+                "Scans send full images and PDFs, or a PDF made from readable HTML receipt text. "
+                "Matching and categorization send extracted details, not files."
+            )
         if use in ("scan", "scan-and-match"):
             ui.label(
                 "Receipt scans send the full receipt image or PDF to OpenAI. "
+                "For HTML receipts, scans send a PDF made from the readable text, not the original HTML file. "
                 "OpenAI reads purchase details such as the merchant, date, and amount, and can see "
                 "any time, location, or other information printed on the receipt."
             )
@@ -1227,7 +1232,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 @app.get("/api/image")
 async def serve_image(path: str, thumbnail: bool = False) -> Response:
     p = Path(path).expanduser()
-    if not thumbnail and p.suffix.lower() in {".heic", ".heif", ".tiff", ".tif"}:
+    suffix = p.suffix.lower()
+    if suffix in HTML_RECEIPT_EXTENSIONS:
+        return Response(status_code=404, content="Not found")
+    if not thumbnail and suffix in {".heic", ".heif", ".tiff", ".tif"}:
         try:
             data = await asyncio.wrap_future(IMAGE_THUMBNAIL_RENDERER.submit(converted_photo, p))
             return Response(content=data, media_type="image/jpeg")
@@ -1235,7 +1243,7 @@ async def serve_image(path: str, thumbnail: bool = False) -> Response:
             return Response(status_code=422, content="Could not render receipt")
     if not thumbnail:
         if await run.io_bound(p.is_file):
-            return FileResponse(p)
+            return FileResponse(p, headers={"X-Content-Type-Options": "nosniff"})
         return Response(status_code=404, content="Not found")
     try:
         png_bytes = await asyncio.wrap_future(IMAGE_THUMBNAIL_RENDERER.submit(image_thumbnail, p))
@@ -1248,20 +1256,24 @@ async def serve_image(path: str, thumbnail: bool = False) -> Response:
 
 @app.get("/api/pdf-thumb")
 async def serve_pdf_thumb(path: str, thumbnail: bool = False) -> Response:
-    """Return a PNG thumbnail of the first page of a PDF."""
+    """Return a PNG thumbnail of a PDF or static HTML receipt."""
     p = Path(path).expanduser()
-    if p.suffix.lower() != ".pdf":
+    if p.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS:
         return Response(status_code=404, content="Not found")
     try:
         png_bytes = await asyncio.wrap_future(PDF_RENDERER.submit(pdf_thumbnail, p, thumbnail))
         return Response(content=png_bytes, media_type="image/png")
     except FileNotFoundError:
         return Response(status_code=404, content="Not found")
+    except HtmlReceiptError as exc:
+        return Response(status_code=422, content=str(exc), media_type="text/plain")
     except (OSError, RuntimeError, ValueError, IndexError):
         return Response(status_code=500, content="Could not render PDF thumbnail")
 
 
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".pdf", ".eml"}
+ALLOWED_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".eml",
+} | RECEIPT_DOCUMENT_EXTENSIONS
 
 
 @app.post("/api/upload")
@@ -1270,14 +1282,15 @@ async def api_upload(request: Request, files: list[UploadFile]) -> JSONResponse:
     imported: list[str] = []
     accepted = 0
     for f in files:
-        ext = Path(f.filename or "").suffix.lower()
+        filename = Path(f.filename or "").name
+        ext = Path(filename).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             continue
         if ext == ".eml":
             if paths := await asyncio.to_thread(svc.import_email_content, await f.read(32 * 1024 * 1024 + 1)):
                 imported.extend(paths)
                 accepted += 1
-        elif dest := svc.import_uploaded_content(f.filename or "upload", await f.read()):
+        elif dest := svc.import_uploaded_content(filename, await f.read()):
             imported.append(dest)
             accepted += 1
     if report_id and imported:
@@ -2566,7 +2579,8 @@ def _open_about_dialog():
                 ui.label(
                     "Oracle imports and on-device receipt processing do not send data to AI. "
                     "In OpenAI mode, OpenAI receives full "
-                    "receipt images or PDFs for scans, extracted receipt and transaction fields for "
+                    "receipt images or PDFs for scans, including PDFs made from readable HTML receipt text. "
+                    "It receives extracted receipt and transaction fields for "
                     "matching, and the Oracle expense-type options for categorizing charges. "
                     "Do not send confidential or sensitive data. Follow your organization's rules "
                     "about what you may share with OpenAI."
@@ -3731,7 +3745,7 @@ def _dashboard_next_step(
         detail = "Add the receipts you have, or review the remaining items in Matching."
         matching_link = True
     elif stats.not_assessed and not stats.total_receipts:
-        title, detail = "Add your receipts", "Drop photos, PDFs or .eml files to pair them with your card charges."
+        title, detail = "Add your receipts", "Drop photos, PDFs, HTML or .eml files to pair them with your card charges."
     elif stats.not_assessed:
         title = "Find matches first"
         detail = "Run Auto-Match to check your receipts. Unmatched transactions are not necessarily missing a receipt."
@@ -3768,7 +3782,7 @@ def _dashboard_next_step(
             ui.icon("file_upload", size="sm").props('aria-hidden="true"')
             with ui.column().classes("gap-0"):
                 ui.label("Drop receipts here").classes("font-semibold")
-                ui.label("Photos, PDFs or .eml files").classes("dashboard-muted text-xs")
+                ui.label("Photos, PDFs, HTML or .eml files").classes("dashboard-muted text-xs")
             pick = ui.button("Choose files", color=None).props("no-caps").on(
                 "click", js_handler="() => window.eaReceiptImport.pickFiles()",
             )
@@ -3947,7 +3961,7 @@ def _receipt_import_html(report_id: str) -> str:
         card.innerHTML =
             '<span class="material-icons" style="font-size:46px;color:#3b82f6">cloud_upload</span>'
             + '<div style="font-size:1.2rem;font-weight:700;color:#1e293b">Drop to add files</div>'
-            + '<div style="font-size:0.85rem;color:#64748b">Photos, PDFs or exported email &mdash; JPG, PNG, HEIC, PDF, EML&hellip;</div>';
+            + '<div style="font-size:0.85rem;color:#64748b">Photos, PDFs, HTML receipts or exported email</div>';
         el.appendChild(card);
         document.body.appendChild(el);
         return el;
@@ -3978,7 +3992,7 @@ def _receipt_import_html(report_id: str) -> str:
             return dot > 0 && extensions.includes(file.name.slice(dot).toLowerCase());
         });
         if (!files.length) {
-            notify("Choose images, PDFs or exported email (.eml).", "warning");
+            notify("Choose images, PDFs, HTML receipts or exported email (.eml).", "warning");
             return;
         }
         const form = new FormData();
@@ -4826,7 +4840,7 @@ async def page_documents(request: Request):
                         ui.html(_receipt_scan_status_html(True)).classes("mb-2")
                     source = Path(doc.source_file)
                     if source.is_file():
-                        if doc.is_image or source.suffix.lower() == ".pdf":
+                        if doc.is_image or source.suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS:
                             _render_document_preview(doc)
                         else:
                             with ui.element("div").style(
@@ -5262,9 +5276,11 @@ async def page_documents(request: Request):
 
 
 def _receipt_thumbnail(doc: ReceiptDoc) -> ui.element:
+    suffix = Path(doc.source_file).suffix.lower()
     with ui.element("div").classes("receipt-thumbnail") as thumbnail:
-        ui.icon("image" if doc.is_image else "picture_as_pdf").classes("text-xl text-slate-400")
-        if doc.available and (doc.is_image or Path(doc.source_file).suffix.lower() == ".pdf"):
+        icon = "description" if suffix in HTML_RECEIPT_EXTENSIONS else "image" if doc.is_image else "picture_as_pdf"
+        ui.icon(icon).classes("text-xl text-slate-400")
+        if doc.available and (doc.is_image or suffix in RECEIPT_DOCUMENT_EXTENSIONS):
             url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
             image = ui.element("img").props(
                 f'data-receipt-preview="{url}&thumbnail=true" decoding=async fetchpriority=low alt=""'
@@ -5683,7 +5699,7 @@ def _render_card_preview(url: str, rotation: int, *, lazy: bool = False) -> ui.h
 def _render_match_preview(doc: ReceiptDoc, *, lazy: bool = False) -> None:
     """Show linked and suggested originals in the same inline viewer."""
     path = Path(doc.source_file).expanduser()
-    if not path.is_file() or not (doc.is_image or path.suffix.lower() == ".pdf"):
+    if not path.is_file() or not (doc.is_image or path.suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS):
         ui.label(f"Preview unavailable for {doc.filename}").classes("text-sm text-slate-500")
         return
     url = _img_url(doc.source_file) if doc.is_image else _pdf_thumb_url(doc.source_file)
@@ -5720,6 +5736,7 @@ def _render_document_preview(doc: ReceiptDoc) -> None:
 
 
 def _open_receipt_viewer(doc: ReceiptDoc):
+    source = Path(doc.source_file)
     rotation = doc.rotation * 90 if doc.is_image else 0
 
     with ui.dialog().props("maximized") as dlg, ui.card().classes("w-full h-full").style(
@@ -5737,8 +5754,22 @@ def _open_receipt_viewer(doc: ReceiptDoc):
                     ui.label(doc.date).classes("text-sm text-slate-500")
                 ui.button(icon="close", on_click=dlg.close).props("flat round dense size=sm")
 
-        # Image area
-        if doc.is_image and Path(doc.source_file).is_file():
+        if source.is_file() and source.suffix.lower() in HTML_RECEIPT_EXTENSIONS:
+            with ui.scroll_area().classes("w-full grow").style("min-height:0"):
+                preview = ui.label("Loading HTML receipt...").classes("w-full p-6").style(
+                    "white-space:pre-wrap;overflow-wrap:anywhere"
+                )
+
+            async def _load_html_preview() -> None:
+                try:
+                    text = await run.io_bound(read_html_receipt_text, source)
+                except (OSError, ValueError) as exc:
+                    text = f"Could not preview HTML receipt: {exc}"
+                if not preview.is_deleted:
+                    preview.set_text(text)
+
+            dlg.on("show", _load_html_preview)
+        elif doc.is_image and source.is_file():
             img_src = _img_url(doc.source_file)
             container_id = f"rv{id(doc)}"
 
@@ -5775,7 +5806,7 @@ def _open_receipt_viewer(doc: ReceiptDoc):
                 await ui.run_javascript(js)
 
             dlg.on("show", _init_viewer)
-        elif Path(doc.source_file).is_file() and Path(doc.source_file).suffix.lower() == ".pdf":
+        elif source.is_file() and source.suffix.lower() == ".pdf":
             img_src = _pdf_thumb_url(doc.source_file)
             container_id = f"rv{id(doc)}"
 
@@ -7596,7 +7627,7 @@ def _open_manual_pick_dialog(
                         if r.is_image and Path(r.source_file).is_file():
                             with ui.element("div").classes("receipt-preview-frame").style("height:160px"):
                                 _render_card_preview(_img_url(r.source_file), r.rotation * 90)
-                        elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() == ".pdf":
+                        elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS:
                             ui.image(_pdf_thumb_url(r.source_file)).style(
                                 "width:100%;height:160px;object-fit:cover;border-radius:8px"
                             )
@@ -8224,7 +8255,8 @@ def page_settings():
                     ui.label("Local Qwen").classes("text-lg font-bold")
                     _receipt_ai_notice("local", use=None)
                     ui.label(
-                        f"{local_qwen.LOCAL_MODEL_NAME} reads photos and PDFs. Verify extracted fields and matches."
+                        f"{local_qwen.LOCAL_MODEL_NAME} reads photos, PDFs, and HTML receipts. "
+                        "Verify extracted fields and matches."
                     ).classes("text-sm").style("color:var(--text-muted)")
                     supported = local_qwen.local_qwen_supported()
                     installed = supported and local_qwen.local_qwen_installed(svc.app_dir)

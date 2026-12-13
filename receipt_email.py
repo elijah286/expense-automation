@@ -1,15 +1,14 @@
 """Extract documents locally from an exported RFC 822 email without loading external resources."""
 from __future__ import annotations
 
-import io
 import re
 from email import policy
 from email.errors import MessageError
 from email.parser import BytesParser
 from hashlib import sha256
-from html import escape
 from html.parser import HTMLParser
 
+from receipt_html import render_text_receipt_pdf
 from receipt_previews import PDF_RENDERER
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -39,28 +38,6 @@ class _Text(HTMLParser):
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(re.sub(r"\s+", " ", data))
-
-
-def _body_pdf(lines: list[str]) -> bytes:
-    import pymupdf
-
-    # Never pass untrusted HTML, URLs, attachments or headers to an HTML renderer.
-    story = pymupdf.Story(html="<br>".join(escape(line) for line in lines), em=12)
-    output = io.BytesIO()
-    writer = pymupdf.DocumentWriter(output)
-    try:
-        for _ in range(12):
-            device = writer.begin_page(pymupdf.Rect(0, 0, 595, 842))
-            more, _ = story.place(pymupdf.Rect(32, 32, 563, 810))
-            story.draw(device)
-            writer.end_page()
-            if not more:
-                break
-        else:
-            raise ValueError("Email receipt exceeds 12 pages")
-    finally:
-        writer.close()
-    return output.getvalue()
 
 
 def email_documents(content: bytes) -> list[tuple[str, bytes]]:
@@ -102,6 +79,6 @@ def email_documents(content: bytes) -> list[tuple[str, bytes]]:
                 lines.append(line)
         if not lines or sum(map(len, lines)) > 32000:
             return []
-        return [("email-receipt.pdf", PDF_RENDERER.submit(_body_pdf, lines).result())]
+        return [("email-receipt.pdf", PDF_RENDERER.submit(render_text_receipt_pdf, lines).result())]
     except (MessageError, LookupError, ValueError, RuntimeError, UnicodeError):
         return []

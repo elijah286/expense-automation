@@ -163,7 +163,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
             dialog.get_by_role("button", name="Close").click()
             expect(dialog).not_to_be_visible()
 
-    def _drop_files(self, *names, selector=".page-container"):
+    def _drop_files(self, *names, selector=".page-container", content=None):
         transfer = self.page.evaluate_handle(
             """([names, image]) => {
                 const transfer = new DataTransfer();
@@ -171,7 +171,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
                 for (const name of names) transfer.items.add(new File([bytes], name));
                 return transfer;
             }""",
-            [names, base64.b64encode(self.image).decode("ascii")],
+            [names, base64.b64encode(self.image if content is None else content).decode("ascii")],
         )
         try:
             for event in ("dragenter", "dragover", "drop"):
@@ -214,7 +214,7 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.addCleanup(self.setup_marker.touch)
         self.page.goto(self.base + "/history")
         self._drop_files("not-a-receipt.txt")
-        expect(self.page.get_by_text("Choose images, PDFs or exported email (.eml).", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("Choose images, PDFs, HTML receipts or exported email (.eml).", exact=True)).to_be_visible()
         expect(self.page).to_have_url(self.base + "/history")
 
         self._drop_files("without-setup.png")
@@ -225,6 +225,37 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self._drop_files("uncategorized.png")
         expect(self.page).to_have_url(self.base + "/documents")
         self._expect_highlighted("uncategorized.png")
+
+    def test_html_can_be_picked_or_dropped_and_previewed_without_loading_the_page(self):
+        html = b"""<h1>Sample Air</h1><table><tr><td>Paid by card</td><td>USD 42.00</td></tr></table>
+            <script>window.htmlReceiptScriptRan = true;</script>
+            <style>@import url('/unused-receipt-style.css');</style>
+            <img src="/unused-receipt-logo.png"><iframe src="/unused-receipt-frame"></iframe>"""
+        receipt_requests = []
+        self.page.on("request", lambda request: receipt_requests.append(request.url)
+                     if "/unused-receipt-" in request.url else None)
+        self.page.goto(f"{self.base}/documents?report={self.report_id}")
+        with self.page.expect_file_chooser() as picker:
+            self.page.get_by_role("button", name="Add Files", exact=True).click()
+        accept = picker.value.element.get_attribute("accept").split(",")
+        self.assertTrue({".html", ".htm"}.issubset(accept))
+        picker.value.set_files({"name": "seat-picker.HTML", "mimeType": "text/html", "buffer": html})
+        self._expect_highlighted("seat-picker.HTML")
+
+        self._drop_files("seat-drop.htm", content=html)
+        self._expect_highlighted("seat-drop.htm")
+        row = self.page.locator(".receipt-import-highlight .receipt-card")
+        expect(row.locator(".receipt-thumbnail.preview-ready img")).to_be_visible()
+        row.get_by_text("seat-drop.htm", exact=True).click()
+        self.page.get_by_role("button", name="Open full receipt viewer", exact=True).click()
+        dialog = self.page.get_by_role("dialog")
+        expect(dialog.get_by_text("Paid by card USD 42.00", exact=False)).to_be_visible()
+        expect(dialog.get_by_text("htmlReceiptScriptRan", exact=False)).to_have_count(0)
+        self.assertFalse(self.page.evaluate("() => window.htmlReceiptScriptRan === true"))
+        self.assertEqual(receipt_requests, [])
+        original = self.data_dir / "receipt-imports" / "seat-drop.htm"
+        self.assertEqual(original.read_bytes(), html)
+        self.assertEqual(self.page.request.get(self.base + "/api/image", params={"path": str(original)}).status, 404)
 
     @contextmanager
     def _hold_view_startup(self, href, *, from_sidebar=False):

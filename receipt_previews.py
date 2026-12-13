@@ -1,13 +1,20 @@
 """Small list previews, separate from receipt analysis and the full-size viewer."""
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
+from receipt_html import HTML_RECEIPT_EXTENSIONS, render_html_receipt_pdf
 from receipt_orientation import rotate
+
+if TYPE_CHECKING:
+    from pymupdf import Document
 
 register_heif_opener(thumbnails=False)
 
@@ -44,12 +51,21 @@ def image_thumbnail(path: Path) -> bytes:
             return buffer.getvalue()
 
 
+def open_receipt_pdf(path: Path) -> Document:
+    """Open a PDF or its static HTML equivalent on the PDF renderer thread."""
+    import pymupdf
+
+    if path.suffix.lower() in HTML_RECEIPT_EXTENSIONS:
+        return pymupdf.open(stream=render_html_receipt_pdf(path), filetype="pdf")
+    return pymupdf.open(path)
+
+
 def pdf_thumbnail(path: Path, compact: bool) -> bytes:
     import pymupdf
 
     if not path.is_file():
         raise FileNotFoundError(path)
-    with pymupdf.open(path) as document:
+    with open_receipt_pdf(path) as document:
         page = document[0]
         if compact:
             scale = min(1.0, _THUMBNAIL_PIXELS / max(page.rect.width, page.rect.height))

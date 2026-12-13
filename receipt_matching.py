@@ -32,6 +32,7 @@ from matching.pipeline import (
     representative_receipt_copy,
 )
 from receipt_ai import ReceiptAIConfig, json_object_schema, receipt_scan_conflicts, structured_json_format
+from receipt_html import RECEIPT_DOCUMENT_EXTENSIONS
 
 
 _PHOTOS_EXPORT_UUID_RE = re.compile(
@@ -121,7 +122,7 @@ _AI_DATE_WINDOW_DAYS = 7
 _MAX_CANDIDATES = 6
 _MIN_MERCHANT_SIMILARITY = 0.75
 _PHOTO_EXTENSIONS = {".jpeg", ".jpg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
-_REREAD_EXTENSIONS = _PHOTO_EXTENSIONS | {".pdf"}
+_REREAD_EXTENSIONS = _PHOTO_EXTENSIONS | RECEIPT_DOCUMENT_EXTENSIONS
 
 
 @dataclass(frozen=True)

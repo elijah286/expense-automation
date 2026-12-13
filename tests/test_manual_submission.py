@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pymupdf
 from playwright.sync_api import sync_playwright
 
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
@@ -468,6 +469,17 @@ class WizardIsolationTests(unittest.TestCase):
         submitter._attach_receipts_step6 = Mock(return_value=1)
         submitter._oracle_validation_errors = Mock(return_value=[])
         return submitter
+
+    def test_html_receipt_is_staged_as_a_pdf_for_oracle(self):
+        with tempfile.TemporaryDirectory() as temp, patch("browser.submitter.APP_DIR", Path(temp)):
+            html = b"<h1>Sample Air</h1><p>Payment amount: USD 42.00</p>"
+            path = Path(temp) / "seat.HTM"
+            path.write_bytes(html)
+            staged = self.submitter()._stage_attachment_file("s6_0", path)
+            self.assertEqual(staged.name, "s6_0_seat.pdf")
+            self.assertEqual(path.read_bytes(), html)
+            with pymupdf.open(staged) as document:
+                self.assertIn("Payment amount: USD 42.00", document[0].get_text())
 
     def test_retry_uses_current_oracle_step_without_reopening_report(self):
         submitter = self.submitter()
