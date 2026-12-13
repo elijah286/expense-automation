@@ -177,8 +177,11 @@ if sys.argv[4] != "select":
         return scan(paths, **kwargs)
     browser_automation.analyze_receipts_with_llm = scan_openai
     if sys.argv[4] == "local":
+        import local_qwen
         import local_receipts
         module.svc.save_settings(receipt_mode="local")
+        local_qwen.local_qwen_supported = lambda: True
+        local_qwen.local_qwen_installed = lambda app_dir: True
         local_receipts.analyze_receipts_locally = lambda paths, app_dir, **kwargs: scan(paths, **kwargs)
     report = module.svc.create_expense_report_group("Synthetic travel")
     module.svc.assign_receipts_to_report([a["source_file"] for a in analyses], report.id)
@@ -1113,7 +1116,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             select_all.click()
             toolbar.get_by_role("button", name="Rescan selected").click()
-            consent = page.get_by_role("dialog", name="Receipt AI data sharing")
+            consent = page.get_by_role("dialog", name="Choose a receipt AI provider")
             expect(consent).to_contain_text("rescan 3 receipts")
             consent.get_by_role("button", name="Continue with OpenAI", exact=True).click()
             expect(checked_rows).to_have_count(0)
@@ -1151,7 +1154,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
         with self._documents_page(count=4, scan_mode="local", missing_originals=True) as page:
             documents_url = page.url
             page.goto("/settings")
-            page.get_by_role("button", name="OpenAI (default)", exact=True).click()
+            page.get_by_role("button", name="OpenAI", exact=True).click()
             model = page.get_by_label("Model", exact=True)
             model.fill("synthetic-openai-model")
             page.get_by_role("button", name="Save Receipt AI Settings", exact=True).click()
@@ -1162,7 +1165,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             search = page.get_by_placeholder("Search receipts…")
             rows = page.locator(".receipt-card")
             chooser = page.get_by_role("dialog", name="No unreviewed receipts")
-            disclosure = page.get_by_role("dialog", name="Receipt AI data sharing")
+            disclosure = page.get_by_role("dialog", name="Choose a receipt AI provider")
             terminal = page.locator("#terminal-content")
             expect(page.get_by_text("2 receipt originals unavailable", exact=True)).to_be_visible()
             search.fill("receipt-000")
@@ -1196,7 +1199,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
         with self._documents_page(count=3, scan_mode="local", missing_originals=True) as page:
             banner = page.get_by_role("region", name="Background activity")
             rows = page.locator(".receipt-card")
-            warning = page.get_by_role("dialog", name="Local model: performance and battery")
+            warning = page.get_by_role("dialog", name="Choose a receipt AI provider")
             resume = page.get_by_role("button", name="Resume Rescan (1)", exact=True)
             advance = "/test/advance-scan"
 
@@ -1450,7 +1453,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
 
             page.get_by_role("checkbox", name="Select all receipts").click()
             page.get_by_role("button", name="Rescan selected", exact=True).click()
-            warning = page.get_by_role("dialog", name="Local model: performance and battery")
+            warning = page.get_by_role("dialog", name="Choose a receipt AI provider")
             expect(warning).to_contain_text("rescan 2 receipts")
             warning.get_by_role("button", name="Continue with Qwen").click()
             expect(warning).to_have_count(0, timeout=3000)

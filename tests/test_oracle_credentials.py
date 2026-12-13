@@ -240,7 +240,7 @@ class CredentialStorageTests(FakeKeychainTests):
             self.assertIn("not saved", warnings[0])
             self.assertNotIn(PASSWORD, service._settings_path().read_text())
 
-    def test_old_provider_settings_require_openai_without_deleting_saved_keys(self):
+    def test_old_provider_settings_do_not_block_oracle_or_delete_saved_keys(self):
         for provider in ("gemini", "claude"):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as temp, patch.dict(
                 "os.environ", {}, clear=True,
@@ -252,17 +252,42 @@ class CredentialStorageTests(FakeKeychainTests):
                 service._settings_path().write_text(json.dumps({
                     "legacy_url": PORTAL, "approver": "Manager", "receipt_ai_provider": provider,
                 }))
-                self.assertEqual(service.missing_credentials(), ["OpenAI API Key"])
-                self.assertFalse(service.credentials_ready())
+                self.assertEqual(service.missing_credentials(), [])
+                self.assertTrue(service.credentials_ready())
                 self.assertEqual(service.get_receipt_ai_config().api_key, "")
                 self.assertEqual(service.analyze_receipts(), {
-                    "error": "Add an OpenAI API key in Settings to use receipt AI.",
+                    "error": "Add an OpenAI API key in Settings to use OpenAI for receipt AI.",
                 })
                 self.assertEqual(service.save_settings(openai_key="test-openai"), [])
-                self.assertTrue(service.credentials_ready())
                 self.assertEqual(service.get_receipt_ai_config().api_key, "test-openai")
                 self.assertNotIn("receipt_ai_provider", service._load_settings_raw())
                 self.assertEqual(json.loads(self.vault[credentials.KEYRING_CREDENTIALS_V1])[old_key], "legacy-secret")
+
+    def test_receipt_ai_prompt_preference_only_applies_to_the_saved_provider(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            preferences = service.get_receipt_ai_preferences()
+            self.assertEqual(preferences.default_mode, "openai")
+            self.assertTrue(preferences.ask_every_time)
+            self.assertEqual(service.get_receipt_ai_config(mode="local").mode, "local")
+            self.assertEqual(service.get_receipt_ai_preferences(), preferences)
+
+            self.assertEqual(service.save_settings(receipt_mode="local", receipt_ai_ask_every_time=False), [])
+            restarted = ExpenseService(root)
+            self.assertEqual(restarted.get_receipt_ai_config().mode, "local")
+            self.assertFalse(restarted.get_receipt_ai_preferences().ask_every_time)
+            restarted.save_settings(oracle_url=PORTAL, approver="Manager")
+            self.assertFalse(restarted.get_receipt_ai_preferences().ask_every_time)
+
+            restarted.save_settings(receipt_mode="openai")
+            self.assertTrue(restarted.get_receipt_ai_preferences().ask_every_time)
+            restarted.save_settings(receipt_mode="local")
+            self.assertTrue(restarted.get_receipt_ai_preferences().ask_every_time)
+            restarted.save_settings(receipt_mode="local", receipt_ai_ask_every_time=False)
+            restarted.save_settings(receipt_ai_ask_every_time=True)
+            self.assertEqual(restarted.get_receipt_ai_preferences().default_mode, "local")
+            self.assertTrue(restarted.get_receipt_ai_preferences().ask_every_time)
 
     def test_clear_openai_key_removes_saved_copies_and_does_not_restore_env_key(self):
         self.save_login()

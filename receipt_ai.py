@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
 ReceiptMode = Literal["openai", "local"]
+DEFAULT_RECEIPT_MODE: ReceiptMode = "openai"
 
 SCAN_TRANSLATION_INSTRUCTIONS = (
     "Keep the original wording as printed, even when it is not English. "
@@ -38,12 +39,18 @@ def receipt_scan_conflicts(receipt: Mapping[str, object]) -> list[str]:
 
 
 @dataclass(frozen=True)
+class ReceiptAIPreferences:
+    default_mode: ReceiptMode | None
+    ask_every_time: bool
+
+
+@dataclass(frozen=True)
 class ReceiptAIConfig:
     model: str
     api_key: str = field(repr=False)
     mode: ReceiptMode = "openai"
     generate_rich_descriptions: bool = False
-    missing_key_message: ClassVar[str] = "Add an OpenAI API key in Settings to use receipt AI."
+    missing_key_message: ClassVar[str] = "Add an OpenAI API key in Settings to use OpenAI for receipt AI."
 
     @property
     def label(self) -> str:

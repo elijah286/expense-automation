@@ -34,12 +34,13 @@ from pathlib import Path
 import web.env_paths
 root = Path(sys.argv[1])
 web.env_paths.user_data_dir = lambda: root
+import local_qwen
 import web.app as module
-from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService
 module.svc = ExpenseService(root)
 module.svc.credentials_ready = lambda: (root / 'setup-complete').exists()
-module.svc.get_receipt_ai_config = lambda: ReceiptAIConfig('fixture', '', mode='local')
+local_qwen.local_qwen_supported = lambda: True
+local_qwen.local_qwen_installed = lambda app_dir: True
 module._schedule_keychain_consent_if_needed = lambda: None
 module._launch_splash = lambda: None
 module._ensure_update_check = lambda: None
@@ -339,8 +340,9 @@ class DocumentImportBrowserTests(unittest.TestCase):
         available = ExpenseService(self.data_dir).get_receipts()
         save_analyses_snapshot(self.data_dir, [{"source_file": receipt.source_file} for receipt in available])
         self.page.get_by_role("button", name="Run Auto-Match").click()
-        expect(self.page.get_by_text("Local model: performance and battery", exact=True)).to_be_visible()
-        self.page.get_by_role("button", name="Continue with Qwen").click()
+        picker = self.page.get_by_role("dialog", name="Choose a receipt AI provider")
+        picker.get_by_role("button", name="Local Qwen", exact=True).click()
+        picker.get_by_role("button", name="Continue with Qwen").click()
         expect(self.page.get_by_role("heading", name="1 transaction needs a receipt")).to_be_visible(timeout=10000)
 
         dashboard = self.page.locator(".dashboard")

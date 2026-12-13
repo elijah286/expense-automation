@@ -22,18 +22,19 @@ from decimal import Decimal
 from hashlib import sha256
 from html import escape
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from nicegui import app, events, run, ui
 from PIL import Image
 
 import keychain_credentials
+import local_qwen
 from browser.reliability import OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_message, retry_notice
 from matching.location import merchant_place
 from persistence.atomic_json import atomic_write_json, load_json_or_quarantine
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, english_translation, receipt_scan_conflicts
+from receipt_ai import ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_photo, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
@@ -153,21 +154,47 @@ async def _confirm_vpn(action: str, *, vpn_on: bool = False, details: str = "") 
         dialog.delete()
 
 
-async def _receipt_ai_privacy_dialog(
-    *, ai: ReceiptAIConfig | None = None, action: str = "", details: str = "",
-) -> bool:
-    with ui.dialog().props('aria-label="Receipt AI data sharing"') as dialog, ui.card().classes(
-        "w-full max-w-lg gap-4 rounded-xl p-6"
-    ):
-        ui.label("Receipt AI data sharing").classes("text-lg font-bold").style("color:var(--text-primary)")
-        if ai:
-            ui.label(f"You're about to {action} using {ai.label}.").classes("font-semibold text-sm")
-        with ui.column().classes("gap-3 text-sm").style("color:var(--text-body)"):
+_RECEIPT_AI_LABELS: dict[ReceiptMode, str] = {"openai": "OpenAI", "local": "Local Qwen"}
+_RECEIPT_AI_SETUP_LINKS: dict[ReceiptMode, str] = {
+    "openai": "/settings#receipt-ai-openai", "local": "/settings#receipt-ai-local",
+}
+_ReceiptAIUse = Literal["scan", "match", "scan-and-match"]
+
+
+def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-and-match") -> None:
+    with ui.column().classes("w-full gap-2 text-sm").style("color:var(--text-body)"):
+        with ui.row().classes("items-center gap-2 font-semibold"):
+            if mode == "openai":
+                ui.icon("warning").style("color:var(--badge-medium-color)").props("aria-hidden=true")
+                ui.label("Data is sent to OpenAI.")
+            else:
+                ui.icon("check_circle").style("color:var(--badge-high-color)").props("aria-hidden=true")
+                ui.label("Receipt AI stays on this computer.")
+        if mode == "local":
+            ui.label(
+                f"No API key or per-token charges. Setup downloads about {local_qwen.LOCAL_MODEL_DOWNLOAD_GB:.1f} GB "
+                "of model weights. Make sure your computer is up to the task: 16 GB RAM recommended (8 GB minimum), "
+                "plus 1.7 GB of free storage."
+            )
+            ui.label(
+                "Qwen can use significant CPU or GPU and memory. Scans may take longer on CPU; "
+                "other apps may slow down, fans may run, and the battery may drain faster, "
+                "especially during large batches."
+            )
+            return
+        ui.label(
+            "Runs on OpenAI's servers, so it uses fewer resources on your computer. Speed depends on your "
+            "connection and the service. Requires internet and an API key; API charges vary by model and token usage."
+        )
+        if use is None:
+            ui.label("Scans send full receipt files. Matching and categorization send extracted details, not files.")
+        if use in ("scan", "scan-and-match"):
             ui.label(
                 "Receipt scans send the full receipt image or PDF to OpenAI. "
                 "OpenAI reads purchase details such as the merchant, date, and amount, and can see "
                 "any time, location, or other information printed on the receipt."
             )
+        if use in ("match", "scan-and-match"):
             ui.label(
                 "AI matching sends transaction details (merchant, date, amount, and currency) "
                 "and extracted fields from a locally shortlisted set of receipts to OpenAI to score "
@@ -177,27 +204,24 @@ async def _receipt_ai_privacy_dialog(
                 "For a matched receipt, OpenAI uses extracted purchase details and the available Oracle "
                 "expense types to suggest a category and, if enabled, a short description."
             )
-            ui.label(
-                "Do not use OpenAI mode for receipts or transactions that contain confidential or "
-                "proprietary company information, details of confidential purchases, or other sensitive data. "
-                "Only continue if your organization allows you to share the data with OpenAI."
-            ).classes("font-semibold")
-            if ai:
-                ui.label("Disconnect from your VPN before continuing.")
-                if details:
-                    ui.label(details).style("color:var(--text-muted)")
-        with ui.row().classes("w-full justify-end gap-2"):
-            if ai:
-                ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps")
-                ui.button(f"Continue with {ai.label}", on_click=lambda: dialog.submit(True)).props(
-                    "no-caps unelevated color=primary"
-                ).classes("action-btn")
-            else:
-                ui.button("Close", on_click=dialog.close).props("flat no-caps")
+        ui.label(
+            "Do not send confidential or proprietary company information, details of confidential purchases, "
+            "or other sensitive data. Only continue if your organization allows you to share the data with OpenAI."
+        ).classes("font-semibold")
+
+
+async def _receipt_ai_privacy_dialog() -> None:
+    with ui.dialog().props('aria-label="Receipt AI data sharing"') as dialog, ui.card().classes(
+        "w-full max-w-lg gap-4 rounded-xl p-6"
+    ):
+        ui.label("Receipt AI data sharing").classes("text-lg font-bold")
+        _receipt_ai_notice("openai")
+        ui.button("Close", on_click=dialog.close).props("flat no-caps").classes("self-end")
     try:
-        return (await dialog) is True
+        await dialog
     finally:
-        dialog.delete()
+        if not dialog.is_deleted:
+            dialog.delete()
 
 
 class _ActivityStatus(Protocol):
@@ -217,58 +241,174 @@ def _show_local_issue(title: str, messages: list[str]) -> None:
     dialog.open()
 
 
-async def _run_local_model(
-    task_name: str, action: str, fn: Callable[[_ActivityStatus, Callable[[], bool]], Any], *,
-    details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
-    on_done: Callable[[Any], None] | None = None,
-) -> None:
+async def _confirm_qwen_setup() -> bool:
     title = "Local model: performance and battery"
     with ui.dialog().props(f'persistent aria-label="{title}"') as dialog, ui.card().classes(
         "w-full max-w-lg gap-4 rounded-xl p-6"
     ):
         ui.label(title).classes("text-lg font-bold").style("color:var(--text-primary)")
-        ui.label(f"You're about to {action} with Qwen on this computer.").classes("text-sm")
+        _receipt_ai_notice("local")
         ui.label(
-            "Qwen can use significant CPU or GPU and memory. Other apps may slow down, "
-            "fans may run, and the battery may drain faster, especially during large batches."
+            f"Setup may download up to {local_qwen.LOCAL_MODEL_DOWNLOAD_GB:.1f} GB of model weights. "
+            "The test uses a built-in sample, not your receipts. You can cancel setup from the activity banner."
         ).classes("text-sm")
-        ui.label(
-            "Plug in your laptop and start with a small batch. You can cancel to stop Qwen "
-            "and release its CPU, GPU, and memory use. No receipts are sent to OpenAI."
-        ).classes("text-sm font-semibold")
-        if details:
-            ui.label(details).classes("text-sm").style("color:var(--text-muted)")
         with ui.row().classes("w-full justify-end gap-2"):
             ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("flat no-caps autofocus")
             ui.button("Continue with Qwen", on_click=lambda: dialog.submit(True)).props(
                 "no-caps unelevated color=primary"
             ).classes("action-btn")
     try:
-        confirmed = (await dialog) is True
+        return (await dialog) is True
     finally:
-        dialog.delete()
-    if confirmed:
-        cancelled = threading.Event()
-        worker = _run_background(
-            task_name, lambda on_status: fn(on_status, cancelled.is_set), "",
-            on_done=on_done, target=target, cancel_event=cancelled,
+        if not dialog.is_deleted:
+            dialog.delete()
+
+
+def _receipt_ai_setup_issue(ai: ReceiptAIConfig) -> str:
+    if ai.mode == "openai":
+        return "" if ai.api_key else ai.missing_key_message
+    if not local_qwen.local_qwen_supported():
+        return "This computer does not support the local Qwen runtime."
+    if not local_qwen.local_qwen_installed(svc.app_dir):
+        return "Install and test Local Qwen in Settings before using it."
+    return ""
+
+
+@ui.refreshable
+def _receipt_ai_run_hint(
+    button: ui.button | ui.menu_item, action_label: str,
+    set_displayed_default: Callable[[ReceiptMode | None], None], choose: Callable[[], Awaitable[None]],
+) -> None:
+    preferences = svc.get_receipt_ai_preferences()
+    mode = preferences.default_mode
+    if preferences.ask_every_time or mode is None or _receipt_ai_setup_issue(svc.get_receipt_ai_config(mode=mode)):
+        set_displayed_default(None)
+        return
+    set_displayed_default(mode)
+    with ui.row().classes("items-center gap-1 text-xs").bind_visibility_from(button, "visible"):
+        if mode == "openai":
+            ui.icon("warning").style("color:var(--badge-medium-color)").props("aria-hidden=true")
+            ui.label("Using OpenAI (cloud). Do not send confidential data.")
+        else:
+            ui.icon("check_circle").style("color:var(--badge-high-color)").props("aria-hidden=true")
+            ui.label("Using Local Qwen. Stays on this device.")
+        ui.button("Change", on_click=choose).props(
+            f'flat dense no-caps size=sm aria-label="Change receipt AI provider for {action_label}"'
+        ).bind_enabled_from(button, "enabled")
+
+
+def _bind_receipt_ai_action(
+    button: ui.button | ui.menu_item, action_label: str,
+    start: Callable[[ReceiptMode | None], Awaitable[None]],
+) -> None:
+    displayed_default: ReceiptMode | None = None
+
+    def set_displayed_default(mode: ReceiptMode | None) -> None:
+        nonlocal displayed_default
+        displayed_default = mode
+
+    async def run_default() -> None:
+        await start(displayed_default)
+
+    async def choose() -> None:
+        await start(None)
+
+    button.on_click(run_default)
+    _receipt_ai_run_hint(button, action_label, set_displayed_default, choose)
+
+
+async def _confirm_receipt_ai(
+    action: str, *, use: _ReceiptAIUse, details: str = "", displayed_default: ReceiptMode | None = None,
+) -> ReceiptAIConfig | None:
+    preferences = svc.get_receipt_ai_preferences()
+    if (
+        displayed_default is not None
+        and displayed_default == preferences.default_mode
+        and not preferences.ask_every_time
+    ):
+        ai = svc.get_receipt_ai_config(mode=displayed_default)
+        if not _receipt_ai_setup_issue(ai):
+            return ai
+
+    title = "Choose a receipt AI provider"
+    with ui.dialog().props(f'no-backdrop-dismiss aria-label="{title}"') as dialog, ui.card().classes(
+        "w-full max-w-lg gap-3 rounded-xl p-6"
+    ):
+        ui.label(title).classes("text-lg font-bold").style("color:var(--text-primary)")
+        provider = ui.toggle(_RECEIPT_AI_LABELS, value=preferences.default_mode).props(
+            'no-caps aria-label="Receipt AI provider"'
         )
-        if worker and on_started:
-            on_started()
+        if details:
+            ui.label(details).classes("text-sm").style("color:var(--text-muted)")
 
+        @ui.refreshable
+        def _render_choice(mode: ReceiptMode | None) -> None:
+            issue = ""
+            if mode is not None:
+                issue = _receipt_ai_setup_issue(svc.get_receipt_ai_config(mode=mode))
+                using = "with Qwen on this computer" if mode == "local" else "using OpenAI"
+                ui.label(f"You're about to {action} {using}.").classes("font-semibold text-sm")
+                _receipt_ai_notice(mode, use=use)
+                if mode == "openai":
+                    ui.label("Disconnect from your VPN before continuing.").classes("text-sm")
+                if issue:
+                    ui.label(issue).classes("text-sm font-semibold").props("role=status")
+                    if mode == "openai" or local_qwen.local_qwen_supported():
+                        def open_setup() -> None:
+                            dialog.submit(None)
+                            ui.navigate.to(_RECEIPT_AI_SETUP_LINKS[mode])
 
-async def _confirm_receipt_ai(action: str, *, details: str = "") -> ReceiptAIConfig | None:
+                        ui.button(f"Set up {_RECEIPT_AI_LABELS[mode]} in Settings", on_click=open_setup).props(
+                            "flat no-caps color=primary"
+                        )
+            else:
+                ui.label("Select a provider to continue.").classes("text-sm")
+            ready = mode is not None and not issue
+            remember = ui.checkbox("Do not ask again").props("dense")
+            remember.set_enabled(ready)
+            ui.label(
+                "Makes this provider the default. Turn the prompt back on under Receipt AI in Settings."
+            ).classes("text-xs").style("color:var(--text-muted)")
+
+            def _continue() -> None:
+                if mode is None or provider.value != mode:
+                    ui.notify("Review the selected provider before continuing.", type="warning")
+                    return
+                ai = svc.get_receipt_ai_config(mode=mode)
+                if issue := _receipt_ai_setup_issue(ai):
+                    _render_choice.refresh(mode)
+                    ui.notify(issue, type="warning")
+                    return
+                if remember.value:
+                    try:
+                        warnings = svc.save_settings(receipt_mode=mode, receipt_ai_ask_every_time=False)
+                    except OSError as exc:
+                        activity_log.emit("warning", f"Could not save the receipt AI preference: {exc}")
+                        ui.notify(
+                            "Could not save the preference. Uncheck Do not ask again to continue once.", type="negative",
+                        )
+                        return
+                    if warnings:
+                        for warning in warnings:
+                            ui.notify(warning, type="warning")
+                        return
+                    _receipt_ai_run_hint.refresh()
+                dialog.submit(ai)
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dialog.close).props("flat no-caps autofocus")
+                name = "Qwen" if mode == "local" else _RECEIPT_AI_LABELS.get(mode, "") if mode else ""
+                ui.button(f"Continue with {name}" if name else "Continue", on_click=_continue).props(
+                    "no-caps unelevated color=primary"
+                ).classes("action-btn").set_enabled(ready)
+
+        _render_choice(preferences.default_mode)
+        provider.on_value_change(lambda e: _render_choice.refresh(e.value if e.value in _RECEIPT_AI_LABELS else None))
     try:
-        ai = svc.get_receipt_ai_config()
-    except ValueError as exc:
-        ui.notify(str(exc), type="warning")
-        return None
-    if ai.mode == "local":
-        return ai
-    if not ai.api_key:
-        ui.notify(ai.missing_key_message, type="warning")
-        return None
-    return ai if await _receipt_ai_privacy_dialog(ai=ai, action=action, details=details) else None
+        return await dialog
+    finally:
+        if not dialog.is_deleted:
+            dialog.delete()
 
 
 def _read_version() -> str:
@@ -511,22 +651,24 @@ def _run_background(
     return worker
 
 
-async def _run_receipt_scan(
+async def _run_receipt_ai_job(
     task_name: str, action: str, fn: Callable[[ReceiptAIConfig, _ActivityStatus], dict[str, Any]], *,
-    details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
+    use: _ReceiptAIUse, details: str = "", target: str = "", on_started: Callable[[], None] | None = None,
+    displayed_default: ReceiptMode | None = None,
 ) -> None:
-    ai = await _confirm_receipt_ai(action, details=details)
+    ai = await _confirm_receipt_ai(action, use=use, details=details, displayed_default=displayed_default)
     if not ai:
         return
-    if ai.mode == "local":
-        await _run_local_model(
-            task_name, action, lambda on_status, _: fn(ai, on_status),
-            details=details, target=target, on_started=on_started,
-        )
-    else:
-        worker = _run_background(task_name, lambda on_status: fn(ai, on_status), "", target=target)
-        if worker and on_started:
-            on_started()
+
+    def work(on_status: _ActivityStatus) -> dict[str, Any]:
+        on_status(f"Receipt AI provider: {_RECEIPT_AI_LABELS[ai.mode]}")
+        return fn(ai, on_status)
+
+    worker = _run_background(
+        task_name, work, "", target=target, cancel_event=threading.Event() if ai.mode == "local" else None,
+    )
+    if worker and on_started:
+        on_started()
 
 
 _UNAVAILABLE_RECEIPTS_URL = "/documents?filter=unavailable"
@@ -544,29 +686,9 @@ def _notify_receipt_notice(result: dict[str, Any]) -> None:
             ui.notify(notice, type="warning", timeout=12000)
 
 
-async def _run_matching_job(
-    action: str, fn: Callable, success_message: str, *, target: str,
-    on_started: Callable | None = None,
-) -> None:
-    ai = await _confirm_receipt_ai(action)
-    if not ai:
-        return
-    if ai.mode == "local":
-        await _run_local_model(
-            "Matching", action, lambda on_status, _: fn(ai, on_status),
-            target=target, on_started=on_started,
-        )
-    else:
-        worker = _run_background(
-            "Matching", lambda on_status: fn(ai, on_status), success_message,
-            target=target,
-        )
-        if worker and on_started:
-            on_started()
-
-
 async def _start_auto_match(
     *, report_id: str = "", on_started: Callable[[], None] | None = None, line_ids: list[str] | None = None,
+    displayed_default: ReceiptMode | None = None,
 ):
     """Offer scan, skip, or cancel before auto-matching unscanned documents."""
     target = _activity_target("/matching", report_id, line=line_ids[0] if line_ids and len(line_ids) == 1 else "")
@@ -580,8 +702,9 @@ async def _start_auto_match(
         return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
 
     async def _match():
-        await _run_matching_job(
-            action, _run_match, "Matching complete", target=target, on_started=on_started,
+        await _run_receipt_ai_job(
+            "Matching", action, _run_match, use="match", target=target,
+            on_started=on_started, displayed_default=displayed_default,
         )
 
     receipts = await run.io_bound(svc.get_receipts)
@@ -626,12 +749,14 @@ async def _start_auto_match(
                     activity_log.set_progress(None, "Matching transactions")
                     return _run_match(ai, on_status)
 
-                await _run_receipt_scan(
+                await _run_receipt_ai_job(
                     "Scan & Match",
                     "scan and match receipts",
                     _do_scan,
+                    use="scan-and-match",
                     target=target,
                     on_started=on_started,
+                    displayed_default=displayed_default,
                 )
 
             ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
@@ -744,12 +869,10 @@ async def _enable_secure_storage() -> None:
 def _schedule_keychain_consent_if_needed() -> None:
     if sys.platform == "darwin" or not keychain_credentials.is_keychain_access_gated():
         return
-    if svc.get_settings()["receipt_mode"] == "local":
-        return
-    # Don't show keychain consent when setup is still needed — there is no
-    # API key to store yet, and opening a second dialog on top of the setup
-    # dialog breaks keyboard focus in WKWebView.
     if not svc.credentials_ready():
+        return
+    settings = svc.get_settings()
+    if settings.get("receipt_mode") != "openai" or not settings.get("openai_key_set"):
         return
     async def _show() -> None:
         if keychain_credentials.is_keychain_access_gated():
@@ -3558,7 +3681,7 @@ def _notify_launch_warnings() -> None:
 # ---------------------------------------------------------------------------
 
 def _dashboard_next_step(
-    stats: DashboardStats, matching: bool, start_matching: Callable[[], Awaitable[None]],
+    stats: DashboardStats, matching: bool, start_matching: Callable[[ReceiptMode | None], Awaitable[None]],
 ) -> None:
     primary: tuple[str, str, str] | None = None
     matching_link = False
@@ -3598,10 +3721,12 @@ def _dashboard_next_step(
             ui.label(detail).classes("dashboard-muted").props("role=status")
             if primary:
                 label, icon, destination = primary
-                ui.button(
+                button = ui.button(
                     label, icon=icon, color=None,
-                    on_click=(lambda: ui.navigate.to(destination)) if destination else start_matching,
+                    on_click=(lambda: ui.navigate.to(destination)) if destination else None,
                 ).props("no-caps unelevated").classes("dashboard-action dashboard-primary")
+                if not destination:
+                    _bind_receipt_ai_action(button, label, start_matching)
             elif matching_link:
                 ui.link("Open Matching", "/matching").classes("dashboard-action dashboard-link")
         with ui.element("div").classes("dashboard-drop").props('role=group aria-label="Import receipts"'):
@@ -3705,8 +3830,8 @@ async def page_dashboard():
             matching = True
             _render_workspace.refresh()
 
-    async def _match() -> None:
-        await _start_auto_match(on_started=_match_started)
+    async def _match(displayed_default: ReceiptMode | None) -> None:
+        await _start_auto_match(on_started=_match_started, displayed_default=displayed_default)
 
     @ui.refreshable
     def _render_workspace():
@@ -4206,6 +4331,7 @@ async def page_documents(request: Request):
 
         async def _start_rescan(
             paths: list[str], action: str, *, details: str = "", clear_selection: bool = False,
+            displayed_default: ReceiptMode | None,
         ) -> None:
             receipt = _receipt_activity_key(paths[0]) if len(paths) == 1 else ""
 
@@ -4216,18 +4342,20 @@ async def page_documents(request: Request):
                     state["selected"].difference_update(paths)
                     _sync_doc_selection()
 
-            await _run_receipt_scan(
+            await _run_receipt_ai_job(
                 "Receipt Rescan",
                 action,
                 lambda ai, on_status: svc.rescan_receipts(
                     paths, on_status=on_status, ai=ai, on_receipt_status=on_status,
                 ),
+                use="scan",
                 details=details,
                 target=_activity_target("/documents", report_filter_id, receipt=receipt),
                 on_started=on_started,
+                displayed_default=displayed_default,
             )
 
-        async def _offer_rescan_reviewed():
+        async def _offer_rescan_reviewed(displayed_default: ReceiptMode | None):
             paths = [path for path in displayed_paths if receipt_snapshot[path].analyzed and receipt_snapshot[path].scannable]
             if not paths:
                 message = (
@@ -4250,7 +4378,7 @@ async def page_documents(request: Request):
                 ui.label(
                     "Changing receipt processing modes keeps existing scans. "
                     f"You can rescan {count} available reviewed {noun} "
-                    "in this view with the provider selected in Settings."
+                    "in this view with your chosen provider."
                 ).classes("text-sm")
                 ui.label("To rescan a smaller batch, select those receipts and choose Rescan.").classes("text-sm")
                 with ui.row().classes("w-full justify-end gap-2"):
@@ -4266,13 +4394,14 @@ async def page_documents(request: Request):
                 await _start_rescan(
                     paths, f"rescan {count} reviewed {noun}",
                     details="Rescanning replaces existing analysis for these files, including edited scan fields.",
+                    displayed_default=displayed_default,
                 )
 
         def _pending_rescan_paths() -> list[str]:
             return [path for path in displayed_paths
                     if receipt_snapshot[path].rescan_pending and path not in receipt_scans]
 
-        async def _resume_rescan():
+        async def _resume_rescan(displayed_default: ReceiptMode | None):
             if _receipt_work_running():
                 ui.notify("Finish or stop the current receipt scan before resuming.", type="warning")
                 return
@@ -4285,9 +4414,10 @@ async def page_documents(request: Request):
             await _start_rescan(
                 paths, f"rescan {count} unfinished receipt{'s' if count != 1 else ''}",
                 details="Only the unfinished receipts in this view will be rescanned. Existing analysis is replaced after a successful scan.",
+                displayed_default=displayed_default,
             )
 
-        async def _start_review():
+        async def _start_review(displayed_default: ReceiptMode | None):
             receipts = await run.io_bound(svc.get_receipts)
             if receipts is None:
                 return
@@ -4296,22 +4426,24 @@ async def page_documents(request: Request):
                 if _pending_rescan_paths():
                     ui.notify("An interrupted rescan has unfinished receipts. Choose Resume Rescan to continue.", type="info")
                 else:
-                    await _offer_rescan_reviewed()
+                    await _offer_rescan_reviewed(displayed_default)
                 return
 
             def on_started():
                 nonlocal was_scanning
                 was_scanning = True
 
-            await _run_receipt_scan(
+            await _run_receipt_ai_job(
                 "Receipt Analysis",
                 "scan unreviewed receipts",
                 lambda ai, on_status: svc.analyze_receipts(on_status=on_status, ai=ai, on_receipt_status=on_status),
+                use="scan",
                 target=_activity_target("/documents", report_filter_id),
                 on_started=on_started,
+                displayed_default=displayed_default,
             )
 
-        async def _confirm_rescan_selected():
+        async def _confirm_rescan_selected(displayed_default: ReceiptMode | None):
             paths = [
                 path for path in displayed_paths if path in state["selected"] and receipt_snapshot[path].scannable
             ]
@@ -4326,6 +4458,7 @@ async def page_documents(request: Request):
                 f"rescan {n} receipt{'s' if n != 1 else ''}",
                 details=details,
                 clear_selection=True,
+                displayed_default=displayed_default,
             )
 
         def _on_search(e):
@@ -4338,8 +4471,8 @@ async def page_documents(request: Request):
             return _do
 
         def _make_rescan_single(path):
-            async def _do():
-                await _start_rescan([path], "rescan this receipt")
+            async def _do(displayed_default: ReceiptMode | None):
+                await _start_rescan([path], "rescan this receipt", displayed_default=displayed_default)
             return _do
 
         def _toggle_doc_checkbox(e: events.GenericEventArguments, path: str) -> None:
@@ -4843,9 +4976,8 @@ async def page_documents(request: Request):
                         ).props("no-caps outline size=sm").classes("action-btn")
 
                         if doc.scannable:
-                            ui.button(
-                                "Rescan", icon="refresh", on_click=_make_rescan_single(doc.source_file),
-                            ).props("no-caps outline size=sm").classes("action-btn")
+                            rescan = ui.button("Rescan", icon="refresh").props("no-caps outline size=sm").classes("action-btn")
+                            _bind_receipt_ai_action(rescan, "this receipt", _make_rescan_single(doc.source_file))
 
         def _sync_doc_detail_rail():
             nonlocal shown_detail
@@ -4972,13 +5104,15 @@ async def page_documents(request: Request):
                     on_click=lambda: _confirm_remove_used(sum(r.used for r in receipt_snapshot.values())),
                 ).props("color=negative no-caps unelevated").classes("action-btn")
                 review_button = ui.button(
-                    "Scan Unreviewed", icon="auto_fix_high", on_click=_start_review,
+                    "Scan Unreviewed", icon="auto_fix_high",
                 ).props("no-caps unelevated").classes("action-btn").style(
                     "background:#7c3aed !important;color:white !important"
                 )
+                _bind_receipt_ai_action(review_button, "Scan Unreviewed", _start_review)
                 resume_rescan_button = ui.button(
-                    "Resume Rescan", icon="refresh", on_click=_resume_rescan,
+                    "Resume Rescan", icon="refresh",
                 ).props("color=primary no-caps outline").classes("action-btn")
+                _bind_receipt_ai_action(resume_rescan_button, "Resume Rescan", _resume_rescan)
                 ui.button("Add Files", icon="upload_file").props(
                     "color=primary no-caps unelevated"
                 ).classes("action-btn").on("click", js_handler="() => window.eaReceiptImport.pickFiles()")
@@ -5023,8 +5157,9 @@ async def page_documents(request: Request):
             )
             with selection_actions:
                 rescan_selection_button = ui.button(
-                    "Rescan", icon="refresh", color=None, on_click=_confirm_rescan_selected,
+                    "Rescan", icon="refresh", color=None,
                 ).props('flat no-caps size=sm aria-label="Rescan selected"')
+                _bind_receipt_ai_action(rescan_selection_button, "selected receipts", _confirm_rescan_selected)
                 clear_selected_scans = ui.button(
                     "Clear Scan Data", icon="restart_alt", color=None, on_click=_confirm_clear_selected_scans,
                 ).props('flat no-caps size=sm aria-label="Clear selected scan data"')
@@ -5161,7 +5296,7 @@ def _receipt_row(
     focused: bool,
     on_row_click: Callable[[events.GenericEventArguments], None],
     on_remove: Callable[[], Awaitable[None]],
-    on_rescan: Callable[[], Awaitable[None]],
+    on_rescan: Callable[[ReceiptMode | None], Awaitable[None]],
     on_checkbox: Callable[[events.GenericEventArguments], None],
 ) -> tuple[ui.element, ui.checkbox]:
     classes = (
@@ -5187,13 +5322,22 @@ def _receipt_row(
                 menu.close()
                 await on_remove()
 
-            async def _rescan_from_menu():
+            async def _rescan_from_menu(displayed_default: ReceiptMode | None):
                 menu.close()
-                await on_rescan()
+                await on_rescan(displayed_default)
 
             ui.menu_item("Remove", on_click=_remove_from_menu).props("dense").style("color:#dc2626")
             if r.scannable:
-                ui.menu_item("Rescan receipt", on_click=_rescan_from_menu).props("dense")
+                rescan_item = None
+
+                def _add_rescan_action() -> None:
+                    nonlocal rescan_item
+                    if rescan_item is None:
+                        with menu:
+                            rescan_item = ui.menu_item("Rescan receipt", auto_close=False).props("dense")
+                            _bind_receipt_ai_action(rescan_item, "this receipt", _rescan_from_menu)
+
+                menu.on("before-show", _add_rescan_action)
 
         _receipt_thumbnail(r).props("data-ea-column=preview").on("click", on_row_click, ["shiftKey"])
         ui.html(_receipt_cells_html(r, scan_state)).classes("receipt-cells").on(
@@ -6486,11 +6630,14 @@ def page_matching(request: Request):
                 ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
                 approve_all_btn.set_visibility(high_count > 0)
 
-                ui.button(
+                auto_match_button = ui.button(
                     "Run Auto-Match",
                     icon="auto_fix_high",
-                    on_click=lambda: _start_auto_match(report_id=report_filter_id),
                 ).props("no-caps outline size=sm").classes("action-btn")
+                _bind_receipt_ai_action(
+                    auto_match_button, "Auto-Match",
+                    lambda mode: _start_auto_match(report_id=report_filter_id, displayed_default=mode),
+                )
 
         def _on_match_search(e):
             state["search"] = e.args or ""
@@ -6859,12 +7006,12 @@ def page_matching(request: Request):
             _refresh_queue()
             _render_all()
 
-        async def _do_rescan_selected():
+        async def _do_rescan_selected(displayed_default: ReceiptMode | None):
             sel = list(state["selected_lids"])
             if not sel:
                 ui.notify("Select one or more items first", type="warning")
                 return
-            await _start_auto_match(report_id=report_filter_id, line_ids=sel)
+            await _start_auto_match(report_id=report_filter_id, line_ids=sel, displayed_default=displayed_default)
 
         def _do_remove_from_report():
             sel = list(state["selected_lids"])
@@ -6942,9 +7089,13 @@ def page_matching(request: Request):
                 ))
             with actions:
                 for text, label, icon, callback, css in action_specs:
-                    ui.button(text, icon=icon, color=None, on_click=callback).props(
+                    button = ui.button(text, icon=icon, color=None).props(
                         f'flat no-caps size=sm aria-label="{label}"'
                     ).classes(css)
+                    if callback is _do_rescan_selected:
+                        _bind_receipt_ai_action(button, "selected transactions", _do_rescan_selected)
+                    else:
+                        button.on_click(callback)
             return toolbar, count_label
 
         def _render_table(items: list[MatchReviewItem]):
@@ -7232,8 +7383,10 @@ def page_matching(request: Request):
                             alternatives=item.alternatives, scores=t.suggestion_scores, reasons=t.suggestion_reasons,
                         )
 
-                    async def _rescan_single(lid=lid):
-                        await _start_auto_match(report_id=report_filter_id, line_ids=[lid])
+                    async def _rescan_single(displayed_default: ReceiptMode | None):
+                        await _start_auto_match(
+                            report_id=report_filter_id, line_ids=[lid], displayed_default=displayed_default,
+                        )
 
                     def _remove_single_from_report(lid=lid):
                         if report_filter_id in ("", "__uncategorized__"):
@@ -7298,9 +7451,10 @@ def page_matching(request: Request):
                             "no-caps outline size=sm"
                         ).classes("action-btn")
 
-                        ui.button("Rescan", icon="refresh", on_click=_rescan_single).props(
+                        rescan = ui.button("Rescan", icon="refresh").props(
                             "no-caps outline size=sm"
                         ).classes("action-btn")
+                        _bind_receipt_ai_action(rescan, "this transaction", _rescan_single)
 
                         if report_filter_id not in ("", "__uncategorized__"):
                             ui.button("Remove from report", icon="remove_circle_outline", on_click=_remove_single_from_report).props(
@@ -7992,12 +8146,12 @@ def page_settings():
               <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
                 <span class="material-icons" style="color:#3b82f6;font-size:1.5rem">info</span>
                 <span style="font-size:1.05rem;font-weight:700;color:#1e3a5f">
-                  Welcome! Enter your credentials to get started.
+                  Connect Oracle to get started
                 </span>
               </div>
               <div style="color:#475569;font-size:0.9rem;line-height:1.6;padding-left:36px">
-                Fill in the fields below and save each card separately.
-                Still needed: {missing_html}
+                Required for Oracle: {missing_html}. Save these under Oracle settings.
+                Receipt AI is optional and can be set up later.
               </div>
             </div>
             """)
@@ -8011,130 +8165,133 @@ def page_settings():
 
         @ui.refreshable
         def _receipt_ai_settings():
-            from local_qwen import (
-                LOCAL_MODEL_DOWNLOAD_GB, LOCAL_MODEL_NAME, install_local_qwen,
-                local_qwen_installed, local_qwen_supported,
-            )
-
             current = svc.get_settings()
-            ui.label("Receipt processing").classes("text-base font-bold text-slate-800")
-            modes = {"openai": "OpenAI (default)", "local": "Local model"}
-            current_mode = current["receipt_mode"]
-            mode = ui.toggle(modes, value=current_mode if current_mode in ("openai", "local") else None).props(
-                'no-caps aria-label="Receipt processing mode"'
-            )
-            with ui.column().classes("w-full gap-2").bind_visibility_from(mode, "value", backward=lambda v: v == "openai"):
-                ui.label(
-                    f"Uses OpenAI to scan receipts and suggest matches. Default model: {DEFAULT_OPENAI_MODEL}."
-                ).classes("text-sm text-slate-600")
-                has_key = current["openai_key_set"]
-                if has_key:
-                    with ui.row().classes("items-center gap-2 text-sm text-green-700") as key_status:
-                        ui.icon("check_circle").props("aria-hidden=true")
-                        ui.label(f"OpenAI API key saved ({current['openai_key_hint']})")
-                    replace_key_input = ui.input(label="Replace OpenAI API key", password=True).classes("w-full").props(
-                        'outlined dense readonly aria-haspopup="dialog" input-class=cursor-pointer'
-                    ).style("pointer-events:auto")
-                key_input = ui.input(
-                    label="OpenAI API key", password=True, password_toggle_button=True,
-                ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
-                    "pointer-events:auto"
-                )
-                if has_key:
-                    key_input.set_visibility(False)
-                    with ui.dialog().props('aria-label="Replace OpenAI API key"') as clear_dialog, ui.card().classes(
-                        "w-full max-w-md gap-4 rounded-xl p-6"
-                    ):
-                        ui.label("Replace OpenAI API key?").classes("text-lg font-bold")
-                        ui.label(
-                            "Continuing clears the saved OpenAI API key immediately. It cannot be recovered "
-                            "from this app. Enter and save a new key to use OpenAI again."
-                        ).classes("text-sm")
+            ui.label("Receipt AI (optional)").classes("text-base font-bold")
+            ui.label(
+                "Set up either provider, both, or neither. You can also wait until your first scan or match. "
+                "The app never switches providers on its own."
+            ).classes("text-sm").style("color:var(--text-muted)")
 
-                        def _clear_openai_key():
-                            nonlocal has_key
-                            if not has_key:
-                                return
-                            if error := svc.clear_openai_key():
-                                ui.notify(error, type="negative", timeout=8000)
-                                return
-                            has_key = False
-                            clear_dialog.close()
-                            key_status.delete()
-                            replace_key_input.delete()
-                            key_input.set_visibility(True)
-                            _setup_notice.refresh()
-                            ui.notify("Saved OpenAI API key cleared", type="positive")
-
-                        with ui.row().classes("w-full justify-end gap-2"):
-                            ui.button("Cancel", on_click=clear_dialog.close).props("flat no-caps autofocus")
-                            ui.button("Clear saved key", on_click=_clear_openai_key).props(
-                                "no-caps unelevated color=negative"
-                            )
-
-                    replace_key_input.on("click", clear_dialog.open).on("keydown.enter", clear_dialog.open)
-                ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
-                openai_model_input = ui.input(
-                    label="Model", value=current["openai_model"],
-                ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
-
-            with ui.column().classes("w-full gap-2").bind_visibility_from(mode, "value", backward=lambda v: v == "local"):
-                with ui.row().classes("w-full flex-nowrap items-start gap-3 rounded-lg p-3").style(
-                    "background:var(--bg-surface);border:1px solid var(--border-default);color:var(--text-primary)"
+            panel_classes = "w-full min-w-0 gap-3 rounded-lg p-4"
+            panel_style = "border:1px solid var(--border-default);scroll-margin-top:6rem"
+            with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full"):
+                with ui.column().classes(panel_classes).style(panel_style).props(
+                    'id="receipt-ai-local" role=group aria-label="Local Qwen setup"'
                 ):
-                    ui.icon("computer").classes("text-2xl text-blue-600").props("aria-hidden=true")
-                    with ui.column().classes("gap-1"):
-                        ui.label("Local model with Qwen").classes("text-lg font-bold")
-                        ui.label(
-                            "Local scanning and matching may slow down your computer and drain its battery faster. "
-                            "Verify extracted fields and matches before submitting."
-                        ).classes("text-sm")
-                ui.label(
-                    f"{LOCAL_MODEL_NAME} reads receipt photos and PDFs. Scanning and matching stay on "
-                    "this computer and need no API key. There is no automatic cloud fallback."
-                ).classes("text-sm text-slate-600")
-                supported = local_qwen_supported()
-                setting_up = _is_task_running("Qwen setup")
-                installed = supported and local_qwen_installed(svc.app_dir)
-                install_status = ui.label(
-                    ("Local Qwen installed." if installed else "Local Qwen not installed.") if supported
-                    else "This computer is not supported by the local Qwen runtime."
-                ).classes("text-sm")
-                ui.label(
-                    "16 GB of memory recommended (8 GB minimum), plus 1.7 GB of free storage. CPU-only scans may be slow."
-                ).classes("text-xs text-slate-500")
+                    ui.label("Local Qwen").classes("text-lg font-bold")
+                    _receipt_ai_notice("local", use=None)
+                    ui.label(
+                        f"{local_qwen.LOCAL_MODEL_NAME} reads photos and PDFs. Verify extracted fields and matches."
+                    ).classes("text-sm").style("color:var(--text-muted)")
+                    supported = local_qwen.local_qwen_supported()
+                    installed = supported and local_qwen.local_qwen_installed(svc.app_dir)
+                    install_status = ui.label(
+                        ("Local Qwen installed." if installed else "Local Qwen not installed.") if supported
+                        else "This computer does not support the local Qwen runtime."
+                    ).classes("text-sm font-semibold").props("role=status")
 
-                async def _install_model():
-                    def installed_model(seconds: float):
-                        if not install_status.is_deleted:
-                            install_status.set_text(f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup.")
-                            install_button.set_text("Repair local Qwen")
-
-                    await _run_local_model(
-                        "Qwen setup", "set up and test the local model",
-                        lambda on_status, cancel_check: install_local_qwen(
-                            svc.app_dir, on_status=on_status, cancel_check=cancel_check,
-                        ),
-                        details=f"Setup may download up to {LOCAL_MODEL_DOWNLOAD_GB:.1f} GB of model weights.",
-                        target=_activity_target("/settings"), on_done=installed_model,
-                    )
-
-                install_button = ui.button(
-                    "Repair local Qwen" if installed else f"Install local Qwen ({LOCAL_MODEL_DOWNLOAD_GB:.1f} GB)",
-                    icon="download", on_click=_install_model,
-                ).props("outline no-caps")
-                if not supported:
-                    install_button.disable()
-                elif setting_up:
-                    def refresh_install_status():
-                        if _is_task_running("Qwen setup"):
+                    async def _install_model():
+                        if not await _confirm_qwen_setup():
                             return
-                        install_timer.cancel()
-                        if local_qwen_installed(svc.app_dir):
-                            install_status.set_text("Local Qwen installed.")
-                            install_button.set_text("Repair local Qwen")
 
-                    install_timer = ui.timer(0.5, refresh_install_status)
+                        def installed_model(seconds: float):
+                            if not install_status.is_deleted:
+                                install_status.set_text(
+                                    f"Local Qwen installed. Test scan: {seconds:.1f} seconds including startup."
+                                )
+                                install_button.set_text("Repair local Qwen")
+                            _receipt_ai_run_hint.refresh()
+
+                        cancelled = threading.Event()
+                        _run_background(
+                            "Qwen setup",
+                            lambda on_status: local_qwen.install_local_qwen(
+                                svc.app_dir, on_status=on_status, cancel_check=cancelled.is_set,
+                            ),
+                            "", target=_activity_target("/settings"), cancel_event=cancelled, on_done=installed_model,
+                        )
+
+                    install_button = ui.button(
+                        "Repair local Qwen" if installed else f"Install local Qwen ({local_qwen.LOCAL_MODEL_DOWNLOAD_GB:.1f} GB)",
+                        icon="download", on_click=_install_model,
+                    ).props("outline no-caps")
+                    if not supported:
+                        install_button.disable()
+                    elif _is_task_running("Qwen setup"):
+                        def refresh_install_status():
+                            if _is_task_running("Qwen setup"):
+                                return
+                            install_timer.cancel()
+                            if local_qwen.local_qwen_installed(svc.app_dir):
+                                install_status.set_text("Local Qwen installed.")
+                                install_button.set_text("Repair local Qwen")
+
+                        install_timer = ui.timer(0.5, refresh_install_status)
+
+                with ui.column().classes(panel_classes).style(panel_style).props(
+                    'id="receipt-ai-openai" role=group aria-label="OpenAI setup"'
+                ):
+                    ui.label("OpenAI").classes("text-lg font-bold")
+                    _receipt_ai_notice("openai", use=None)
+                    has_key = current["openai_key_set"]
+                    key_status = ui.label(
+                        f"OpenAI API key saved ({current['openai_key_hint']})" if has_key else "OpenAI API key needed."
+                    ).classes("text-sm font-semibold").props("role=status")
+                    if has_key:
+                        replace_key_input = ui.input(label="Replace OpenAI API key", password=True).classes("w-full").props(
+                            'outlined dense readonly aria-haspopup="dialog" input-class=cursor-pointer'
+                        ).style("pointer-events:auto")
+                    key_input = ui.input(
+                        label="OpenAI API key", password=True, password_toggle_button=True,
+                    ).classes("w-full").props('outlined dense clearable autocomplete="new-password"').style(
+                        "pointer-events:auto"
+                    )
+                    if has_key:
+                        key_input.set_visibility(False)
+                        with ui.dialog().props('aria-label="Replace OpenAI API key"') as clear_dialog, ui.card().classes(
+                            "w-full max-w-md gap-4 rounded-xl p-6"
+                        ):
+                            ui.label("Replace OpenAI API key?").classes("text-lg font-bold")
+                            ui.label(
+                                "Continuing clears the saved OpenAI API key immediately. It cannot be recovered "
+                                "from this app. Enter and save a new key to use OpenAI again."
+                            ).classes("text-sm")
+
+                            def _clear_openai_key():
+                                nonlocal has_key
+                                if error := svc.clear_openai_key():
+                                    ui.notify(error, type="negative", timeout=8000)
+                                    return
+                                has_key = False
+                                clear_dialog.close()
+                                key_status.set_text("OpenAI API key needed.")
+                                replace_key_input.delete()
+                                key_input.set_visibility(True)
+                                _receipt_ai_run_hint.refresh()
+                                ui.notify("Saved OpenAI API key cleared", type="positive")
+
+                            with ui.row().classes("w-full justify-end gap-2"):
+                                ui.button("Cancel", on_click=clear_dialog.close).props("flat no-caps autofocus")
+                                ui.button("Clear saved key", on_click=_clear_openai_key).props(
+                                    "no-caps unelevated color=negative"
+                                )
+
+                        replace_key_input.on("click", clear_dialog.open).on("keydown.enter", clear_dialog.open)
+                    ui.link("Get an API key from OpenAI", "https://platform.openai.com/api-keys", new_tab=True)
+                    openai_model_input = ui.input(
+                        label="Model", value=current["openai_model"],
+                    ).classes("w-full").props("outlined dense clearable").style("pointer-events:auto")
+
+            ui.label("Default receipt AI provider").classes("text-sm font-bold mt-2")
+            mode = ui.toggle(_RECEIPT_AI_LABELS, value=current["receipt_mode"]).props(
+                'no-caps aria-label="Default receipt AI provider"'
+            )
+            ask_every_time = ui.switch("Ask me every time", value=current["receipt_ai_ask_every_time"])
+            ui.label(
+                "On: choose a provider before each run. Off: use the default without a prompt when it is ready. "
+                "You can still choose Change next to a run action."
+            ).classes("text-xs").style("color:var(--text-muted)")
+            mode.on_value_change(lambda: ask_every_time.set_value(True))
 
             rich_descriptions = ui.checkbox(
                 "Generate rich descriptions", value=current["generate_rich_descriptions"],
@@ -8145,21 +8302,24 @@ def page_settings():
 
             def _save_receipt_ai():
                 selected = mode.value
-                if selected not in ("openai", "local"):
-                    ui.notify("Choose a receipt processing mode.", type="warning")
+                if selected not in _RECEIPT_AI_LABELS:
+                    ui.notify("Choose a default receipt AI provider.", type="warning")
                     return
-                if selected == "local" and not supported:
-                    ui.notify("This computer does not support on-device Qwen.", type="warning")
+                try:
+                    warnings = svc.save_settings(
+                        receipt_mode=selected,
+                        receipt_ai_ask_every_time=ask_every_time.value,
+                        generate_rich_descriptions=rich_descriptions.value,
+                        openai_key=(key_input.value or None) if not has_key else None,
+                        openai_model=openai_model_input.value,
+                    )
+                except OSError as exc:
+                    activity_log.emit("warning", f"Could not save receipt AI settings: {exc}")
+                    ui.notify("Could not save receipt AI settings. Try again.", type="negative")
                     return
-                warnings = svc.save_settings(
-                    receipt_mode=selected,
-                    generate_rich_descriptions=rich_descriptions.value,
-                    openai_key=(key_input.value or None) if selected == "openai" and not has_key else None,
-                    openai_model=openai_model_input.value if selected == "openai" else None,
-                )
                 _notify_save("Receipt AI", warnings)
                 _receipt_ai_settings.refresh()
-                _setup_notice.refresh()
+                _receipt_ai_run_hint.refresh()
 
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 ui.button("What is sent to AI?", on_click=_receipt_ai_privacy_dialog).props(
@@ -8266,13 +8426,13 @@ def page_settings():
 
         with ui.card().classes("w-full mb-6").style(
             "border-radius:16px;padding:32px;max-width:640px"
-        ).props('role=region aria-label="Receipt AI settings"'):
-            _receipt_ai_settings()
-
-        with ui.card().classes("w-full mb-6").style(
-            "border-radius:16px;padding:32px;max-width:640px"
         ).props('role=region aria-label="Oracle settings"'):
             _oracle_settings()
+
+        with ui.card().classes("w-full mb-6").style(
+            "border-radius:16px;padding:clamp(16px,4vw,32px);max-width:800px"
+        ).props('role=region aria-label="Receipt AI settings"'):
+            _receipt_ai_settings()
 
         # ---- Factory reset ----
         with ui.card().classes("w-full mt-8").style(

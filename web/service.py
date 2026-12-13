@@ -63,7 +63,10 @@ from matching.recommendations import rank_suggestions
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from local_qwen import LocalResourceError, local_resource_message
-from receipt_ai import DEFAULT_OPENAI_MODEL, ReceiptAIConfig, ReceiptMode, english_translation, receipt_scan_conflicts
+from receipt_ai import (
+    DEFAULT_OPENAI_MODEL, DEFAULT_RECEIPT_MODE, ReceiptAIConfig, ReceiptAIPreferences, ReceiptMode,
+    english_translation, receipt_scan_conflicts,
+)
 
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
@@ -3263,9 +3266,20 @@ class ExpenseService:
     def get_portal_expense_types(self) -> list[str]:
         return _clean_expense_type_options(self._load_settings_raw().get("portal_expense_types"))
 
-    def get_receipt_ai_config(self) -> ReceiptAIConfig:
+    @staticmethod
+    def _receipt_ai_preferences(raw: dict[str, Any]) -> ReceiptAIPreferences:
+        mode = raw.get("receipt_mode", DEFAULT_RECEIPT_MODE)
+        if mode not in ("openai", "local"):
+            return ReceiptAIPreferences(None, True)
+        return ReceiptAIPreferences(mode, raw.get("receipt_ai_prompt_skip_mode") != mode)
+
+    def get_receipt_ai_preferences(self) -> ReceiptAIPreferences:
+        return self._receipt_ai_preferences(self._load_settings_raw())
+
+    def get_receipt_ai_config(self, *, mode: ReceiptMode | None = None) -> ReceiptAIConfig:
         raw = self._load_settings_raw()
-        mode = raw.get("receipt_mode", "openai")
+        if mode is None:
+            mode = self._receipt_ai_preferences(raw).default_mode
         rich = raw.get("generate_rich_descriptions") is True
         if mode == "local":
             from local_qwen import LOCAL_MODEL_NAME
@@ -3280,6 +3294,7 @@ class ExpenseService:
     def get_settings(self) -> dict[str, Any]:
         """Return user-facing settings (secrets are masked)."""
         raw = self._load_settings_raw()
+        ai_preferences = self._receipt_ai_preferences(raw)
         openai_key = self._get_openai_key()
         oracle_error = ""
         try:
@@ -3293,7 +3308,8 @@ class ExpenseService:
             "openai_model": self._get_openai_model(raw),
             "openai_key_set": bool(openai_key),
             "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
-            "receipt_mode": raw.get("receipt_mode", "openai"),
+            "receipt_mode": ai_preferences.default_mode,
+            "receipt_ai_ask_every_time": ai_preferences.ask_every_time,
             "generate_rich_descriptions": raw.get("generate_rich_descriptions") is True,
             "portal_expense_types": _clean_expense_type_options(raw.get("portal_expense_types")),
             "nav_menu_label": raw.get("nav_menu_label", ""),
@@ -3305,25 +3321,16 @@ class ExpenseService:
         return settings
 
     def credentials_ready(self) -> bool:
-        """True when all required secrets/credentials have been entered."""
-        s = self.get_settings()
-        return bool(
-            s["oracle_url"]
-            and str(s.get("approver", "")).strip()
-            and (s["receipt_mode"] == "local" or (s["receipt_mode"] == "openai" and s["openai_key_set"]))
-        )
+        """True when required Oracle setup is complete, regardless of AI readiness."""
+        return not self.missing_credentials()
 
     def missing_credentials(self) -> list[str]:
-        """Return human-readable list of credentials still needed."""
-        s = self.get_settings()
+        """Return required Oracle settings that are still missing."""
+        raw = self._load_settings_raw()
         missing: list[str] = []
-        if s["receipt_mode"] not in ("openai", "local"):
-            missing.append("Receipt processing mode")
-        elif s["receipt_mode"] == "openai" and not s["openai_key_set"]:
-            missing.append("OpenAI API Key")
-        if not s["oracle_url"]:
+        if not str(raw.get("legacy_url") or "").strip():
             missing.append("Oracle Portal URL")
-        if not str(s.get("approver", "")).strip():
+        if not str(raw.get("approver") or "").strip():
             missing.append("Oracle approver display name")
         return missing
 
@@ -3338,12 +3345,15 @@ class ExpenseService:
         oracle_password: str | None = None,
         *,
         receipt_mode: ReceiptMode | None = None,
+        receipt_ai_ask_every_time: bool | None = None,
         generate_rich_descriptions: bool | None = None,
         portal_expense_types: list[str] | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
         if receipt_mode is not None and receipt_mode not in ("openai", "local"):
             return ["Choose a valid receipt processing mode."]
+        if receipt_ai_ask_every_time is False and receipt_mode is None:
+            return ["Choose a default receipt AI provider before turning off the prompt."]
         warnings: list[str] = []
         if oracle_username is not None and (oracle_username.strip() or oracle_password):
             try:
@@ -3370,7 +3380,13 @@ class ExpenseService:
             if openai_model is not None:
                 raw["openai_model"] = openai_model.strip()
             if receipt_mode is not None:
+                if receipt_mode != self._receipt_ai_preferences(raw).default_mode:
+                    raw.pop("receipt_ai_prompt_skip_mode", None)
                 raw["receipt_mode"] = receipt_mode
+            if receipt_ai_ask_every_time is True:
+                raw.pop("receipt_ai_prompt_skip_mode", None)
+            elif receipt_ai_ask_every_time is False:
+                raw["receipt_ai_prompt_skip_mode"] = receipt_mode
             if generate_rich_descriptions is not None:
                 raw["generate_rich_descriptions"] = generate_rich_descriptions
             if portal_expense_types is not None:
@@ -3386,8 +3402,8 @@ class ExpenseService:
             w = self._set_openai_key(openai_key.strip())
             if w:
                 warnings.append(w)
+            os.environ["OPENAI_API_KEY"] = openai_key.strip()
 
-        os.environ["OPENAI_API_KEY"] = openai_key.strip() if openai_key and openai_key.strip() else self._get_openai_key()
         if openai_model and openai_model.strip():
             os.environ["OPENAI_MODEL"] = openai_model.strip()
 
