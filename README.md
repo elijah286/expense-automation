@@ -63,6 +63,12 @@ selected scanner handles it. When a seller name is unclear, the reader can
 check a printed provider name against the host of a link in the PDF. It
 never opens the link.
 
+For French invoices issued on a supplier's behalf, the reader can use the
+transaction date and euro amounts in the item table when the issuer and
+supplier repeat in the footer. It checks each VAT rate, the net subtotal,
+and the amount due. The issuer is a billing-name clue. The amount due alone
+does not establish a separate card payment.
+
 For a dated payment, the reader reconciles the receipt total with item prices
 and card payments. A currency symbol can agree with a printed currency code.
 If only a symbol is available, a seller address or two service locations

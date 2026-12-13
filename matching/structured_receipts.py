@@ -443,6 +443,84 @@ def _rows(text: str) -> list[str]:
     return [" ".join(row.split()) for row in unicodedata.normalize("NFKC", text).splitlines() if row.strip()]
 
 
+def _euro_cell(value: str) -> Decimal | None:
+    if re.fullmatch(r"(?:\d{1,9}|\d{1,3}(?: \d{3})+),\d{2} (?:€|EUR)", value):
+        return Decimal(value.rsplit(" ", 1)[0].replace(" ", "").replace(",", "."))
+    return None
+
+
+def _delegated_invoice(rows: list[str]) -> dict | None:
+    """Read a French VAT table only when the issuer and supplier repeat in the footer."""
+    if (rows[0] != "Facture" or rows.count("Total HT") != 1 or rows.count("Montant total à payer") != 1
+            or any(re.search(r"\b(?:avoir|annulée?|rembours\w*|impayée?|devis|acompte|solde)\b", r, re.I)
+                   for r in rows)):
+        return None
+    header = ["Date de la", "transaction", "Description", "Qté", "TVA", "TVA Montant", "Montant net"]
+    if rows.count(header[0]) != 1:
+        return None
+    start = rows.index(header[0])
+    end = rows.index("Total HT")
+    if rows[start:start+len(header)] != header or end <= start + len(header):
+        return None
+    issuers = [(i, m[1]) for i, row in enumerate(rows[:start])
+               if (m := re.fullmatch(r"Facture émise par (.+?) pour\s*:", row))]
+    if len(issuers) != 1:
+        return None
+    index, issuer = issuers[0]
+    supplier = rows[index+1]
+    if (not _seller_name(issuer) or rows[-1].split(" / ")[0] != issuer
+            or rows[-2] != f"Facture établie au nom et pour le compte de {supplier} par:"
+            or any(_PRICE.search(r) for r in rows[:start])):
+        return None
+
+    cells = rows[start+len(header):end]
+    if len(cells) % 6 or len(cells) > 600:
+        return None
+    items, days = [], set()
+    subtotal = Decimal(0)
+    taxes: dict[str, Decimal] = {}
+    for i in range(0, len(cells), 6):
+        stamp, description, qty, rate, vat, net = cells[i:i+6]
+        days.add(read_printed_date(stamp, month_language="fr"))
+        amount = _euro_cell(net)
+        if amount is None or not re.fullmatch(r"[1-9]\d{0,2}", qty):
+            return None
+        item = _item(_Price(i, description, amount, "€"), "EUR")
+        if not item:
+            return None
+        items.append({**item, "quantity": int(qty)})
+        subtotal += amount
+        if (rate, vat) == ("-", "-"):
+            continue
+        tax = _euro_cell(vat)
+        if tax is None or not re.fullmatch(r"\d{1,2}(?:,\d{1,2})?%", rate):
+            return None
+        expected = amount * Decimal(rate[:-1].replace(",", ".")) / 100
+        if abs(tax - expected) > Decimal("0.005"):
+            return None
+        taxes[rate] = taxes.get(rate, Decimal(0)) + tax
+
+    if len(days) != 1 or not all(days) or _euro_cell(rows[end+1]) != subtotal:
+        return None
+    summary = rows[end+2:-2]
+    for rate, amount in taxes.items():
+        if len(summary) < 2 or summary[0] != f"Total TVA {rate}" or _euro_cell(summary[1]) != amount:
+            return None
+        summary = summary[2:]
+    tax = sum(taxes.values(), Decimal(0))
+    total = subtotal + tax
+    if len(summary) != 2 or summary[0] != "Montant total à payer" or _euro_cell(summary[1]) != total:
+        return None
+    # The issuer is a billing-name clue. An invoiced total alone does not
+    # establish a separate card charge or an independently paid VAT amount.
+    return {
+        "vendor": issuer, "vendor_from_header": True, "receipt_date": days.pop(), "date_source": "original",
+        "currency": "EUR", "total_amount": float(total), "matched_amount": float(total),
+        "subtotal": float(subtotal), **({"tax": float(tax)} if taxes else {}),
+        "structured_text": True, "printed_total_verified": True, "purchased_items": items, "card_payments": [],
+    }
+
+
 def structured_receipt(text: str, layout: str = "", *, links: tuple[str, ...] = ()) -> dict | None:
     """Return a complete, reconciled reading or let the configured scanner handle the original."""
     if not text or max(len(text), len(layout)) > 256_000 or shows_cancellation(text, []) or _UNSAFE.search(text):
@@ -450,6 +528,8 @@ def structured_receipt(text: str, layout: str = "", *, links: tuple[str, ...] = 
     rows = _rows(text)
     if not rows or len(rows) > 2000 or any(len(r) > 512 for r in rows):
         return None
+    if invoice := _delegated_invoice(rows):
+        return invoice
     vendor, territory = _seller(rows)
     provider = ""
     if not vendor and not labeled_sellers(rows) and not any(_CONFIRMATION.fullmatch(row) for row in rows):

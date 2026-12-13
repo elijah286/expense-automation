@@ -53,6 +53,31 @@ _NOTICE = """Your payment of GBP 85.50 to Cloudglass was received.
 Cloudglass
 Payment date: 2025-05-18
 450100 Calibrating microscope GBP 85.50"""
+_INVOICE = """Facture
+Facture émise par Maple Transit pour:
+Fictional Operator
+Date de facturation: 20 sept. 2025
+Date de la
+transaction
+Description
+Qté
+TVA
+TVA Montant
+Montant net
+18 sept. 2025
+Transport
+1
+6%
+0,89 EUR
+14,81 EUR
+Total HT
+14,81 EUR
+Total TVA 6%
+0,89 EUR
+Montant total à payer
+15,70 EUR
+Facture établie au nom et pour le compte de Fictional Operator par:
+Maple Transit / Service centre"""
 
 
 def _scan(text=_ORDER, path="test.pdf"):
@@ -66,6 +91,42 @@ def _pdf(path, text):
 
 
 class DocumentEvidenceTests(TestCase):
+    def test_french_invoice_pdf_reads_transaction_date_and_checks_vat_without_model(self):
+        with TemporaryDirectory() as tmp, patch("local_receipts.local_reader") as model:
+            path = Path(tmp) / "invoice.pdf"
+            _pdf(path, _INVOICE)
+            receipt, = analyze_receipts_locally([str(path)], path.parent, on_status=lambda _: None,
+                                                cancel_check=lambda: False)
+            model.assert_not_called()
+        self.assertEqual((receipt["vendor"], receipt["receipt_date"]), ("Maple Transit", "2025-09-18"))
+        self.assertEqual((receipt["subtotal"], receipt["tax"], receipt["total_amount"]), (14.81, .89, 15.70))
+        self.assertEqual(receipt["purchased_items"], [
+            {"description": "Transport", "quantity": 1, "line_total": 14.81, "currency": "EUR"},
+        ])
+        self.assertEqual(receipt["card_payments"], [])
+        self.assertNotIn("explicit_card_charge", receipt)
+        self.assertNotIn("Fictional Operator", str(receipt))
+
+    def test_multiple_lines_without_vat_and_a_different_issuer(self):
+        text = _INVOICE.replace("Maple Transit", "Violet Stationery").replace("Transport", "Pens")
+        text = text.replace("6%\n0,89 EUR\n14,81 EUR\nTotal HT", "-\n-\n10,00 EUR\n18 sept. 2025\nPaper\n2\n-\n-\n4,81 EUR\nTotal HT")
+        text = text.replace("Total TVA 6%\n0,89 EUR\n", "").replace("15,70 EUR", "14,81 EUR").replace("EUR", "€")
+        receipt = structured_receipt(text)
+        self.assertEqual(receipt["total_amount"], 14.81)
+        self.assertEqual([i["quantity"] for i in receipt["purchased_items"]], [1, 2])
+        self.assertNotIn("tax", receipt)
+        self.assertIsNone(structured_receipt(text.replace("18 sept.", "19 sept.", 1)))
+
+    def test_unreconciled_or_ambiguous_invoice_defers_to_scanner(self):
+        for old, new in (
+            ("15,70 EUR", "15,71 EUR"), ("6%", "7%"), ("0,89 EUR", "0,98 EUR"),
+            ("0,89 EUR", "0,89 USD"), ("14,81 EUR", "10,00 EUR"), ("Maple Transit", "Different"),
+            ("Fictional Operator", "Other"), ("18 sept. 2025", "unknown"), ("Transport", "Facture annulée"),
+            ("Date de facturation", "Solde impayé"), ("Transport", "Account 123456"),
+        ):
+            with self.subTest(new=new):
+                self.assertIsNone(structured_receipt(_INVOICE.replace(old, new, 1)))
+
     def test_change_seller_and_product_independently(self):
         for vendor in ("Violet Fox", "Münster Hof Hotel", "Molino Norte", "銀河文具"):
             for product, category in (("Toner", "Office Supplies"), ("Dinner", "Meals"),
