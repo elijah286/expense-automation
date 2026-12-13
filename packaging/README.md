@@ -72,7 +72,7 @@ Outputs:
 
 Published releases include the stable download filename `ExpenseAutomator_Setup.exe` alongside the versioned installer.
 
-The **Release** workflow requires both macOS and Windows to pass local recovery tests and real Qwen inference before publishing either installer. Generated receipts exercise an itemized scan, header and payment crops, and recovery of one missing total while preserving other fields. The Windows job also tests setup and cancellation in a fresh install, then reuses that install's model. The macOS job installs verified weights in a temporary directory. To check Windows ahead of a release without publishing, run `gh workflow run Release -f windows_smoke_only=true`.
+The **Release** workflow requires both macOS and Windows to pass local recovery tests and real Qwen inference before publishing either installer. Generated receipts exercise an itemized scan, header and payment crops, and recovery of one missing total while preserving other fields. The Windows job also tests setup and cancellation in a fresh install, then reuses that install's model. The macOS job installs verified weights in a temporary directory and gives inference more time on the hosted runner without changing the app's timeout. To check Windows ahead of a release without publishing, run `gh workflow run Release -f windows_smoke_only=true`.
 
 To run the same checks from the project root with an installed model, use `python -m unittest discover -s tests -p "test_qwen_recovery.py"` and `python tests/qwen_regression.py --model-dir "$HOME/.expense-automator"`. On Windows, use `"$HOME\.expense-automator"` in PowerShell. Use `--install` instead of `--model-dir` for a fresh temporary download. The checks use synthetic inputs and require no OpenAI key.
 

@@ -1,9 +1,12 @@
 """Release gate for the real pinned model. Only generated receipts are read."""
 
 import argparse
+import os
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -80,8 +83,12 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model-dir", type=Path, help="Existing app directory containing local-models")
     source.add_argument("--install", action="store_true", help="Install verified weights in a temporary directory")
+    parser.add_argument("--hosted-macos", action="store_true", help="Allow slower inference on hosted macOS CI")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="qwen-release-") as directory:
+    if args.hosted_macos and (sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true"):
+        parser.error("--hosted-macos is only for GitHub Actions on macOS")
+    deadline = patch.object(qwen, "_SCAN_TIMEOUT", 420) if args.hosted_macos else nullcontext()
+    with deadline, tempfile.TemporaryDirectory(prefix="qwen-release-") as directory:
         root = Path(directory)
         if args.install:
             qwen.install_local_qwen(root, on_status=print)

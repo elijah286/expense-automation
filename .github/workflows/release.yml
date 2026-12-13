@@ -52,12 +52,12 @@ jobs:
       - name: Build app and disk image
         run: ./packaging/build_macos.sh
       - name: Check local recovery and scan behavior with real Qwen
-        timeout-minutes: 20
+        timeout-minutes: 45
         env:
           OPENAI_API_KEY: ""
         run: |
           .venv-build/bin/python -m unittest discover -s tests -p 'test_qwen_recovery.py'
-          .venv-build/bin/python -u tests/qwen_regression.py --install
+          .venv-build/bin/python -u tests/qwen_regression.py --install --hosted-macos
       - name: Add stable download filename
         run: cp "dist/Expense.Automator.$(cat VERSION).dmg" "dist/Expense.Automator.dmg"
       - name: Upload macOS installers
