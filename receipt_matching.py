@@ -436,6 +436,8 @@ def _reread_candidate(
         log("Qwen: re-reading a possible receipt on this device.")
         cache[key] = reread_receipt_for_matching(path, app_dir, cancel_check, receipt_text=text, region=region, on_status=log)
     reread = cache[key]
+    if reread.get("transaction_canceled"):
+        return replace(candidate, analysis={**candidate.analysis, "transaction_canceled": True})
     if candidate.evidence.date_gap is not None and reread.get("receipt_date"):
         saved_date = candidate.analysis.get("receipt_date") or candidate.analysis.get("transaction_date")
         if parse_to_iso_date(str(saved_date)) != reread.get("receipt_date"):
@@ -463,7 +465,7 @@ def _reread_candidate(
             return candidate
         analysis = {**candidate.analysis, **{
             key: reread[key] for key in ("vendor", "receipt_date", "merchant_location", "date_source",
-                                         "date_month_day", "date_basis", "transaction_canceled") if reread.get(key)
+                                         "date_month_day", "date_basis") if reread.get(key)
         }}
     evidence = receipt_match_evidence(line, analysis, merchant_aliases)
     verified = replace(candidate, analysis=analysis, evidence=evidence, seller_similarity=_seller_similarity(line, analysis, evidence))
@@ -830,7 +832,7 @@ def match_one_expense_line_to_receipts(
         scores = decision["candidate_scores"]
         winner = max(scores, key=scores.get)
         candidate = candidates[winner]
-        if candidate.analysis.get("vendor_conflict"):
+        if candidate.analysis.get("vendor_conflict") or candidate.analysis.get("transaction_canceled"):
             return result
         support = decision.get("shared_brand")
         if not shared_brand(line.get("merchant_name"), candidate.analysis.get("vendor"), support):

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from local_qwen import (
-    LOCAL_MODEL_NAME, LOCAL_WARNING_PREFIX, RECEIPT_SCAN_PROMPT, RECEIPT_SCAN_SCHEMA, LocalResourceError,
+    LOCAL_MODEL_NAME, LOCAL_WARNING_PREFIX, RECEIPT_MATCH_PROMPT, RECEIPT_MATCH_SCHEMA, LocalResourceError,
     LocalScanCancelled, local_reader, local_resource_message, retry_notice,
 )
 from matching.location import PLACE_FIELDS, merchant_place, photo_taken_date, scanned_merchant_place
@@ -1006,12 +1006,11 @@ def reread_receipt_for_matching(
         if region == "header" else
         "This view focuses on the payment section. Distinguish the final paid total, tip, and any separate payments. "
     )
-    reader = local_reader(app_dir, prompt=focus + RECEIPT_SCAN_PROMPT, schema=RECEIPT_SCAN_SCHEMA)
+    # A crop verifies a possible match. Itemization belongs to the saved full scan.
+    reader = local_reader(app_dir, prompt=focus + RECEIPT_MATCH_PROMPT, schema=RECEIPT_MATCH_SCHEMA)
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
         pages = _read_pages(path, Path(tmp) / "receipt.jpg", reader, cancel_check, region=region)
     result = _with_printed_facts(path, _merge_pages(pages), receipt_text, on_status or print)
-    if on_status and result.get("items_incomplete"):
-        on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(result.get('local_retry'))}")
     result["notes"] = _scan_notes(result)
     return result
 

@@ -315,6 +315,51 @@ class OnDeviceTests(unittest.TestCase):
             self.assertNotIn("purchased_items", fields)
             self.assertTrue(_merge_pages([result])["items_incomplete"])
 
+    def test_matching_rereads_bound_facts_and_keep_saved_items_even_after_retry(self):
+        scan_fields = local_qwen.RECEIPT_SCAN_SCHEMA["properties"]
+        self.assertEqual(scan_fields["purchased_items"]["maxItems"], 16)
+        self.assertEqual(scan_fields["purchase_facts"]["maxItems"], 4)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "receipt.png"
+            Image.new("RGB", (90, 180), "white").save(path)
+            for region, missing in (("header", {"receipt_date": ""}), ("payment", {"total_amount": 20})):
+                fresh = {"vendor": "River Books", "receipt_date": "2025-03-19",
+                         "total_amount": 23.50, "currency": "USD"}
+                items = [{"description": "Field guide"}]
+                saved = {**fresh, **missing, "purchased_items": items}
+                candidate = _Candidate(str(path), saved, receipt_match_evidence(LINE, saved))
+                messages, cache = [], {}
+                with (self.subTest(region=region),
+                      patch("local_qwen.local_qwen_installed", return_value=True),
+                      patch("local_qwen._read_image", side_effect=[local_qwen._IncompleteAnswer(), fresh]) as run):
+                    checked = _reread_candidate(
+                        candidate, LINE, Path(folder), None, cache, {str(path): "Total USD 23.50"},
+                        lambda: False, messages.append,
+                    )
+                    self.assertIn((str(path), region), cache)
+                    self.assertTrue(checked.can_link)
+                    self.assertEqual(checked.analysis["purchased_items"], items)
+                    self.assertFalse(any(m.startswith(local_qwen.LOCAL_WARNING_PREFIX) for m in messages))
+                    self.assertEqual(run.call_count, 2)
+                    for call in run.call_args_list:
+                        schema = call.kwargs["schema"]
+                        self.assertEqual(set(schema["required"]), set(scan_fields) - {"purchased_items"})
+                        self.assertEqual(schema["properties"]["purchase_facts"]["maxItems"], 1)
+                        self.assertNotIn("purchased_items", call.kwargs["prompt"])
+
+    def test_canceled_payment_reread_cannot_repair_a_match(self):
+        line = {**LINE, "merchant_name": "Cedar Lodge"}
+        saved = {"vendor": "Cedar Lodge", "receipt_date": "2025-03-19", "total_amount": 20, "currency": "USD"}
+        with tempfile.TemporaryDirectory() as folder, patch("local_receipts.local_reader") as reader:
+            path = Path(folder) / "folio.png"
+            Image.new("RGB", (90, 180), "white").save(path)
+            candidate = _Candidate(str(path), saved, receipt_match_evidence(line, saved))
+            reader.return_value.return_value = {**saved, "total_amount": 23.5, "purchase_facts": ["Canceled"]}
+            checked = _reread_candidate(candidate, line, Path(folder), None, {}, {str(path): "Total USD 23.50"},
+                                        lambda: False, lambda _: None)
+        self.assertTrue(checked.analysis["transaction_canceled"])
+        self.assertFalse(checked.can_link)
+
     def test_no_retry_on_cancellation_or_unrelated_requests(self):
         with patch("local_qwen.local_qwen_installed", return_value=True), patch(
             "local_qwen._read_image", side_effect=local_qwen._IncompleteAnswer()

@@ -358,3 +358,10 @@ class Assignment(unittest.TestCase):
                 self.assertLess(result["confidence"], 0.85)
                 for hidden in ("2026-03-19", "18.50", "latitude", "source_file"):
                     self.assertNotIn(hidden, api.call_args.kwargs["input"])
+            api.return_value.output_text = json.dumps({
+                "candidate_scores": {"r1": 95}, "decision": "match", "shared_brand": "River",
+            })
+            canceled = match_one_expense_line_to_receipts(
+                ai=CLOUD, line=line, analyses=[{**scan, "transaction_canceled": True}],
+            )
+            self.assertIsNone(canceled["best_receipt"])
