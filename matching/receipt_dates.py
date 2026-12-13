@@ -470,8 +470,10 @@ def _date_candidates(
     days = _calendar_candidates(value, declared=declared, region=region, locale=locale or heading_locale)
     if not days:
         days = _localized_written_date(value, (locale, heading_locale)) or days
-    if weekdays:
-        return {day for day in days or () if day.weekday() in weekdays}
+    # A description can end with a weekday abbreviation in another language.
+    # Only check that weekday if what precedes it was actually a date cell.
+    if weekdays and days is not None:
+        return {day for day in days if day.weekday() in weekdays}
     return days
 
 
@@ -502,6 +504,15 @@ def _readings(rows: list[str], headings: DateHeadings) -> list[tuple[int, str, s
                 continue
             if headings is not GENERIC and (cell := GENERIC.match(value)) and cell[1].startswith((":", "|")):
                 value = cell[1].lstrip(":| ")
+        # PDF columns can merge a timestamp and a separately labeled masked
+        # reference. Never discard an unmasked value or a second date.
+        if headings is PURCHASE and re.search(r":\s*[*•Xx]{3,}\d{0,4}$", value):
+            for separator in reversed(list(re.finditer(r"\s+", value[:160]))):
+                field = value[separator.end():]
+                if (re.fullmatch(r"[^\d:]{1,40}:\s*[*•Xx]{3,}\d{0,4}", field)
+                        and _date_candidates(value[:separator.start()], language=language) is not None):
+                    value = value[:separator.start()]
+                    break
         # Unreadable purchase fields block weaker fallbacks. A section heading
         # alone ("Trip details", "Date Description Amount") isn't a date.
         if headings is PURCHASE or (len(value) <= 160 and re.search(r"\d+\D+\d", value)):

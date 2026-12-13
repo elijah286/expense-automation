@@ -1,0 +1,17 @@
+{
+  "receipts": {
+    "confirmation": {
+      "text": "Your payment of GBP 42.50 to Pinecrest was received.\nPinecrest\nPayment date: 2025-02-17 7:41:03 AM             Credit Card #: ************8756\n450100 Equipment cleaning GBP 42.50",
+      "vendor": "Pinecrest", "date": "2025-02-17", "currency": "GBP", "total": 42.50
+    },
+    "statement": {
+      "text": "Supplier: Primrose House\nFeb 16, 2025 Charge Printing - POS #84520891 EUR 6.00\nFeb 17, 2025 Supplies EUR 20.50\nFeb 17, 2025 Card payment -EUR 26.50\nBalance EUR 0.00",
+      "vendor": "Primrose House", "date": "2025-02-17", "currency": "EUR", "total": 26.50
+    }
+  },
+  "lines": {
+    "masked-field": {"merchant": "Pinecrest", "date": "2025-02-17", "currency": "GBP", "amount": "42.50", "expect": "confirmation"},
+    "ledger": {"merchant": "Primrose House", "date": "2025-02-17", "currency": "EUR", "amount": "26.50", "expect": "statement"},
+    "line-item": {"merchant": "Primrose House", "date": "2025-02-16", "currency": "EUR", "amount": "6.00", "expect": null}
+  }
+}

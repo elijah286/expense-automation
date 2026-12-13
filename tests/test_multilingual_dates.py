@@ -124,6 +124,16 @@ class MultilingualDateTests(unittest.TestCase):
                 self.assertEqual(structured_receipt(text)["receipt_date"], "2025-11-14")
                 self.assertIsNone(structured_receipt(text + "\nFecha de pago: 15/11/2025"))
 
+    def test_timestamp_adjacent_to_another_labeled_column_keeps_date_checks(self):
+        def read(value):
+            return printed_purchase_date("Date de paiement: " + value, allow_timestamp=False)
+
+        self.assertEqual(read("14 novembre 2025 à 11h50 Référence: XXXX7654"), "2025-11-14")
+        self.assertFalse(read("03/04/2025 Reference: ****0077"))
+        self.assertFalse(read("2025-11-14 Thursday Reference: ****0077"))
+        self.assertFalse(read("2025-11-14 Payment date: 2025-11-15"))
+        self.assertFalse(read("2025-11-14 Reference: ****0077\nPayment date: 2025-11-15"))
+
     def test_structured_cells_use_printed_order_and_preserve_ambiguity(self):
         text = "Merchant: Printer\nInk EUR 18.00\nTotal EUR 18.00\nPagos\nVisa **3534 EUR 18.00\n03/04/2025"
         self.assertIsNone(structured_receipt(text))
