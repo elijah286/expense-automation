@@ -1300,6 +1300,96 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
         self.addCleanup(factory.stop)
         self.options = ["Corporate lodging", "Employee meals"]
 
+    def test_auto_match_and_rescan_generate_details_only_for_the_leading_suggestion(self):
+        atomic_write_json(self.service._settings_path(), {
+            "portal_expense_types": self.options, "generate_rich_descriptions": True,
+        })
+        save_expense_lines_cache(self.root, [LINE])
+        first = _available_receipt(self.root, "first.pdf", vendor="Cafe One",
+                                   purchased_items=[{"description": "Two coffees"}], receipt_date=LINE["transaction_date"])
+        second = _available_receipt(self.root, "second.pdf", vendor="Cafe Two", purchase_facts=["One sandwich"])
+        save_analyses_snapshot(self.root, [second, first])
+        reply = {"expense_type": "Employee meals", "description": "Two coffees at Cafe One"}
+        self.responses.create.return_value.output_text = json.dumps(reply)
+        scores = {first["source_file"]: 90, second["source_file"]: 40}
+        decision = {"best_receipt": None, "decision": "review", "reason": "Check seller",
+                    "review_receipts": list(scores), "review_receipt_scores": scores}
+        cloud = ReceiptAIConfig("test-model", "test-key", generate_rich_descriptions=True)
+        local = ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local", generate_rich_descriptions=True)
+        with patch("receipt_matching.match_one_expense_line_to_receipts", return_value=decision), patch(
+            "local_receipts.read_receipt_details_locally", return_value=[reply],
+        ) as read:
+            for ai in (cloud, local):
+                for targeted in (False, True):
+                    with self.subTest(mode=ai.mode, targeted=targeted):
+                        if targeted:
+                            self.service.rescan_lines_for_match(["line-1"], ai=ai)
+                        else:
+                            self.service.run_full_matching_pipeline(ai=ai)
+                        item, = self.service.get_match_review_queue()
+                        self.assertEqual(item.display_receipt.source_file, first["source_file"])
+                        self.assertEqual(item.transaction.expense_type, "Employee meals")
+                        self.assertEqual(item.transaction.rich_description, reply["description"])
+                        self.assertIsNone(item.receipt)
+                        self.assertEqual(item.transaction.match_status, "unmatched")
+                        self.assertEqual(self.service.approve_matches(["line-1"]), 0)
+                        self.assertEqual(self.service.approve_all_high_confidence(), 0)
+                        saved = load_receipt_line_matches(self.root)["line-1"]
+                        self.assertNotIn("suggested_expense_type", saved)
+                        self.assertNotIn("rich_description", saved)
+                        self.assertFalse(load_approved_matches(self.root))
+            self.assertEqual(read.call_count, 2)
+            self.assertIsNone(read.call_args.args[0])
+            self.assertIn("Two coffees", read.call_args.args[2])
+            self.assertNotIn("One sandwich", read.call_args.args[2])
+            self.assertEqual(self.responses.create.call_count, 2)
+            request = self.responses.create.call_args.kwargs
+            self.assertNotIn(str(self.root), request["input"])
+            self.assertIn("Two coffees", request["input"])
+            self.assertNotIn("One sandwich", request["input"])
+
+    def test_sparse_preview_reopens_the_original_locally_and_respects_description_opt_out(self):
+        receipt = _available_receipt(self.root, "sparse.jpg", purchase_facts=["Coffee shop"])
+        with patch("local_receipts.read_receipt_details_locally", return_value=[{"expense_type": "Employee meals"}]) as read:
+            details = suggest_receipt_details(
+                LINE, receipt, self.options, LOCAL_AI, self.root, provisional=True,
+                cancel_check=lambda: False, on_warning=self.fail,
+            )
+        self.assertEqual(read.call_args.args[0], Path(receipt["source_file"]))
+        self.assertNotIn("description", read.call_args.args[3]["properties"])
+        self.assertEqual(details, {"suggested_expense_type": "Employee meals"})
+
+    def test_preview_details_follow_the_receipt_and_respect_settings_and_manual_choice(self):
+        save_expense_lines_cache(self.root, [LINE])
+        docs = [_available_receipt(self.root, name) for name in ("a.pdf", "b.pdf")]
+        save_analyses_snapshot(self.root, docs)
+        first, second = [s["source_file"] for s in docs]
+        preview = {"source_file": first, "suggested_expense_type": "Employee meals", "rich_description": "Two coffees"}
+        row = {"decision": "review", "reason": "Check seller", "review_receipts": [first, second],
+               "suggestion_scores": {first: 100, second: 72}, "suggestion_details": preview}
+        save_receipt_line_matches(self.root, {"line-1": row})
+        atomic_write_json(self.service._settings_path(), {"portal_expense_types": ["Different category"]})
+        item, = self.service.get_match_review_queue()
+        self.assertEqual((item.transaction.expense_type, item.transaction.rich_description), ("", ""))
+        self.assertEqual(item.display_status, "high")
+        self.assertEqual(self.service.approve_all_high_confidence(), 0)
+        atomic_write_json(self.service._settings_path(), {
+            "portal_expense_types": self.options, "generate_rich_descriptions": True,
+        })
+        save_receipt_line_matches(self.root, {"line-1": {**row, "review_receipts": [second, first]}})
+        item, = self.service.get_match_review_queue()
+        self.assertEqual((item.transaction.expense_type, item.transaction.rich_description), ("", ""))
+        self.assertEqual(item.suggestion_score, 72)
+        self.service.set_manual_match("line-1", second)
+        chosen = load_receipt_line_matches(self.root)["line-1"]
+        self.assertNotIn("rich_description", chosen)
+        self.assertNotIn("suggested_expense_type", chosen)
+        save_receipt_line_matches(self.root, {"line-1": row})
+        self.service.set_manual_match("line-1", first)
+        chosen = load_receipt_line_matches(self.root)["line-1"]
+        self.assertEqual(chosen["rich_description"], "Two coffees")
+        self.assertEqual(chosen["suggested_expense_type"], "Employee meals")
+
     def test_description_uses_printed_venue_without_camera_metadata(self):
         receipt = {
             **RECEIPT,

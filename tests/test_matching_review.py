@@ -206,18 +206,24 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         def labels():
             return [el.text for el in self.client.elements.values() if isinstance(el, ui.label)]
 
-        self.assertIn("Suggested 58/100", labels())
+        def badges():
+            return " ".join(e.content for e in self.client.elements.values() if isinstance(e, ui.html))
+
+        self.assertIn('badge-low">58% Low', badges())
+        self.assertIn("Suggested receipt · Not linked", labels())
         self.assertIn("close total", labels())
         self.assertNotIn("No receipt matched", labels())
-        self.assertNotIn("100%", labels())
+        self.assertNotIn("100%", badges())
         suggestion["suggestion_scores"][path] = 73
         save_receipt_line_matches(self.data_dir, {"one": suggestion})
         self.poll()
         await asyncio.sleep(0)
-        self.assertIn("73/100", labels())
+        self.assertIn('badge-medium">73% Medium', badges())
+        self.assertNotIn("58% Low", badges())
         self.click(self.button("Choose receipt"))
         await asyncio.sleep(0)
-        self.assertGreaterEqual(labels().count("Suggested 73/100"), 2)
+        self.assertGreaterEqual(badges().count("73% Medium"), 4)
+        self.assertFalse(any("/100" in label for label in labels()))
         self.assertIsNone(load_receipt_line_matches(self.data_dir)["one"]["best_receipt"])
         self.assertEqual(self.service.approve_all_high_confidence(), 0)
 

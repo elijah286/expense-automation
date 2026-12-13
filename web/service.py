@@ -88,6 +88,23 @@ def _line_expense_type(match: dict, options: list[str]) -> str:
     return suggested if eligible and isinstance(suggested, str) and suggested in options else ""
 
 
+def _suggestion_details(match: dict, options: list[str], rich: bool) -> dict[str, str]:
+    """Validate provisional fields separately from details eligible for submission."""
+    details = match.get("suggestion_details")
+    if not isinstance(details, dict) or match.get("best_receipt") or _receipt_missing_marked(match.get("reason")):
+        return {}
+    path = details.get("source_file")
+    paths = match.get("review_receipts")
+    if not isinstance(path, str) or not path or not isinstance(paths, list) or path not in paths:
+        return {}
+    result = {"source_file": path}
+    if (category := details.get("suggested_expense_type")) in options:
+        result["suggested_expense_type"] = category
+    if rich and (description := valid_rich_description(details.get("rich_description"))):
+        result["rich_description"] = description
+    return result
+
+
 def _approved_receipt_match(match: dict, approval: dict) -> dict:
     source = approval.get("source_file")
     if _receipt_missing_marked(match.get("reason")) or (source and source == match.get("best_receipt")):
@@ -151,6 +168,7 @@ class TransactionRow:
     review_receipt_scores: dict[str, int] = field(default_factory=dict)
     suggestion_scores: dict[str, int] = field(default_factory=dict)
     suggestion_reasons: dict[str, str] = field(default_factory=dict)
+    suggestion_details: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -210,6 +228,22 @@ class MatchReviewItem:
     alternatives: list[ReceiptDoc] = field(default_factory=list)
 
     @property
+    def display_receipt(self) -> ReceiptDoc | None:
+        """A preview can be shown without granting a link or approval."""
+        return self.receipt or (self.alternatives[0] if self.alternatives else None)
+
+    @property
+    def suggestion_score(self) -> int | None:
+        if self.receipt or not self.alternatives:
+            return None
+        return self.transaction.suggestion_scores.get(self.alternatives[0].source_file)
+
+    @property
+    def display_status(self) -> str:
+        score = self.suggestion_score
+        return confidence_level(score / 100) if score is not None else self.transaction.match_status
+
+    @property
     def review_score(self) -> int | None:
         scores = self.transaction.review_receipt_scores
         return max((scores[doc.source_file] for doc in self.alternatives if doc.source_file in scores), default=None)
@@ -259,7 +293,7 @@ def _valid_manual_day(day: str) -> bool:
         return False
 
 
-def _confidence_level(c: float) -> str:
+def confidence_level(c: float) -> str:
     if c >= 0.85:
         return "high"
     if c >= 0.60:
@@ -414,7 +448,7 @@ def _record_receipt_review(
     current = matches.get(line_id, {})
     if _receipt_file_exists(current.get("best_receipt")) or current.get("reason") == "Rejected by user.":
         return
-    for key in ("review_receipt_scores", "suggestion_scores", "suggestion_reasons"):
+    for key in ("review_receipt_scores", "suggestion_scores", "suggestion_reasons", "suggestion_details"):
         current.pop(key, None)
     paths = row.get("review_receipts")
     if paths:
@@ -512,6 +546,9 @@ def _exclude_receipt_paths(
             continue
         changed = True
         match.pop("receipt_assessment", None)
+        details = match.get("suggestion_details")
+        if isinstance(details, dict) and details.get("source_file") not in active_paths:
+            match.pop("suggestion_details")
         for key in ("review_receipt_scores", "suggestion_scores", "suggestion_reasons"):
             scores = match.pop(key, None)
             if active_paths and isinstance(scores, dict):
@@ -631,7 +668,7 @@ class ExpenseService:
                 or m.get("decision") in ("review", "no_match")
                 or reason == "Rejected by user." or _receipt_missing_marked(reason)
             )
-            status = _confidence_level(conf) if has_file else ("unmatched" if checked else "not_scanned")
+            status = confidence_level(conf) if has_file else ("unmatched" if checked else "not_scanned")
 
             merchant = str(line.get("merchant_name", "")).strip()
             etype = _line_expense_type(m, options)
@@ -673,6 +710,7 @@ class ExpenseService:
                 if isinstance(suggestions, dict) and not best else {},
                 suggestion_reasons={p: s for p in candidates if isinstance(s := hints.get(p), str)}
                 if isinstance(hints, dict) and not best else {},
+                suggestion_details=_suggestion_details(m, options, rich),
             ))
         return rows
 
@@ -953,7 +991,11 @@ class ExpenseService:
             alternatives = [
                 receipts_by_path[path] for path in t.review_receipts
                 if path in receipts_by_path and receipts_by_path[path].scannable
-            ] if receipt is None else []
+            ] if not (receipt or t.receipt_missing or t.receipt_unavailable) else []
+            # Only the review view uses provisional details, and only for the original on display.
+            if alternatives and alternatives[0].source_file == t.suggestion_details.get("source_file"):
+                t.expense_type = t.suggestion_details.get("suggested_expense_type", "")
+                t.rich_description = t.suggestion_details.get("rich_description", "")
             items.append(MatchReviewItem(transaction=t, receipt=receipt, alternatives=alternatives))
 
         order = {"not_scanned": 0, "unmatched": 1, "low": 2, "medium": 3, "high": 4}
@@ -1097,10 +1139,18 @@ class ExpenseService:
                     raise ValueError("That card payment is already linked to another transaction.")
                 if payment:
                     reference = {"receipt_payment": payment}
+            settings = self._load_settings_raw()
+            details = _suggestion_details(
+                matches.get(line_id, {}), _clean_expense_type_options(settings.get("portal_expense_types")),
+                settings.get("generate_rich_descriptions") is True,
+            )
+            if details.pop("source_file", None) != receipt_path:
+                details = {}
             matches[line_id] = {
                 "best_receipt": receipt_path,
                 "confidence": 0.99,
                 "reason": "Manually matched by user.",
+                **details,
                 **reference,
             }
             save_receipt_line_matches(self.app_dir, matches)
@@ -1760,36 +1810,45 @@ class ExpenseService:
         from web.activity_log import activity_log
 
         options = self.get_portal_expense_types()
+        by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
         pending = []
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             path = str(match.get("best_receipt") or "")
-            if not _receipt_file_exists(path) and not _receipt_missing_marked(match.get("reason")):
+            preview = None
+            if not path and not _receipt_missing_marked(match.get("reason")):
+                paths = match.get("review_receipts")
+                if not isinstance(paths, list):
+                    continue
+                path = next((p for p in paths if isinstance(p, str) and p in by_source and _receipt_file_exists(p)), "")
+                if not path:
+                    continue
+                preview = _suggestion_details(match, options, ai.generate_rich_descriptions)
+                if preview.get("source_file") != path:
+                    preview = {"source_file": path}
+            elif path and not _receipt_file_exists(path):
                 continue
-            needs_type = not _line_expense_type(match, options)
-            needs_description = ai.generate_rich_descriptions and path and not valid_rich_description(
-                match.get("rich_description"),
+            details = preview if preview is not None else match
+            needs_type = bool(options) and details.get("suggested_expense_type") not in options
+            needs_description = ai.generate_rich_descriptions and bool(path) and not valid_rich_description(
+                details.get("rich_description"),
             )
             if needs_type or needs_description:
-                pending.append((line, match, path))
+                pending.append((line, match, path, preview))
         if not pending:
             return
         if not options:
             activity_log.emit("warning", "Add your Oracle expense types in Settings to suggest categories.")
-            if not ai.generate_rich_descriptions:
-                return
         if ai.mode == "openai" and not ai.api_key:
             activity_log.emit("warning", ai.missing_key_message)
             return
 
-        by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
-        updates: dict[str, tuple[dict, dict[str, str]]] = {}
+        updates: dict[str, tuple[dict, dict[str, Any]]] = {}
         resource_failure = ""
-        for i, (line, match, path) in enumerate(pending, start=1):
+        for i, (line, match, path, preview) in enumerate(pending, start=1):
             if activity_log.is_cancel_requested():
                 break
-            if not path and not options:
-                continue
+            details = preview if preview is not None else match
             receipt = by_source.get(path, {"source_file": path}) if path else None
             activity_log.set_progress((i - 1) / len(pending), f"Generating expense details {i}/{len(pending)}")
             lid = str(line["line_id"]).strip()
@@ -1797,17 +1856,19 @@ class ExpenseService:
             try:
                 suggestion = suggest_receipt_details(
                     line, receipt, options, ai, self.app_dir,
+                    provisional=preview is not None,
                     cancel_check=activity_log.is_cancel_requested,
                     on_warning=lambda message: activity_log.emit("warning", message),
                 )
-                if _line_expense_type(match, options):
+                if details.get("suggested_expense_type") in options:
                     suggestion.pop("suggested_expense_type", None)
                 elif options and "suggested_expense_type" not in suggestion:
                     activity_log.emit("warning", "The model could not identify an expense type from the available details.")
-                if valid_rich_description(match.get("rich_description")):
+                if valid_rich_description(details.get("rich_description")):
                     suggestion.pop("rich_description", None)
                 if suggestion:
-                    updates[lid] = (match, suggestion)
+                    update = {"suggestion_details": {**preview, **suggestion}} if preview is not None else suggestion
+                    updates[lid] = (match, update)
             except LocalScanCancelled:
                 break
             except OpenAIError:

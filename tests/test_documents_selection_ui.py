@@ -135,11 +135,16 @@ if sys.argv[10] == "translated":
     )
 save_analyses_snapshot(root, analyses)
 if sys.argv[6] == "suggested":
+    atomic_write_json(module.svc._settings_path(), {
+        "generate_rich_descriptions": True, "portal_expense_types": ["Meals"],
+    })
     paths = [a["source_file"] for a in analyses]
     save_expense_lines_cache(root, [{"line_id": "suggested", "merchant_name": "Cafe card charge"}])
     save_receipt_line_matches(root, {"suggested": {
         "decision": "review", "review_receipts": paths,
-        "suggestion_scores": {path: 80 - i for i, path in enumerate(paths)},
+        "suggestion_scores": {path: 82 - i for i, path in enumerate(paths)},
+        "suggestion_details": {"source_file": paths[0], "suggested_expense_type": "Meals",
+                               "rich_description": "Two cappuccinos at the airport"},
     }})
 if sys.argv[6] == "linked":
     module.svc.save_settings(generate_rich_descriptions=True)
@@ -770,6 +775,27 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             previews.nth(1).get_by_role("button", name="Open full receipt viewer").click()
             expect(page.get_by_role("dialog")).to_be_visible()
             expect(page.get_by_role("dialog").get_by_text("Cafe 001", exact=True)).to_be_visible()
+
+    def test_suggestion_uses_matched_row_layout_and_shows_provisional_details(self):
+        with self._documents_page(count=2, include_suggestions=True) as page:
+            page.goto("/matching")
+            row = page.locator(".match-grid").filter(has_text="Cafe card charge")
+            expect(row.locator(".confidence-badge.badge-medium")).to_have_text("82% Medium")
+            expect(row.locator(".status-dot-medium")).to_be_visible()
+            expect(row.locator("[data-ea-column=type]")).to_have_text("Meals")
+            expect(row.locator("[data-ea-column=description]")).to_have_text("Two cappuccinos at the airport")
+            cell = row.locator(".match-receipt-cell")
+            expect(cell.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+            expect(cell.locator(".receipt-thumbnail img")).to_have_attribute("src", re.compile(r"receipt-000.png.*thumbnail=true"))
+            expect(cell).to_contain_text("Cafe 000")
+            expect(row).not_to_contain_text("/100")
+            page.get_by_placeholder("Search matches…").fill("cappuccinos")
+            row.get_by_text("Cafe card charge").click()
+            rail = page.locator(".detail-side-drawer")
+            expect(rail.get_by_text("Suggested receipt · Not linked", exact=True)).to_be_visible()
+            expect(rail.get_by_text("Expense type: Meals", exact=True)).to_be_visible()
+            expect(rail.get_by_text("Two cappuccinos at the airport", exact=True)).to_be_visible()
+            expect(rail.get_by_role("button", name="Accept", exact=True)).to_have_count(0)
 
     def test_matching_uses_a_header_toolbar_and_keeps_the_rail_for_previews(self):
         with self._documents_page(count=3, include_linked=True) as page:

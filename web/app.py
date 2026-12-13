@@ -71,6 +71,7 @@ from web.service import (
     ReceiptDoc,
     ReportReadiness,
     TransactionRow,
+    confidence_level,
     purchase_date_review_message,
 )
 from web.activity_log import LogEntry, ReceiptScanState, activity_log
@@ -2299,7 +2300,7 @@ def _badge_html(status: str, confidence: float = 0.0, *, label: str | None = Non
     if label is None:
         label = status.capitalize()
         if status != "unmatched" and confidence:
-            label = f"{int(confidence * 100)}% {label}"
+            label = f"{round(confidence * 100)}% {label}"
     return f'<span class="confidence-badge {cls}">{label}</span>'
 
 
@@ -2311,6 +2312,16 @@ def _matching_badge_html(txn: TransactionRow) -> str:
     if txn.match_status == "not_scanned":
         return _badge_html("unmatched", label="Not scanned")
     return _badge_html(txn.match_status, txn.match_confidence)
+
+
+def _suggestion_badge_html(score: int) -> str:
+    level = confidence_level(score / 100)
+    return _badge_html(level, label=f"{score}% {level.capitalize()}")
+
+
+def _review_badge_html(item: MatchReviewItem) -> str:
+    score = item.suggestion_score
+    return _suggestion_badge_html(score) if score is not None else _matching_badge_html(item.transaction)
 
 
 def _receipt_progress_icon(label: str, icon: str, *, active: bool = False, css: str = "") -> str:
@@ -6506,9 +6517,9 @@ def page_matching(request: Request):
 
         # --- Summary strip ---
         n_review = sum(1 for q in queue if q.transaction.match_status in ("unmatched", "low", "medium"))
-        n_high = sum(1 for q in queue if q.transaction.match_status == "high")
+        n_high = sum(1 for q in queue if q.display_status == "high")
         n_approved = sum(1 for q in queue if q.transaction.approved)
-        n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
+        n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
         n_missing = sum(1 for q in queue if _needs_receipt_link(q))
         approval_updates: dict[str, list[Callable[[bool], None]]] = {}
 
@@ -6523,9 +6534,9 @@ def page_matching(request: Request):
                 queue = fresh
             total = len(queue)
             n_review = sum(1 for q in queue if q.transaction.match_status in ("unmatched", "low", "medium"))
-            n_high = sum(1 for q in queue if q.transaction.match_status == "high")
+            n_high = sum(1 for q in queue if q.display_status == "high")
             n_approved = sum(1 for q in queue if q.transaction.approved)
-            n_unmatched = sum(1 for q in queue if q.transaction.match_status == "unmatched")
+            n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
             n_missing = sum(1 for q in queue if _needs_receipt_link(q))
 
         def _match_queue_sig() -> tuple:
@@ -6546,6 +6557,7 @@ def page_matching(request: Request):
                     ) if q.receipt else None,
                     tuple(
                         (receipt.source_file, receipt.display_vendor, receipt.display_total, receipt.date,
+                         receipt.analyzed, receipt.rotation, receipt.filename, receipt.vendor,
                          q.transaction.suggestion_scores.get(receipt.source_file),
                          q.transaction.suggestion_reasons.get(receipt.source_file)) for receipt in q.alternatives
                     ),
@@ -6624,23 +6636,24 @@ def page_matching(request: Request):
             elif f == "not_scanned":
                 result = [q for q in queue if q.transaction.match_status == "not_scanned"]
             elif f == "high":
-                result = [q for q in queue if q.transaction.match_status == "high"]
+                result = [q for q in queue if q.display_status == "high"]
             elif f == "approved":
                 result = [q for q in queue if q.transaction.approved]
             elif f == "missing":
                 result = [q for q in queue if _needs_receipt_link(q)]
             elif f == "unmatched":
-                result = [q for q in queue if q.transaction.match_status == "unmatched"]
+                result = [q for q in queue if q.display_status == "unmatched"]
             else:
                 result = list(queue)
             _q = state.get("search", "").strip().lower()
             if _q:
                 def _item_matches(item: MatchReviewItem) -> bool:
                     t = item.transaction
-                    r = item.receipt
+                    r = item.display_receipt
                     haystack = " ".join([
                         t.merchant, t.date, str(t.amount),
-                        t.expense_type or "", t.rich_description, t.match_status.replace("_", " "),
+                        t.expense_type or "", t.rich_description, item.display_status.replace("_", " "),
+                        "suggested" if item.alternatives else "",
                         " ".join((r.vendor, r.vendor_english, r.filename)) if r else "",
                     ]).lower()
                     return _q in haystack
@@ -6652,12 +6665,12 @@ def page_matching(request: Request):
                     "date": lambda q: _parse_date_sort_key(q.transaction.date),
                     "amount": lambda q: _safe_amount_float(q.transaction.amount),
                     "match": lambda q: (
-                        q.transaction.match_confidence or max(q.transaction.suggestion_scores.values(), default=0) / 100,
-                        q.transaction.match_status,
+                        (q.suggestion_score / 100 if q.suggestion_score is not None else q.transaction.match_confidence),
+                        q.display_status,
                     ),
                     "type": lambda q: (q.transaction.expense_type or "").lower(),
                     "description": lambda q: q.transaction.rich_description.lower(),
-                    "receipt": lambda q: ((q.receipt.display_vendor or q.receipt.filename) if q.receipt else "").lower(),
+                    "receipt": lambda q: (r.display_vendor or r.filename).lower() if (r := q.display_receipt) else "",
                 }
                 fn = key_funcs.get(col)
                 if fn:
@@ -6960,7 +6973,7 @@ def page_matching(request: Request):
                         "high": "var(--color-high)", "medium": "var(--color-medium)",
                         "low": "var(--color-low)", "unmatched": "var(--color-unmatched)",
                     }
-                    left_accent = f"box-shadow:inset 3px 0 0 {status_colors.get(t.match_status, 'var(--border-default)')};"
+                    left_accent = f"box-shadow:inset 3px 0 0 {status_colors.get(item.display_status, 'var(--border-default)')};"
                     bg = "background:var(--bg-row-selected);" if is_active else ""
                     row_el = ui.element("div").classes("match-grid").style(
                         "padding-block:8px;border-bottom:1px solid var(--border-subtle);"
@@ -6992,7 +7005,7 @@ def page_matching(request: Request):
                         ui.html(
                             _row_activity_html(
                                 t.line_id, "Evaluating match",
-                                f'<span class="status-dot status-dot-{t.match_status}"></span>',
+                                f'<span class="status-dot status-dot-{item.display_status}"></span>',
                                 waits_for_receipts=not (t.approved or t.receipt_missing),
                             )
                         )
@@ -7013,7 +7026,9 @@ def page_matching(request: Request):
                             if t.currency and t.currency != "USD":
                                 ui.label(t.currency).classes("text-xs text-slate-400")
 
-                        ui.html(_matching_badge_html(t)).props("data-ea-column=match")
+                        badge = ui.html(_review_badge_html(item)).props("data-ea-column=match")
+                        if item.alternatives:
+                            badge.tooltip("Suggested receipt. Use Choose receipt to link it.")
 
                         with ui.element("div").props("data-ea-column=type").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
@@ -7032,25 +7047,15 @@ def page_matching(request: Request):
                             description.tooltip(t.rich_description)
 
                         with ui.element("div").classes("match-receipt-cell").props("data-ea-column=receipt"):
-                            if item.receipt:
-                                _receipt_thumbnail(item.receipt)
-                                ui.html(_receipt_scan_status_html(item.receipt.analyzed, path=item.receipt.source_file))
+                            if doc := item.display_receipt:
+                                _receipt_thumbnail(doc)
+                                ui.html(_receipt_scan_status_html(doc.analyzed, path=doc.source_file))
                                 with ui.row().classes("items-center flex-nowrap gap-1 min-w-0 text-xs text-slate-500"):
-                                    approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
-                                    approved_icon.set_visibility(t.approved)
-                                    approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
-                                    _scanned_text(
-                                        item.receipt.vendor or item.receipt.filename, item.receipt.vendor_english, "truncate",
-                                    )
-                            elif item.alternatives and not t.receipt_missing:
-                                suggestion = item.alternatives[0]
-                                score = t.suggestion_scores.get(suggestion.source_file)
-                                caption = f"Suggested {score}/100" if score is not None else "Suggested"
-                                with ui.column().classes("min-w-0 gap-0"):
-                                    ui.label(caption).classes("text-xs font-semibold text-blue-600")
-                                    ui.label(suggestion.display_vendor or suggestion.filename).classes(
-                                        "max-w-full truncate text-xs"
-                                    )
+                                    if item.receipt:
+                                        approved_icon = ui.icon("verified", color="positive").tooltip("Accepted")
+                                        approved_icon.set_visibility(t.approved)
+                                        approval_updates.setdefault(t.line_id, []).append(approved_icon.set_visibility)
+                                    _scanned_text(doc.vendor or doc.filename, doc.vendor_english, "truncate")
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
 
@@ -7079,7 +7084,7 @@ def page_matching(request: Request):
             t = item.transaction
             status_color = {
                 "high": "#16a34a", "medium": "#d97706", "low": "#dc2626", "unmatched": "#6b7280"
-            }.get(t.match_status, "#6b7280")
+            }.get(item.display_status, "#6b7280")
 
             with ui.element("div").classes("detail-panel"):
                 ui.element("div").style(f"height:4px;background:{status_color};width:100%")
@@ -7095,8 +7100,10 @@ def page_matching(request: Request):
                             ui.label(f"({t.currency} {t.amount})").classes("text-sm text-slate-500")
                         ui.label(t.date).classes("text-sm text-slate-500")
                     with ui.row().classes("items-center gap-2 mt-3"):
-                        ui.html(_matching_badge_html(t))
-                        approval_status = ui.label().classes("text-xs font-semibold").props(
+                        ui.html(_review_badge_html(item))
+                        approval_status = ui.label("Suggested receipt · Not linked" if item.alternatives else "").classes(
+                            "text-xs font-semibold text-slate-500"
+                        ).props(
                             'role=status aria-live=polite'
                         )
                     if t.rich_description:
@@ -7106,7 +7113,7 @@ def page_matching(request: Request):
                 with ui.element("div").classes("detail-panel-body"):
                     if t.expense_type:
                         ui.label(f"Expense type: {t.expense_type}").classes("text-sm font-semibold text-slate-700 mb-3")
-                    elif item.receipt or "receipt missing" in t.match_reason.lower():
+                    elif item.display_receipt or t.receipt_missing:
                         if svc.get_portal_expense_types():
                             ui.label("No expense type yet. Rescan to retry with the available details.").classes(
                                 "text-xs text-amber-700 mb-3"
@@ -7155,7 +7162,8 @@ def page_matching(request: Request):
                                     with ui.row().classes("items-center w-full gap-2"):
                                         score = t.suggestion_scores.get(suggested.source_file)
                                         if score is not None:
-                                            ui.label(f"{score}/100").classes("text-sm font-semibold text-blue-600")
+                                            ui.html(_suggestion_badge_html(score))
+                                        ui.html(_receipt_scan_status_html(suggested.analyzed, path=suggested.source_file))
                                     _scanned_text(suggested.vendor or suggested.filename, suggested.vendor_english,
                                                   "text-sm font-semibold")
                                     ui.label(" · ".join(filter(None, (suggested.display_total, suggested.date)))).classes(
@@ -7354,9 +7362,10 @@ def _open_manual_pick_dialog(
                     ):
                         if r.source_file in suggested_paths:
                             score = (scores or {}).get(r.source_file)
-                            ui.label(f"Suggested {score}/100" if score is not None else "Suggested").classes(
-                                "text-sm font-semibold text-blue-600"
-                            )
+                            with ui.row().classes("items-center gap-2"):
+                                if score is not None:
+                                    ui.html(_suggestion_badge_html(score))
+                                ui.label("Suggested").classes("text-sm font-semibold text-blue-600")
                             if hint := (reasons or {}).get(r.source_file):
                                 ui.label(hint).classes("text-xs text-slate-500")
                         if r.is_image and Path(r.source_file).is_file():
