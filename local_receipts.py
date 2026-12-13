@@ -31,6 +31,7 @@ from matching.receipt_dates import (
     seller_header_rows, shows_cancellation,
 )
 from matching.receipt_details import purchase_facts
+from matching.seat_receipts import southwest_seat_receipt
 from matching.receipt_place import (
     compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
 )
@@ -1013,6 +1014,25 @@ def reread_receipt_for_matching(
     return result
 
 
+def _read_structured_pdf(path: Path, cancelled: Callable[[], bool]) -> dict | None:
+    """Try complete native payment tables before rasterizing a PDF for the model."""
+    if path.suffix.lower() != ".pdf" or path.stat().st_size > _MAX_FILE_BYTES:
+        return None
+    pages = []
+    # The author's content order keeps the cost and payment columns separate.
+    # Spatial sorting interleaves them, putting the wrong price beside each label.
+    try:
+        for text in _on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=False))):
+            if cancelled():
+                raise LocalScanCancelled()
+            if not text.strip() or len(text) > 64_000:
+                return None
+            pages.append(text)
+    except (RuntimeError, ValueError):
+        return None  # Fall back to the usual rendering and scan diagnostics.
+    return southwest_seat_receipt("\n".join(pages))
+
+
 def analyze_receipts_locally(
     receipt_paths: list[str],
     app_dir: Path,
@@ -1024,7 +1044,7 @@ def analyze_receipts_locally(
 ) -> list[dict]:
     if not receipt_paths or cancel_check():
         return []
-    reader = local_reader(app_dir)
+    reader = None
     results: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="expense-local-receipt-") as tmp:
         picture = Path(tmp) / "receipt.jpg"
@@ -1034,9 +1054,15 @@ def analyze_receipts_locally(
             if on_start:
                 on_start(source)
             path = Path(source)
-            on_status(f"Scanning on this device with Qwen: {path.name}")
             try:
-                pages = _read_pages(path, picture, reader, cancel_check)
+                parsed = _read_structured_pdf(path, cancel_check)
+                if parsed is None:
+                    on_status(f"Scanning on this device with Qwen: {path.name}")
+                    if reader is None:
+                        reader = local_reader(app_dir)
+                    pages = _read_pages(path, picture, reader, cancel_check)
+                else:
+                    on_status(f"Read the payment table directly from {path.name}.")
             except LocalScanCancelled:
                 break
             except (OSError, RuntimeError, ValueError, MemoryError) as exc:
@@ -1052,18 +1078,25 @@ def analyze_receipts_locally(
                 continue
             if cancel_check():
                 break
-            try:
-                parsed = verify_scanned_receipt(
-                    path, _merge_pages(pages), on_status,
-                    date_reader=lambda views, prompt: _local_dates(views, prompt, app_dir, cancel_check),
+            if parsed is None:
+                try:
+                    parsed = verify_scanned_receipt(
+                        path, _merge_pages(pages), on_status,
+                        date_reader=lambda views, prompt: _local_dates(views, prompt, app_dir, cancel_check),
+                    )
+                except LocalScanCancelled:
+                    break
+                parsed.update(analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))
+            else:
+                parsed.update(
+                    analysis_model="PDF text",
+                    notes="Read from the PDF payment table. USD inferred from the seller address.",
                 )
-            except LocalScanCancelled:
-                break
             if parsed.get("items_incomplete"):
                 on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(parsed.get('local_retry'))}")
             if cancel_check():
                 break
-            parsed.update(source_file=source, analysis_source="local", analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))
+            parsed.update(source_file=source, analysis_source="local")
             results.append(parsed)
             if on_each:
                 on_each(parsed)

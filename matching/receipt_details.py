@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from matching.location import merchant_place
+from matching.money import parse_amount
 from receipt_ai import ReceiptAIConfig, json_object_schema, purchased_items, structured_json_format
 
 MAX_DESCRIPTION_LENGTH = 299
@@ -102,6 +103,26 @@ def suggest_receipt_details(
     facts = purchase_facts(details.get("purchase_facts"))
     place = merchant_place(details.get("merchant_location"))
     goods = purchased_items(details.get("purchased_items"))[:20]
+    if details.get("receipt_kind") == "airline_seats" and goods:
+        # The native payment table already identifies the service and each seat.
+        # For individual postings, describe only a uniquely corresponding item.
+        category = next((o for o in options if o.casefold() == "airfare"), None)
+        if category or not options:
+            result = {"suggested_expense_type": category} if category else {}
+            if ai.generate_rich_descriptions:
+                amount = parse_amount(line.get("amount"), details.get("currency", ""))
+                if amount != details.get("total_amount"):
+                    goods = [item for item in goods if item.get("line_total") == amount]
+                    if len(goods) != 1:
+                        goods = []
+                seats = ", ".join(
+                    f"{item.get('quantity', 1)} {item['description'].lower()}" for item in goods
+                )
+                description = f"{details.get('vendor') or 'Airline'} seat selection"
+                if seats:
+                    description = valid_rich_description(f"{description} ({seats})") or description
+                result["rich_description"] = description
+            return result
     items = details.get("line_items")
     components = [
         {key: str(item[key])[:200] for key in ("description", "amount", "currency") if item.get(key) is not None}
@@ -111,7 +132,7 @@ def suggest_receipt_details(
     source = details.get("source_file")
     # Itemized scans already combine all pages of a folio. When items are
     # missing, local matching can still read the original for purchase clues.
-    use_scan = provisional and bool(goods)
+    use_scan = bool(goods) and (provisional or details.get("analysis_model") == "PDF text")
     if ai.mode == "local" and not use_scan and isinstance(source, str) and source:
         candidate = Path(source)
         if candidate.is_file():

@@ -54,6 +54,13 @@ usage or savings metrics anywhere.
 
 ## Expense types and descriptions
 
+For searchable Southwest seat receipts, local scanning reads the printed payment
+table directly when both the seat prices and payments add up to the total.
+Matching can use a single posted total for payments made on the same card
+on the same day. Separate postings take precedence if present. A dollar sign
+with a US seller address is labeled as inferred USD. Other layouts still use
+the selected scanner.
+
 During **Matching**, the selected model chooses an Oracle expense type for each
 matched card charge using its transaction and receipt details. A hotel stay and
 a restaurant meal at the same hotel can get different types. For charges

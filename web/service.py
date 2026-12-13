@@ -510,7 +510,7 @@ def _scan_identity(receipt: dict) -> str:
         "card_charge_conflict", "currency_conflict", "total_amount_conflict", "incomplete_pages", "vendor_from_header",
     )
     # Preserve existing rejection identities for unaltered scans.
-    fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint",
+    fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint", "same_card_payment_total",
                                 "transaction_canceled", "date_month_day") if receipt.get(k))
     return _receipt_assessment_key([{key: receipt.get(key) for key in fields}])
 
@@ -2583,6 +2583,7 @@ class ExpenseService:
         total = len(paths)
         completed = 0
         needs_review = 0
+        complete_fields = 0
         activity_log.set_receipt_scan_queue(paths)
         activity_log.set_progress(0.0, f"0/{total} scanned", phase="receipt_scan")
 
@@ -2593,7 +2594,7 @@ class ExpenseService:
             self._scan_rotations[path] = photo_turns(Path(path))
 
         def _on_scanned(parsed: dict[str, Any]) -> None:
-            nonlocal completed, needs_review
+            nonlocal completed, needs_review, complete_fields
             saved = on_each is None or on_each(parsed)
             activity_log.set_receipt_scan_state(parsed["source_file"], None)
             if not saved:
@@ -2601,6 +2602,10 @@ class ExpenseService:
             message, requires_review = _receipt_scan_outcome(parsed)
             completed += 1
             needs_review += requires_review
+            complete_fields += bool(
+                parsed.get("vendor") and parsed.get("receipt_date") and parsed.get("currency")
+                and parsed.get("total_amount") is not None
+            )
             activity_log.set_progress(completed / total, f"{completed}/{total} scanned", phase="receipt_scan")
             if on_receipt_status is not None:
                 on_receipt_status(message, parsed["source_file"])
@@ -2626,7 +2631,7 @@ class ExpenseService:
             activity_log.set_receipt_scan_queue([])
             on_status(
                 f"Receipt scan results: {completed}/{total} scanned; "
-                f"{completed - needs_review} with all key fields; {needs_review} requiring review."
+                f"{complete_fields} with all key fields; {needs_review} requiring review."
             )
 
     def _discarded_scan_reason(

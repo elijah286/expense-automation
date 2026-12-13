@@ -407,6 +407,10 @@ def receipt_match_evidence(
     )) if merchant_aliases else None
     same = bool(vendor and (vendor == merchant or vendor == known_vendor))
     variant = bool(merchant and vendor and not same and _merchant_variant(merchant_tokens, vendor_tokens))
+    if vendor == "southwestairlines" and re.fullmatch(
+        r"SOUTHWEST?\s+\d{13}", str(txn.get("merchant_name") or "").strip(), re.I,
+    ):
+        variant = True
     if merchant and vendor and not same and descriptor != merchant_tokens:
         # Some Oracle card descriptors lose the asterisk after the processor code.
         variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
@@ -541,6 +545,24 @@ def _possible_split_groups(
     return groups
 
 
+def _payment_view(
+    receipt: dict, transactions: list[dict], reservations: Mapping[str, Set[str]] | None, window: int,
+) -> dict:
+    """Allow one posted total only for reconciled payments on the same card and day."""
+    if not receipt.get("same_card_payment_total") or not separate_card_payments(receipt):
+        return receipt
+    path = receipt.get("source_file") or receipt.get("receipt_id")
+    if reservations and reservations.get(path):
+        return receipt
+    # A component charge takes precedence over a combined posting. Never offer
+    # both representations for assignment, or reserve a payment more than once.
+    for line in transactions:
+        evidence = receipt_match_evidence(line, receipt)
+        if evidence.amount_delta == 0 and (evidence.date_gap is None or evidence.date_gap <= window):
+            return receipt
+    return {**receipt, "card_payments": []}
+
+
 def match_transactions_to_receipts(
     transactions: list[dict[str, Any]],
     receipts: list[dict[str, Any]],
@@ -556,6 +578,7 @@ def match_transactions_to_receipts(
     Pick one eligible original per charge while protecting competing card lines.
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
+    receipts = [_payment_view(r, transactions, reservations, date_window_days) for r in receipts]
     candidates: Scores = {}
     confirmation: dict[str, str] = {}
     txn_ids: list[str] = []
