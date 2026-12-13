@@ -101,7 +101,7 @@ from llm_query_cache import (
     validate_replay_ready,
     llm_pending_file,
 )
-from classification.service import classify_transactions
+from classification.service import classify_transactions, vendor_expense_type
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations
 from matching.pipeline import approved_merchant_aliases, match_transactions_to_receipts
 from portal_expense_types import PORTAL_EXPENSE_TYPE_OPTIONS, get_expense_type_options
@@ -6727,39 +6727,7 @@ class ReceiptAutomationUI:
         return True
 
     def _fallback_expense_type(self, merchant_name: str, options: list[str]) -> str:
-        merchant = merchant_name.lower()
-        lookup = {opt.lower(): opt for opt in options}
-
-        def contains_any(keywords: list[str]) -> str | None:
-            for option in options:
-                lowered = option.lower()
-                for keyword in keywords:
-                    if keyword in lowered:
-                        return option
-            return None
-
-        if any(token in merchant for token in ["hotel", "inn", "resort", "marriott", "hilton"]):
-            hit = contains_any(["hotel"])
-            if hit:
-                return hit
-        if any(token in merchant for token in ["air", "airline", "airport", "delta", "united", "southwest"]):
-            hit = contains_any(["airfare", "flight"])
-            if hit:
-                return hit
-        if any(token in merchant for token in ["uber", "lyft", "taxi", "parking", "shell", "exxon", "chevron", "gas"]):
-            hit = contains_any(["transportation", "car rental", "parking"])
-            if hit:
-                return hit
-        if any(token in merchant for token in ["coffee", "cafe", "restaurant", "grill", "bistro", "summer moon"]):
-            hit = contains_any(["meals", "meal"])
-            if hit:
-                return hit
-
-        if "miscellaneous travel" in lookup:
-            return lookup["miscellaneous travel"]
-        if "miscellaneous personnel expense" in lookup:
-            return lookup["miscellaneous personnel expense"]
-        return options[0]
+        return vendor_expense_type(merchant_name, options, {})
 
     def _choose_expense_type_with_llm(
         self,

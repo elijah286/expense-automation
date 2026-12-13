@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from classification.service import item_expense_type, vendor_expense_type
 from matching.location import merchant_place
 from matching.money import parse_amount
 from receipt_ai import ReceiptAIConfig, json_object_schema, purchased_items, structured_json_format
@@ -47,8 +48,8 @@ _DESCRIPTION_INSTRUCTIONS = (
     "at 18:00-21:59 local time can be dinner. Use trip timing and route only when printed. "
     "When helpful, include the printed city or county and named venue or terminal once, not the billing address. "
     "A venue describes where the purchase happened, not what was bought. "
-    "Examples: '2-night stay at Marriott in Munich', 'Dinner with 3 entrees in Munich', "
-    "'Bottled water at Cleveland Hopkins International Airport', "
+    "Examples: '2-night hotel stay in Munich', 'Dinner with 3 entrees in Munich', "
+    "'Bottled water at the airport', "
     "'Evening ride from the airport to the hotel'. Omit dates, prices, totals, personal details "
     "and invented locations or business purposes. If nothing useful can be added, return null."
 )
@@ -92,6 +93,47 @@ def _validate_suggestion(
     return result
 
 
+def document_details(
+    line: dict, receipt: dict, options: list[str], rich: bool, memory: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Describe a verified purchase using its items and the configured expense types."""
+    if not (receipt.get("structured_text") or receipt.get("analysis_model") == "PDF text"):
+        return {}
+    goods = purchased_items(receipt.get("purchased_items"))
+    if not goods:
+        return {}
+    if receipt.get("card_payments"):
+        amount = parse_amount(line.get("amount"), receipt.get("currency", ""))
+        if amount != receipt.get("total_amount"):
+            goods = [item for item in goods if amount is not None and item.get("line_total") == amount]
+            if len(goods) != 1:
+                goods = []
+    vendor = str(receipt.get("vendor") or "")
+    category = (item_expense_type(goods, options)
+                or vendor_expense_type(vendor, options, memory or {}, fallback=False)
+                or vendor_expense_type(line.get("merchant_name"), options, memory or {}, fallback=False))
+    result = {"suggested_expense_type": category} if category else {}
+    if rich and goods:
+        labels = []
+        # Prioritize large items on long invoices without cutting through a quantity.
+        if len(goods) > 4:
+            goods.sort(key=lambda item: -abs(item.get("line_total") or 0))
+        for item in goods:
+            name = item["description"]
+            if qty := item.get("quantity"):
+                name = f"{qty:g} {name.lower()}"
+            labels.append(name)
+        while labels:
+            description = ", ".join(labels)
+            if vendor:
+                description += f" at {vendor}"
+            if valid_rich_description(description):
+                result["rich_description"] = description
+                break
+            labels.pop()
+    return result
+
+
 def suggest_receipt_details(
     line: dict, receipt: dict | None, options: list[str], ai: ReceiptAIConfig, app_dir: Path, *,
     cancel_check: Callable[[], bool], on_warning: Callable[[str], None], provisional: bool = False,
@@ -103,26 +145,9 @@ def suggest_receipt_details(
     facts = purchase_facts(details.get("purchase_facts"))
     place = merchant_place(details.get("merchant_location"))
     goods = purchased_items(details.get("purchased_items"))[:20]
-    if details.get("receipt_kind") == "airline_seats" and goods:
-        # The native payment table already identifies the service and each seat.
-        # For individual postings, describe only a uniquely corresponding item.
-        category = next((o for o in options if o.casefold() == "airfare"), None)
-        if category or not options:
-            result = {"suggested_expense_type": category} if category else {}
-            if ai.generate_rich_descriptions:
-                amount = parse_amount(line.get("amount"), details.get("currency", ""))
-                if amount != details.get("total_amount"):
-                    goods = [item for item in goods if item.get("line_total") == amount]
-                    if len(goods) != 1:
-                        goods = []
-                seats = ", ".join(
-                    f"{item.get('quantity', 1)} {item['description'].lower()}" for item in goods
-                )
-                description = f"{details.get('vendor') or 'Airline'} seat selection"
-                if seats:
-                    description = valid_rich_description(f"{description} ({seats})") or description
-                result["rich_description"] = description
-            return result
+    if suggested := document_details(line, details, options, ai.generate_rich_descriptions):
+        if "suggested_expense_type" in suggested or not options:
+            return suggested
     items = details.get("line_items")
     components = [
         {key: str(item[key])[:200] for key in ("description", "amount", "currency") if item.get(key) is not None}
@@ -132,7 +157,7 @@ def suggest_receipt_details(
     source = details.get("source_file")
     # Itemized scans already combine all pages of a folio. When items are
     # missing, local matching can still read the original for purchase clues.
-    use_scan = bool(goods) and (provisional or details.get("analysis_model") == "PDF text")
+    use_scan = bool(goods) and (provisional or details.get("structured_text") or details.get("analysis_model") == "PDF text")
     if ai.mode == "local" and not use_scan and isinstance(source, str) and source:
         candidate = Path(source)
         if candidate.is_file():

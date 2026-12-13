@@ -13,7 +13,7 @@ from local_receipts import analyze_receipts_locally
 from matching.payments import separate_card_payments
 from matching.pipeline import match_transactions_to_receipts
 from matching.receipt_details import suggest_receipt_details
-from matching.seat_receipts import southwest_seat_receipt
+from matching.structured_receipts import structured_receipt
 from receipt_ai import ReceiptAIConfig, receipt_scan_conflicts
 from web.service import ExpenseService
 
@@ -81,7 +81,7 @@ class SeatReceiptTests(TestCase):
             self.assertFalse(load_approved_matches(root))
 
     def test_never_claim_both_total_and_individual_postings(self):
-        receipt = southwest_seat_receipt("\n".join((_TRIP, _COSTS, _PAYMENTS, _FOOTER)))
+        receipt = structured_receipt("\n".join((_TRIP, _COSTS, _PAYMENTS, _FOOTER)))
         receipt["source_file"] = "test.pdf"
         parts = [dict(_LINE, line_id=str(amount), amount=str(amount)) for amount in (39, 30)]
         lines = [_LINE, *parts, dict(_LINE, line_id="other", amount="42.00")]
@@ -104,18 +104,18 @@ class SeatReceiptTests(TestCase):
             text.replace("69.00", "68.00"), text.replace("$30.00", "$31.00"),
             text.replace("39.00", "35.00", 1), text.replace("1234", "5555", 1),
             text.replace("February 25", "February 26", 1), text.replace("Dallas, TX 75235", ""),
-            text.replace("Southwest Airlines", "Another airline"), text + "\nPayment canceled",
+            text.replace("Southwest Airlines", ""), text + "\nPayment canceled",
             text + "\nPayment Amount $35.00", text + "\nConverted to CAD", text + "\n" + text,
         ):
             with self.subTest(change=change):
-                self.assertIsNone(southwest_seat_receipt(change))
+                self.assertIsNone(structured_receipt(change))
 
     def test_single_card_posting_and_split_descriptions(self):
         single = "Payment\nFebruary 25, 2026\nPayment Amount\n$69.00\nVisa ending in 1234"
-        row = southwest_seat_receipt("\n".join((_TRIP, _COSTS, single, _FOOTER)))
+        row = structured_receipt("\n".join((_TRIP, _COSTS, single, _FOOTER)))
         self.assertEqual(row["card_payments"], [])
         self.assertEqual(row["total_amount"], 69)
-        split = southwest_seat_receipt("\n".join((_TRIP, _COSTS, _PAYMENTS, _FOOTER)))
+        split = structured_receipt("\n".join((_TRIP, _COSTS, _PAYMENTS, _FOOTER)))
         for enabled in (False, True):
             ai = ReceiptAIConfig("", "", mode="local", generate_rich_descriptions=enabled)
             details = suggest_receipt_details(

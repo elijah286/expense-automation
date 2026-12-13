@@ -60,7 +60,7 @@ from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
 from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
-from matching.receipt_details import MAX_DESCRIPTION_LENGTH, suggest_receipt_details, valid_rich_description
+from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
 from matching.recommendations import rank_suggestions, review_payment
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
@@ -879,7 +879,12 @@ class ExpenseService:
                 match["suggested_expense_type"] = category
             elif match.get("suggested_expense_type") in options:
                 details["suggested_expense_type"] = match["suggested_expense_type"]
-            payment, issue = review_payment(line, scan, match)
+            alternatives = tuple(
+                other for p in paths if isinstance(p, str) and p != path
+                and (other := library.get(p)) and _receipt_file_exists(p)
+                and _pair_identity(line, other) not in rejected.get(lid, ())
+            )
+            payment, issue = review_payment(line, scan, match, alternatives=alternatives)
             if issue:
                 issues[lid] = issue
                 continue
@@ -1961,13 +1966,26 @@ class ExpenseService:
                 continue
             details = preview if preview is not None else match
             needs_type = bool(options) and details.get("suggested_expense_type") not in options
-            if needs_type and not path and (guess := vendor_expense_type(line.get("merchant_name"), options, memory)):
+            if needs_type and not path and (guess := vendor_expense_type(
+                line.get("merchant_name"), options, memory, fallback=ai.mode == "openai" and not ai.api_key,
+            )):
                 updates[str(line["line_id"]).strip()] = (match, {"suggested_expense_type": guess})
                 continue
             needs_description = ai.generate_rich_descriptions and bool(path) and not valid_rich_description(
                 details.get("rich_description"),
             )
             if needs_type or needs_description:
+                # Verified items remain useful even if the selected model is unavailable.
+                direct = document_details(line, by_source.get(path, {}), options, needs_description, memory)
+                if not needs_type:
+                    direct.pop("suggested_expense_type", None)
+                if direct:
+                    update = {"suggestion_details": {**preview, **direct}} if preview is not None else direct
+                    updates[str(line["line_id"]).strip()] = (match, update)
+                    if (not needs_type or "suggested_expense_type" in direct) and (
+                        not needs_description or "rich_description" in direct
+                    ):
+                        continue
                 pending.append((line, match, path, preview))
         if not pending and not updates:
             return
@@ -2000,6 +2018,9 @@ class ExpenseService:
                 if valid_rich_description(details.get("rich_description")):
                     suggestion.pop("rich_description", None)
                 if suggestion:
+                    if lid in updates:
+                        previous = updates[lid][1]
+                        suggestion = {**previous.get("suggestion_details", previous), **suggestion}
                     update = {"suggestion_details": {**preview, **suggestion}} if preview is not None else suggestion
                     updates[lid] = (match, update)
             except LocalScanCancelled:

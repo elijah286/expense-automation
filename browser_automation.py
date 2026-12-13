@@ -587,7 +587,8 @@ def analyze_receipts_with_llm(
     on_start: Callable[[str], None] | None = None,
 ) -> list[dict]:
     """Scan receipts, delegating result reporting to on_each when provided."""
-    from local_receipts import verify_scanned_receipt
+    from local_qwen import LocalScanCancelled
+    from local_receipts import read_structured_receipt, verify_scanned_receipt
 
     if not receipt_paths:
         print("[warn] No receipt files available for LLM inspection.")
@@ -598,7 +599,7 @@ def analyze_receipts_with_llm(
             on_status("LLM receipt parse skipped (no API key).")
         return []
 
-    client = build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
+    client = None
     analyses: list[dict] = []
     for path_str in receipt_paths:
         if cancel_check and cancel_check():
@@ -608,6 +609,22 @@ def analyze_receipts_with_llm(
         if on_start:
             on_start(path_str)
         path_obj = Path(path_str)
+        try:
+            direct = read_structured_receipt(path_obj, cancel_check or (lambda: False))
+        except LocalScanCancelled:
+            break
+        if direct:
+            if cancel_check and cancel_check():
+                break
+            direct.update(source_file=str(path_obj), transaction_date=direct["receipt_date"])
+            analyses.append(direct)
+            if on_status:
+                on_status(f"Read the payment table directly from {path_obj.name}.")
+            if on_each:
+                on_each(direct)
+            continue
+        if client is None:
+            client = build_openai_client(api_key, http_verify_preferred=http_verify_preferred)
         if on_status:
             on_status(f"LLM: waiting for model to read receipt {path_obj.name}…")
         mime_type = (

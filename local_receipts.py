@@ -31,7 +31,8 @@ from matching.receipt_dates import (
     seller_header_rows, shows_cancellation,
 )
 from matching.receipt_details import purchase_facts
-from matching.seat_receipts import southwest_seat_receipt
+from matching.structured_receipts import labeled_sellers, structured_receipt
+from matching.pipeline import seller_identity
 from matching.receipt_place import (
     compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
 )
@@ -49,7 +50,6 @@ _MAX_PAGES = 12
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 32_000_000
 _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp", ".heic", ".heif"}
-_SELLER_NAME = re.compile(r"^[ \t]*(?:seller|vendor|merchant)(?: name)?[ \t]*:[ \t]*(\S.*)$", re.IGNORECASE)
 _PRINTED_MONEY = r"[-−]?(?:\d{1,3}(?:[.,٬ '\u202f\u00a0]\d{3})+|\d{1,12})(?:[.,٫]\d{1,4})?"
 _PRINTED_CARD_CHARGE = re.compile(
     rf"^[ \t]*{CARD_CHARGE_LABEL}[ \t]*:?[ \t]*(?:\n[ \t]*)?"
@@ -613,7 +613,10 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
 
 
 def _merge_pages(pages: list[dict]) -> dict:
-    merchants = {vendor.casefold(): vendor for page in pages if (vendor := _text(page.get("vendor")))}
+    merchants = {}
+    for page in pages:
+        if vendor := _text(page.get("vendor")):
+            merchants.setdefault(seller_identity(vendor), vendor)
     dates = {day for page in pages if (day := read_printed_date(page.get("receipt_date")))}
     ambiguous_symbols = {"$", "¥", "￥", "£"}
     totals = {
@@ -663,7 +666,7 @@ def _merge_pages(pages: list[dict]) -> dict:
     if vendor := result["vendor"]:
         translations = {
             translation for page in pages
-            if _text(page.get("vendor")).casefold() == vendor.casefold()
+            if seller_identity(page.get("vendor")) == seller_identity(vendor)
             and (translation := english_translation(vendor, page.get("vendor_english")))
         }
         if english := _only(translations):
@@ -848,13 +851,12 @@ def _with_printed_facts(
         territory = seller_context(seller_header_rows(text), result.get("merchant_location"))
         if not territory and path.suffix.lower() in _PHOTO_EXTENSIONS:
             territory = transcribed_territory(result.get("merchant_location"), result.get("vendor"), text)
-    if not result.get("vendor"):
-        sellers = {
-            _text(label[1]) for row in seller_header_rows(text)
-            if (label := _SELLER_NAME.fullmatch(row)) and any(char.isalpha() for char in label[1])
-        }
+    if not result.get("vendor") and not result.get("vendor_conflict"):
+        sellers = {_text(name) for name in labeled_sellers(seller_header_rows(text)) if any(c.isalpha() for c in name)}
         if seller := _only(sellers):
             result["vendor"] = seller
+        elif sellers:
+            result["vendor_conflict"] = True
     # Parse OCR independently. A bad model transcription must not block the
     # seller's date order when the printed check itself has a legible timestamp.
     if isinstance(raw_day := result.get("printed_date"), str):
@@ -1014,23 +1016,36 @@ def reread_receipt_for_matching(
     return result
 
 
-def _read_structured_pdf(path: Path, cancelled: Callable[[], bool]) -> dict | None:
-    """Try complete native payment tables before rasterizing a PDF for the model."""
-    if path.suffix.lower() != ".pdf" or path.stat().st_size > _MAX_FILE_BYTES:
+def read_structured_receipt(path: Path, cancelled: Callable[[], bool]) -> dict | None:
+    """Use the same verifiable document evidence before either scanner."""
+    suffix = path.suffix.lower()
+    if suffix not in RECEIPT_DOCUMENT_EXTENSIONS or not path.is_file():
         return None
-    pages = []
-    # The author's content order keeps the cost and payment columns separate.
-    # Spatial sorting interleaves them, putting the wrong price beside each label.
     try:
-        for text in _on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=False))):
-            if cancelled():
-                raise LocalScanCancelled()
-            if not text.strip() or len(text) > 64_000:
+        if suffix in HTML_RECEIPT_EXTENSIONS:
+            result = structured_receipt(read_html_receipt_text(path))
+        else:
+            if path.stat().st_size > _MAX_FILE_BYTES:
                 return None
-            pages.append(text)
-    except (RuntimeError, ValueError):
-        return None  # Fall back to the usual rendering and scan diagnostics.
-    return southwest_seat_receipt("\n".join(pages))
+            native, layout = [], []
+            for text, spatial in _on_pdf_worker(_pdf_pages(
+                path, lambda page: (page.get_text(sort=False), page.get_text(sort=True)),
+            )):
+                if cancelled():
+                    raise LocalScanCancelled()
+                if not text.strip() or max(len(text), len(spatial)) > 64_000:
+                    return None
+                native.append(text)
+                layout.append(spatial)
+            result = structured_receipt("\n".join(native), "\n".join(layout))
+    except (OSError, RuntimeError, ValueError):
+        return None  # Retain the configured scanner's normal file diagnostics.
+    if result:
+        result.update(analysis_source="local", analysis_model="PDF text" if suffix == ".pdf" else "HTML text",
+                      notes="Read from reconciled document text." + (
+                          " Currency inferred from the seller address." if result.get("currency_inferred") else ""
+                      ))
+    return result
 
 
 def analyze_receipts_locally(
@@ -1055,7 +1070,7 @@ def analyze_receipts_locally(
                 on_start(source)
             path = Path(source)
             try:
-                parsed = _read_structured_pdf(path, cancel_check)
+                parsed = read_structured_receipt(path, cancel_check)
                 if parsed is None:
                     on_status(f"Scanning on this device with Qwen: {path.name}")
                     if reader is None:
@@ -1087,11 +1102,6 @@ def analyze_receipts_locally(
                 except LocalScanCancelled:
                     break
                 parsed.update(analysis_model=LOCAL_MODEL_NAME, notes=_scan_notes(parsed))
-            else:
-                parsed.update(
-                    analysis_model="PDF text",
-                    notes="Read from the PDF payment table. USD inferred from the seller address.",
-                )
             if parsed.get("items_incomplete"):
                 on_status(f"{LOCAL_WARNING_PREFIX}Retried {path.name}. {retry_notice(parsed.get('local_retry'))}")
             if cancel_check():

@@ -359,11 +359,14 @@ def _plausible_purchase_day(dates: set[date]) -> str:
     return next(iter(plausible)).isoformat() if len(plausible) == 1 else ""
 
 
-def read_printed_date(value: object, *, seller_territory: str = "") -> str:
+def read_printed_date(value: object, *, seller_territory: str = "", month_language: str = "") -> str:
     """Normalize a date when its printed text yields one plausible purchase day."""
     if not isinstance(value, str):
         return ""
     _, region, locale, _ = _header_hints("", seller_territory)
+    # A nearby label can disambiguate a written month, never numeric date order.
+    if month_language and locale is None:
+        locale = _locale(month_language)
     dates = _date_candidates(_normalized(value.strip()[:160]), region=region, locale=locale)
     return _plausible_purchase_day(dates) if dates else ""
 

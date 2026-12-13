@@ -10,6 +10,12 @@ Thanks for helping improve Expense Automator. Feedback, documentation fixes, and
 
 **GitHub posts and pull requests are public.** Use fictional examples. Before sharing screenshots, logs, or test data, remove real receipts, expense details, internal Oracle URLs, credentials, API keys, and personal or company information.
 
+For receipt bugs, keep examples in regression tests. Base production decisions on
+the printed evidence, transaction details and configured expense types. Repeat
+the example with a different seller, layout or product, and include a similar
+case that should stay unlinked. Describe the behavior and its limits in release
+notes.
+
 ## Work on the code or docs
 
 In the app, open **About > Want to contribute code?** and choose **Copy IDE prompt** to get setup help from your IDE's coding assistant. To do it yourself:

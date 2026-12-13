@@ -9,20 +9,20 @@ from matching.money import parse_amount
 from matching.payments import payment_is_reserved, receipt_reservations
 from matching.pipeline import (
     DEFAULT_DATE_WINDOW_DAYS, _possible_split_groups, _to_date, _txn_currency,
-    merchant_name_similarity, receipt_match_evidence,
+    merchant_name_similarity, receipt_match_evidence, seller_identity,
 )
 from matching.receipt_place import compatible_symbol
 from matching.receipt_dates import shows_cancellation
 
 
-def review_payment(line: dict, scan: dict, match: dict) -> tuple[str, str]:
+def review_payment(line: dict, scan: dict, match: dict, *, alternatives: tuple[dict, ...] = ()) -> tuple[str, str]:
     """Return the payment key and any reason this suggestion needs individual review."""
     if scan.get("transaction_canceled") or shows_cancellation("", scan.get("purchase_facts")):
         return "", "Receipt marked canceled. Check the posted charge."
     if match.get("possible_split") or scan.get("equal_payment_hint"):
         return "", "Check the separate payments before linking this receipt."
     if any(scan.get(k) for k in ("currency_conflict", "currency_unrecognized", "card_charge_conflict",
-                                  "total_amount_conflict", "incomplete_pages")):
+                                  "total_amount_conflict", "incomplete_pages", "vendor_conflict")):
         return "", "Check the conflicting or incomplete receipt fields."
     evidence = receipt_match_evidence(line, scan)
     # Compare a compatible printed symbol in the card's unit without changing the scan.
@@ -46,6 +46,17 @@ def review_payment(line: dict, scan: dict, match: dict) -> tuple[str, str]:
     score = scores.get(scan["source_file"]) if isinstance(scores, dict) else None
     if match.get("decision") == "no_match" or type(score) is not int or not 60 <= score <= 100:
         return "", "Review this receipt in Matching before linking."
+    seller = seller_identity(scan.get("vendor"))
+    for other in alternatives:
+        other_score = scores.get(other.get("source_file"))
+        if type(other_score) is not int or score - other_score >= 5:
+            continue
+        if seller and seller == seller_identity(other.get("vendor")):
+            continue
+        # Compare only alternatives that can actually settle this charge.
+        _, issue = review_payment(line, other, match)
+        if not issue:
+            return "", "Different sellers have similar evidence for this payment. Choose the correct receipt."
     return evidence.receipt_payment, ""
 
 

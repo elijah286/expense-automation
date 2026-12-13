@@ -54,15 +54,22 @@ usage or savings metrics anywhere.
 
 ## Expense types and descriptions
 
-For searchable Southwest seat receipts, local scanning reads the printed payment
-table directly when both the seat prices and payments add up to the total.
-Matching can use a single posted total for payments made on the same card
-on the same day. Separate postings take precedence if present. A dollar sign
-with a US seller address is labeled as inferred USD. Other layouts still use
-the selected scanner.
+Both scan modes first check searchable PDFs and saved HTML on the device.
+The reader looks for a seller, purchase or payment date, currency and amounts
+that agree across an itemized receipt, payment confirmation or paid statement.
+For example, a statement with a zero balance can still show a dated payment
+that covers the charges. If the reader cannot verify the document, the
+selected scanner handles it. Currency inferred from a seller address is
+flagged for review.
 
-During **Matching**, the selected model chooses an Oracle expense type for each
-matched card charge using its transaction and receipt details. A hotel stay and
+**Matching** checks abbreviated billing names against printed sellers, amounts,
+currencies and dates. Multiple payments on the same card and day can match
+a single combined posting or their separate charges. A separate charge takes
+precedence when its seller and payment details agree. When different sellers
+fit the same abbreviation equally well, check the originals in **Matching**.
+
+Verified items can supply descriptions and Oracle expense types directly.
+The selected model can help when the evidence is less clear. A hotel stay and
 a restaurant meal at the same hotel can get different types. For charges
 without receipts, Matching uses the vendor name and past categories to suggest
 an Oracle type. Auto-Match can use the selected model for unfamiliar vendors.

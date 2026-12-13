@@ -30,6 +30,7 @@ from matching.pipeline import (
     merchant_name_similarity,
     receipt_match_evidence,
     representative_receipt_copy,
+    seller_identity,
 )
 from receipt_ai import ReceiptAIConfig, json_object_schema, receipt_scan_conflicts, structured_json_format
 from receipt_html import RECEIPT_DOCUMENT_EXTENSIONS
@@ -141,6 +142,7 @@ class _Candidate:
         e = self.evidence
         return (
             not self.analysis.get("transaction_canceled")
+            and not self.analysis.get("vendor_conflict")
             and e.merchant_matches and e.date_gap is not None and e.date_gap <= _AI_DATE_WINDOW_DAYS
             and e.exact_amount
         )
@@ -714,6 +716,10 @@ def match_one_expense_line_to_receipts(
             best = replace(preferred, location_tiebreak=True)
             shortlist = [best, *(c for c in shortlist if c is not preferred)]
 
+    if (not link_blocker and not best.location_tiebreak and best.evidence.merchant_variant
+            and len({seller_identity(c.analysis.get("vendor")) for c in tied if c.rank == best.rank}) > 1):
+        link_blocker = "The billing abbreviation fits multiple sellers. Check the original."
+
     def check_competition(candidate: _Candidate) -> _Candidate:
         # The model can prefer any equally supported original. Check the
         # payment against other transactions for each potential winner.
@@ -824,6 +830,8 @@ def match_one_expense_line_to_receipts(
         scores = decision["candidate_scores"]
         winner = max(scores, key=scores.get)
         candidate = candidates[winner]
+        if candidate.analysis.get("vendor_conflict"):
+            return result
         support = decision.get("shared_brand")
         if not shared_brand(line.get("merchant_name"), candidate.analysis.get("vendor"), support):
             return result

@@ -41,15 +41,27 @@ _COMPANY_SUFFIXES = {"inc", "llc", "ltd", "corp", "plc", "gmbh"}
 _GENERIC_MERCHANTS = {"cafe", "hotel", "market", "parking", "paypal", "restaurant", "square", "store", "unknown"}
 _GENERIC_MERCHANT_WORDS = _GENERIC_MERCHANTS | {
     "airport", "company", "coffee", "downtown", "food", "gas", "group", "international",
-    "services", "station", "terminal", "the", "travel",
+    "services", "station", "terminal", "the", "travel", "airlines", "airways", "transport",
+    "accommodation", "payments", "retail", "rental", "management", "corporation", "logistics",
 }
 
 
-def _merchant_tokens(value: object) -> list[str]:
+def _name_words(value: object) -> list[str]:
     text = unicodedata.normalize("NFKD", str(value or "").strip().casefold())
     text = "".join(char for char in text if not unicodedata.combining(char))
-    text = _BILLING_PREFIX.sub("", text)
-    tokens = re.findall(r"[^\W_]+", text)
+    return re.findall(r"[^\W_]+", _BILLING_PREFIX.sub("", text))
+
+
+def seller_identity(value: object) -> str:
+    """Compare scanned sellers across originals or pages, retaining branch numbers."""
+    tokens = _name_words(value)
+    while len(tokens) > 1 and tokens[-1] in _COMPANY_SUFFIXES:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def _merchant_tokens(value: object) -> list[str]:
+    tokens = _name_words(value)
     while tokens and (tokens[-1].isdigit() or tokens[-1] in _COMPANY_SUFFIXES):
         tokens.pop()
     return tokens
@@ -81,6 +93,33 @@ def _descriptor_words(tokens: list[str]) -> list[str]:
     if tokens and tokens[0] in _SPACE_SEPARATED_PROCESSORS and _has_distinctive_word(tokens[1:]):
         return tokens[1:]
     return tokens
+
+
+def _abbreviated_descriptor(raw: str, words: list[str], seller: list[str]) -> bool:
+    """Accept bounded statement truncation or omitted intermediate words, never fuzzy spelling alone."""
+    if not words or not seller:
+        return False
+    first = words[0]
+    if len(words) == 1:
+        # A trailing payment reference can consume most of the billing field.
+        return bool(
+            re.search(r"[\s#*-]\d{6,}$", raw.strip()) and len(first) >= 6
+            and _distinctive_word(first) and _distinctive_word(seller[0])
+            and seller[0].startswith(first) and len(first) >= 0.8 * len(seller[0])
+            and all(word in _GENERIC_MERCHANT_WORDS for word in seller[1:])
+        )
+    if len(words) == len(seller) + 1 and len(first) <= 3 and len(seller) >= 3:
+        words = words[1:]
+    if not _distinctive_word(words[0]) or words[0] != seller[0]:
+        return False
+    # Require ordered agreement on the rest of the descriptor, including
+    # branch words. A clipped final word needs two preceding matches.
+    if len(words) >= 3 and words[:-1] == seller[:-1] and len(words[-1]) >= 4:
+        return seller[-1].startswith(words[-1]) and len(words[-1]) >= len(seller[-1]) / 2
+    if not any(_distinctive_word(token) for token in words[1:]) or len(words) >= len(seller):
+        return False
+    remaining = iter(seller[1:])
+    return all(word in remaining for word in words[1:])
 
 
 @lru_cache(maxsize=4096)
@@ -407,13 +446,15 @@ def receipt_match_evidence(
     )) if merchant_aliases else None
     same = bool(vendor and (vendor == merchant or vendor == known_vendor))
     variant = bool(merchant and vendor and not same and _merchant_variant(merchant_tokens, vendor_tokens))
-    if vendor == "southwestairlines" and re.fullmatch(
-        r"SOUTHWEST?\s+\d{13}", str(txn.get("merchant_name") or "").strip(), re.I,
-    ):
-        variant = True
+    if merchant and vendor and not same and not known_vendor:
+        variant = variant or _abbreviated_descriptor(
+            str(txn.get("merchant_name") or txn.get("merchant") or ""), descriptor, vendor_tokens,
+        )
     if merchant and vendor and not same and descriptor != merchant_tokens:
         # Some Oracle card descriptors lose the asterisk after the processor code.
         variant = variant or vendor == _merchant_key(descriptor) or _merchant_variant(descriptor, vendor_tokens)
+    if receipt.get("vendor_conflict"):
+        same = variant = False
     t_date = _to_date(txn.get("transaction_date") or txn.get("date"))
     r_date = _to_date(receipt.get("receipt_date") or receipt.get("transaction_date"))
     photo_days_after = None
@@ -547,6 +588,7 @@ def _possible_split_groups(
 
 def _payment_view(
     receipt: dict, transactions: list[dict], reservations: Mapping[str, Set[str]] | None, window: int,
+    aliases: Mapping[str, str] | None,
 ) -> dict:
     """Allow one posted total only for reconciled payments on the same card and day."""
     if not receipt.get("same_card_payment_total") or not separate_card_payments(receipt):
@@ -557,8 +599,11 @@ def _payment_view(
     # A component charge takes precedence over a combined posting. Never offer
     # both representations for assignment, or reserve a payment more than once.
     for line in transactions:
-        evidence = receipt_match_evidence(line, receipt)
-        if evidence.amount_delta == 0 and (evidence.date_gap is None or evidence.date_gap <= window):
+        if line.get("line_id") in receipt.get("_rejected_lines", ()):
+            continue
+        evidence = receipt_match_evidence(line, receipt, aliases)
+        if (evidence.merchant_matches and evidence.amount_delta == 0
+                and evidence.date_gap is not None and evidence.date_gap <= window):
             return receipt
     return {**receipt, "card_payments": []}
 
@@ -578,7 +623,7 @@ def match_transactions_to_receipts(
     Pick one eligible original per charge while protecting competing card lines.
     """
     # Phase 1: build scored candidates for every (txn, receipt) pair.
-    receipts = [_payment_view(r, transactions, reservations, date_window_days) for r in receipts]
+    receipts = [_payment_view(r, transactions, reservations, date_window_days, merchant_aliases) for r in receipts]
     candidates: Scores = {}
     confirmation: dict[str, str] = {}
     txn_ids: list[str] = []
@@ -588,6 +633,7 @@ def match_transactions_to_receipts(
         txn_id = str(txn.get("line_id") or txn.get("transaction_id") or "").strip()
         txn_ids.append(txn_id)
         line_candidates: dict[tuple[str, str], tuple[float, bool]] = {}
+        sellers = {}
         review_candidates: dict[str, tuple[bool, bool, int, int]] = {}
         amount_only: set[str] = set()
         for receipt in receipts:
@@ -637,10 +683,15 @@ def match_transactions_to_receipts(
             entry = (score, not evidence.merchant_variant)
             key = (r_key, payment)
             line_candidates[key] = max(entry, line_candidates.get(key, entry))
+            sellers[key] = seller_identity(receipt.get("vendor"))
         review_paths[ti] = sorted(review_candidates, key=review_candidates.__getitem__)[:_MAX_REVIEW_RECEIPTS]
         if not review_paths[ti] and len(amount_only) == 1:
             review_paths[ti] = list(amount_only)
         if line_candidates:
+            # Ambiguous abbreviations for different sellers are not duplicate photos.
+            best = max(line_candidates.values())
+            if not best[1] and len({sellers[k] for k, v in line_candidates.items() if best[0] - v[0] < .05}) > 1:
+                continue
             candidates[ti] = line_candidates
 
     groups = _possible_split_groups(transactions, receipts, merchant_aliases, reservations, date_window_days)

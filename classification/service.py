@@ -1,56 +1,106 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 
-DEFAULT_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\buber\b|\blyft\b", re.IGNORECASE), "Transportation"),
-    (re.compile(r"\bmarriott\b|\bhilton\b|\bhyatt\b", re.IGNORECASE), "Lodging"),
-    (re.compile(r"\bdelta\b|\bunited\b|\bamerican airlines\b", re.IGNORECASE), "Airfare"),
-    (re.compile(r"\bstarbucks\b|\bcafe\b|\brestaurant\b", re.IGNORECASE), "Meals"),
-]
+# Evidence is expressed in terms of services and products. The labels returned
+# to Oracle always come from the user's configured options.
+_CUES = (
+    (r"guest room|room nights?|overnight stay|accommodation|lodging|hotel|motel|resort|hostel|inn",
+     ("hotel", "lodging", "accommodation")),
+    (r"airlines?|airways|airfare|flight|air travel|boarding pass|checked baggage", ("airfare", "air travel", "flight")),
+    (r"car rental|rental (?:car|vehicle)|rent a car|vehicle hire", ("car rental", "rental car", "transportation")),
+    (r"coffee|restaurant|bistro|cafe|tea house|meals?|breakfast|lunch|dinner|diner|grill|pizza|bakery|espresso|sandwich|catering|eats",
+     ("meals", "employee meals", "meal", "food")),
+    (r"parking|valet|car park|garage fee", ("parking", "transportation")),
+    (r"gas station|gasoline|petrol|diesel|fuel", ("fuel", "gas", "transportation")),
+    (r"ev charging|charg(?:e|ing) ?(?:station|point|network)|supercharger|electric vehicle|kwh",
+     ("ev charging", "transportation", "fuel", "gas")),
+    (r"taxi|cab|rideshare|ride share|trip|metro|transit|shuttle|bus fare|train ticket|railway",
+     ("ground transportation", "transportation", "taxi")),
+    (r"office suppl(?:y|ies)|stationery|printer paper|toner", ("office supplies", "miscellaneous supplies")),
+    (r"maintenance|cleaning|pest (?:manag\w*|control|service)|exterminat\w*|plumbing|repairs?",
+     ("maintenance", "facilities", "services")),
+)
+_FALLBACKS = ("miscellaneous", "other", "general expenses")
+_GENERIC = {"miscellaneous", "other", "general", "expenses", "expense", "service", "services", "fee", "fees", "supplies"}
 
 
 def _norm_merchant(value: object) -> str:
-    return re.sub(r"\s+", " ", str(value or "").strip()).lower()
+    return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
 
 
-# Categories are hints only. Always return a label from the user's Oracle list.
-_VENDOR_HINTS = (
-    (r"uber\s*eats|doordash|grubhub|cafe|café|coffee|restaurant|starbucks|peet'?s|diner|pizza|bakery",
-     ("meals", "employee meals", "meal", "food")),
-    (r"charge\s*point|evgo|electrify america|supercharger", ("ev charging", "transportation", "fuel", "gas")),
-    (r"uber|lyft|taxi|cab|rideshare|metro|transit", ("ground transportation", "transportation", "taxi")),
-    (r"parking|park\s*[&n]\s*zoom", ("parking", "transportation")),
-    (r"enterprise rent|hertz|avis|car rental|rent[- ]a[- ]car", ("car rental", "rental car", "transportation")),
-    (r"airlines?|airways|southwest?|united|jetblue|delta", ("airfare", "air travel")),
-    (r"hotel|motel|marriott|hilton|hyatt|doubletree|sheraton|radisson", ("hotel", "lodging", "accommodation")),
-    (r"office depot|staples|office supply", ("office supplies", "miscellaneous supplies")),
-    (r"pest (?:manag\w*|control)|exterminat\w*", ("pest control", "facilities", "maintenance", "services")),
-)
+def _words(value: object) -> str:
+    text = unicodedata.normalize("NFKD", _norm_merchant(value))
+    return " ".join(re.findall(r"[^\W_]+", "".join(c for c in text if not unicodedata.combining(c))))
 
 
-def vendor_expense_type(merchant: object, options: list[str], memory: dict[str, str]) -> str:
-    """Best available category for an unitemized transaction, including refunds."""
+def _from_evidence(text: str, options: list[str]) -> str:
+    """Prefer specific, literal portal labels. Abstain on equally good alternatives."""
+    words = _words(text)
+    if not words:
+        return ""
+    allowed: dict[str, set[str]] = {}
+    for label in options:
+        if ":" not in label:
+            allowed.setdefault(_words(label), set()).add(label)
+            allowed.setdefault(_words(label.split(" (", 1)[0]), set()).add(label)
+    literal = [
+        name for name in allowed if set(name.split()) - _GENERIC and len(name) >= 3
+        and f" {name} " in f" {words} "
+    ]
+    if literal:
+        longest = max(len(name.split()) for name in literal)
+        choices = set().union(*(allowed[name] for name in literal if len(name.split()) == longest))
+        return choices.pop() if len(choices) == 1 else ""
+    choices = set()
+    for pattern, hints in _CUES:
+        if re.search(rf"\b(?:{pattern})\b", words):
+            for hint in hints:
+                if hint in allowed:
+                    choices.update(allowed[hint])
+                    break
+    return choices.pop() if len(choices) == 1 else ""
+
+
+def _history_key(merchant: str) -> str:
+    # Strip variable numeric payment references, retaining branch names.
+    return re.sub(r"(?:^| )\d{6,}$", "", _words(merchant))
+
+
+def vendor_expense_type(merchant: object, options: list[str], memory: dict[str, str], *, fallback: bool = True) -> str:
     key = _norm_merchant(merchant)
     if not key or not options:
         return ""
     allowed = {_norm_merchant(label): label for label in options}
     remembered = allowed.get(_norm_merchant(memory.get(key)))
-    if remembered and not remembered.lower().startswith("miscellaneous"):
+    if not remembered and memory and (normalized := _history_key(key)) and len(normalized) >= 5:
+        prior = {allowed[_norm_merchant(v)] for k, v in memory.items()
+                 if _norm_merchant(v) in allowed and _history_key(k) == normalized}
+        if len(prior) == 1:
+            remembered = prior.pop()
+    if remembered and not remembered.casefold().startswith("miscellaneous"):
         return remembered
-    for pattern, hints in _VENDOR_HINTS:
-        if not re.search(rf"\b(?:{pattern})\b", key):
-            continue
-        for hint in hints:
-            if hint in allowed:
-                return allowed[hint]
-            for normalized, label in allowed.items():
-                if normalized.startswith(hint + " ("):
-                    return label
-        break
-    return remembered or next((allowed[k] for k in ("miscellaneous", "other", "general expenses") if k in allowed), "")
+    category = _from_evidence(key, options) or remembered
+    if category or not fallback:
+        return category or ""
+    return next((allowed[k] for k in _FALLBACKS if k in allowed), "")
+
+
+def item_expense_type(items: list[dict], options: list[str]) -> str:
+    """An itemized purchase can differ from the seller's usual category."""
+    amounts: dict[str, float] = {}
+    for item in items:
+        category = _from_evidence(item["description"], options)
+        if category:
+            amounts[category] = amounts.get(category, 0) + abs(item.get("line_total") or 0)
+    spend = sum(abs(item.get("line_total") or 0) for item in items)
+    for category, amount in amounts.items():
+        if amount > spend / 2 or (not spend and len(amounts) == 1):
+            return category
+    return ""
 
 
 def classify_transactions(
@@ -65,7 +115,7 @@ def classify_transactions(
     2) deterministic rules
     3) optional llm_suggestions
     """
-    memory = dict(user_memory or {})
+    memory = {_norm_merchant(name): category for name, category in (user_memory or {}).items()}
     llm = dict(llm_suggestions or {})
     out: list[dict[str, Any]] = []
     for txn in transactions:
@@ -84,11 +134,7 @@ def classify_transactions(
             )
             continue
 
-        rule_type: str | None = None
-        for pat, exp_type in DEFAULT_RULES:
-            if pat.search(merchant_raw):
-                rule_type = exp_type
-                break
+        rule_type = _from_evidence(merchant_raw, ["Transportation", "Lodging", "Airfare", "Meals"])
         if rule_type:
             out.append(
                 {
