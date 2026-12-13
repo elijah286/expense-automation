@@ -10,13 +10,16 @@ from functools import lru_cache
 
 from babel import Locale, UnknownLocaleError, localedata
 from babel.core import get_global
-from babel.dates import get_date_format, get_day_names, get_month_names
+from babel.dates import format_date, get_date_format, get_day_names, get_month_names
+
+from matching.ride_labels import ride_heading
 
 
-_FORMAT_PART = r"(?:d{1,2}|m{1,2}|t{1,2}|y{1,2}|y{4}|j{1,2}|j{4}|a{2}|a{4})"
+_FORMAT_PART = r"(?:dd?|mm?|gg?|tt?|yy?|yyyy|jj?|jjjj|aa|aaaa)"
 _FORMAT = rf"{_FORMAT_PART}[./-]{_FORMAT_PART}[./-]{_FORMAT_PART}"
 _FORMAT_LINE = re.compile(
-    rf"^(?:(?:date format|formato de fecha|format de date|datumsformat|formato da data)\s*[:=]\s*)?({_FORMAT})$",
+    rf"^(?:(?:date format|formato de fecha|format de date|datumsformat|formato da data|formato data|"
+    rf"formato de data|datumformaat|format daty|формат даты|日期格式|日付形式)\s*[:=]\s*)?({_FORMAT})$",
     re.IGNORECASE,
 )
 _LABEL_LANGUAGE = {
@@ -26,24 +29,35 @@ _LABEL_LANGUAGE = {
               "paid on|payment date|date of payment|receipt date",
         "de": "kaufdatum|zahlungsdatum|transaktionsdatum",
         "fr": "date d'achat|date de paiement|payé le",
-        "es": "fecha de compra|fecha de pago|fecha de transacción",
-        "it": "data acquisto|data pagamento",
-        "pt": "data da compra|data do pagamento",
-        "nl": "aankoopdatum|betalingsdatum",
-        "pl": "data zakupu",
-        "cs": "datum nákupu",
-        "sv": "köpdatum",
-        "nb": "kjøpsdato",
+        "es": "fecha de compra|fecha de pago|fecha de transacción|fecha del pago|fecha de la transacción",
+        "it": "data acquisto|data pagamento|data di pagamento|data del pagamento|data di acquisto",
+        "pt": "data da compra|data do pagamento|data de pagamento|data da transação",
+        "nl": "aankoopdatum|betalingsdatum|betaaldatum",
+        "pl": "data zakupu|data płatności|data transakcji",
+        "cs": "datum nákupu|datum platby",
+        "sv": "köpdatum|betalningsdatum",
+        "nb": "kjøpsdato|betalingsdato",
         "da": "transaktionsdato",
-        "fi": "ostopäivä",
+        "fi": "ostopäivä|maksupäivä",
         "ru": "дата покупки|дата оплаты",
         "uk": "дата оплати",
         "ja": "購入日|取引日|決済日",
-        "zh": "交易日期|消费日期|付款日期",
+        "zh": "交易日期|消费日期|消費日期|付款日期|支付日期|支付时间|支付時間",
         "ko": "구매일|결제일",
         "ar": "تاريخ الشراء|تاريخ الدفع",
-        "hi": "खरीद की तारीख|भुगतान की तारीख",
+        "hi": "खरीद की तारीख|भुगतान की तारीख|भुगतान की तिथि",
         "th": "วันที่ซื้อ|วันที่ชำระเงิน",
+        "ca": "data de pagament|data de compra",
+        "ro": "data plății|data tranzacției",
+        "hu": "fizetés dátuma|a fizetés dátuma",
+        "tr": "ödeme tarihi|işlem tarihi",
+        "el": "ημερομηνία πληρωμής",
+        "he": "תאריך תשלום|תאריך התשלום",
+        "bn": "পেমেন্টের তারিখ",
+        "ta": "கட்டணம் செலுத்திய தேதி",
+        "vi": "ngày thanh toán",
+        "id": "tanggal pembayaran|tanggal transaksi",
+        "ms": "tarikh pembayaran|tarikh transaksi",
     }.items()
     for label in labels.split("|")
 }
@@ -129,7 +143,7 @@ def _locale(id: str) -> Locale | None:
 
 def _order(template: str) -> str:
     order = "".join(part[0] for part in re.split(r"[./-]", template.casefold()))
-    order = order.translate(str.maketrans({"a": "y", "t": "d", "j": "y" if "t" in order else "d"}))
+    order = order.translate(str.maketrans({"a": "y", "t": "d", "g": "d", "j": "y" if "t" in order else "d"}))
     return order if order in _ORDERS else ""
 
 
@@ -393,8 +407,11 @@ _SCREENSHOT_DATE = re.compile(
 )
 _STATUS_CLOCK = re.compile(r"\d{1,3}\s*%.*\d{1,2}:\d{2}")
 _CANCELED = re.compile(
-    r"(?:^|[·•|–—-]\s*|(?:status|transaction|trip|payment|ride)\s*:?\s+)"
-    r"(?:cancelled|canceled|cancelad[oa]|annulée?|storniert|annullat[oa]|已取消|キャンセル済み)[.!]?$", re.I,
+    r"(?:^|[·•|–—-]\s*|(?:status|transaction|trip|payment|ride|viaje|trayecto|estado|trajet|course|statut|"
+    r"fahrt|viagem|corrida|corsa|rit|поездка|статус|стан|статус поїздки)\s*:?\s+)"
+    r"(?:cancelled|canceled|cancelad[oa]|annulée?|storniert|annullat[oa]|geannuleerd|anulowan[ay]|"
+    r"отмен[её]н[ао]?|скасовано|iptal edildi|(?:行程)?已取消|キャンセル済み|취소됨|تم الإلغاء|"
+    r"ยกเลิกแล้ว|đã hủy|dibatalkan)[.!]?$", re.I,
 )
 
 
@@ -406,23 +423,112 @@ def shows_cancellation(text: str, facts: object) -> bool:
     return any(isinstance(row, str) and _CANCELED.search(row.strip()) for row in rows)
 
 
-_RIDE_DAY = re.compile(
-    r"^(?:ride|trip|pick[ -]?up) (?:info(?:rmation)?|details|date)[ \t]*:?[ \t]*"
-    r"(?:\n[ \t]*)?(\d{4}-\d{2}-\d{2}(?:,[ \t]*[^\W\d_]{2,20}\.?)?)[ \t]*$",
-    re.I | re.M,
+_RIDE_FORMAT = re.compile(rf"^(?:\(({_FORMAT})\)|\[({_FORMAT})\])", re.I)
+_DATE_CELL = re.compile(
+    r"^(?:date|datum|fecha|data|päivämäärä|dato|dátum|tarih|ημερομηνία|дата|日付|日期|날짜|"
+    r"التاريخ|תאריך|तारीख|তারিখ|தேதி|วันที่|ngày|tanggal|tarikh)\s*[:|]\s*", re.I,
+)
+_RIDE_TIME = re.compile(
+    rf"(?:\s+|[,،·]\s*)(?:(?:at|a las|às|à|um|alle|om|kl\.?|klo|в|о|lúc|เวลา)\s+)?"
+    rf"(?:上午|下午|오전\s*|오후\s*)?(?:{_CLOCK}|(?:[01]?\d|2[0-3])\s*h\s*[0-5]\d)"
+    rf"(?:\s*(?:Uhr|น\.|ص|م|μ\.μ\.|π\.μ\.))?$", re.I,
 )
 
 
-def suggested_ride_date(text: str) -> str:
-    """A date under the ride heading describes the service, not necessarily payment."""
-    if not re.search(r"\b(?:ride|trip|pick[ -]?up)\b", text, re.I):
+def _localized_written_date(value: str, locale: Locale) -> set[date]:
+    """Check CLDR wording such as Russian year suffixes or Vietnamese numbered months.
+
+    Only accept an exact rendering of a full Gregorian date. Numeric order
+    must never be inferred from the language of the heading.
+    """
+    numbers = re.findall(r"\d+", value)
+    years = [n for n in numbers if len(n) == 4]
+    if len(years) != 1 or len(numbers) not in (2, 3) or not any(c.isalpha() for c in value):
+        return set()
+    candidates = set()
+    for n in numbers:
+        if len(n) <= 2 and 1 <= int(n) <= 31:
+            for month in range(1, 13):
+                candidates.update(_calendar_date(years[0], month, int(n)))
+    return {
+        day for day in candidates if any(
+            _normalized(format_date(day, width, locale=locale)).casefold() == value.casefold()
+            for width in ("medium", "long", "full")
+        )
+    }
+
+
+def _localized_candidates(value: str, language: str, locale: Locale | None, order: str, region: str) -> set[date]:
+    if len(value) > 160:
+        return set()
+    value = re.sub(rf"^{_CLOCK}\s+(?=\d)", "", value, flags=re.I)
+    value = _RIDE_TIME.sub("", value).rstrip(" ,،")
+    if language in ("da", "fi", "id"):
+        value = re.sub(r"[, ]+(?:[01]?\d|2[0-3])\.[0-5]\d\.[0-5]\d$", "", value)
+    if language == "en":
+        value = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b", r"\1", value, flags=re.I)
+    month_locale = locale if locale and locale.language == language else _locale(language)
+    # Accept either weekday position, including a parenthesized weekday or a
+    # right-to-left comma. Keep the weekday as a constraint on the result.
+    weekdays = None
+    for pattern in (r"^(.+?)\s*\(([^()]+)\)$", r"^(.+?)(?:[,،]\s*|\s+)([^,،\d\s]+)$"):
+        if suffix := re.fullmatch(pattern, value):
+            weekdays = _weekdays().get(_month_key(suffix[2]))
+            if weekdays:
+                value = suffix[1]
+                break
+    days = _date_candidates(value, declared=order, region=region, locale=month_locale)
+    if not days and month_locale:
+        days = _localized_written_date(value, month_locale)
+    return {day for day in days or () if not weekdays or day.weekday() in weekdays}
+
+
+def _ride_readings(rows: list[str]) -> list[tuple[int, str, str, str]]:
+    readings = []
+    for index, row in enumerate(rows):
+        if not (heading := ride_heading(row)):
+            continue
+        language, value = heading
+        value = value.lstrip(" :|–—-")
+        # Bilingual headings may give the second language beside the first.
+        if value.startswith("/") and (second := ride_heading(value[1:].lstrip())):
+            language, value = second
+            value = value.lstrip(" :|–—-")
+        order = ""
+        if template := _RIDE_FORMAT.match(value):
+            order = _order(template[1] or template[2])
+            value = value[template.end():].lstrip(" :|–—-")
+        if not value and index + 1 < len(rows):
+            value = rows[index + 1]
+            if ride_heading(value):
+                continue
+            # A generic date cell is meaningful only inside this section.
+            value = _DATE_CELL.sub("", value)
+        if len(value) <= 160 and re.search(r"\d+\D+\d", value):
+            readings.append((index, language, order, value))
+    return readings
+
+
+def suggested_ride_date(text: str) -> str | None:
+    """None means no ride date. An empty string means the evidence is unsafe to use."""
+    text = _normalized(text)
+    rows = [" ".join(row.split()) for row in text.splitlines() if row.strip()]
+    readings = _ride_readings(rows)
+    if not readings or _PURCHASE_LABEL.search(text):
+        return None
+    if shows_cancellation(text, []):
         return ""
-    text = "\n".join(row.strip() for row in _normalized(text).splitlines() if row.strip())
-    dates = _RIDE_DAY.findall(text)
-    if not dates or _PURCHASE_LABEL.search(text) or shows_cancellation(text, []):
+    # Route and destination addresses below the ride heading cannot resolve
+    # the service date. Only use seller evidence printed above the ride.
+    declared, region, locale, _ = _header_hints("\n".join(rows[:readings[0][0]]))
+    declared.update(order for _, _, order, _ in readings if order)
+    if len(declared) > 1:
         return ""
-    days = {read_printed_date(value) for value in dates}
-    return days.pop() if len(days) == 1 else ""
+    order = next(iter(declared), "")
+    evidence = [_localized_candidates(value, language, locale, order, region)
+                for _, language, _, value in readings]
+    agreed = set.intersection(*evidence)
+    return _plausible_purchase_day(agreed) if len(agreed) == 1 else ""
 
 
 def _month_day(value: str, locale: Locale | None) -> tuple[str, set[int]] | None:
@@ -738,15 +844,20 @@ def printed_purchase_date(
         for match in labels:
             language = _LABEL_LANGUAGE.get(match["label"].casefold())
             month_locale = locale or (_locale(language) if language else None)
-            evidence.append(
-                _date_candidates(match["value"], declared=order, region=region, locale=month_locale) or set(),
-            )
+            days = _date_candidates(match["value"], declared=order, region=region, locale=month_locale)
+            if not days and language:
+                days = _localized_candidates(match["value"].strip(), language, locale, order, region)
+            evidence.append(days or set())
     elif allow_timestamp:
         # The actual closing time outranks an unlabeled opening timestamp, including
         # overnight checks. Conflicting payment dates still block automatic selection.
         closed, ordered = _register_days(text, order=order, region=region, locale=locale)
         if closed:
             return _plausible_purchase_day(set.intersection(*closed))
+        # A time printed next to a pickup must not turn the ride itself into
+        # evidence of payment. The scanner handles that date at review confidence.
+        if _ride_readings([" ".join(row.split()) for row in text.splitlines() if row.strip()]):
+            return _plausible_purchase_day(set.intersection(*ordered)) if ordered else None
         rows = text.splitlines()
         check_number = any(_CHECK_NUMBER.search(row) for row in rows[:16])
         opened: list[set[date]] = []

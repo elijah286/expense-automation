@@ -446,8 +446,8 @@ def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
         return analysis
     if not analysis.get("transaction_canceled") and shows_cancellation("", analysis.get("purchase_facts")):
         analysis = {**analysis, "transaction_canceled": True}
-    if any(analysis.get(k) for k in (
-        "receipt_date", "transaction_date", "date_edited", "date_source", "date_month_day", "incomplete_pages",
+    if analysis.get("date_source") not in (None, "", "unresolved") or any(analysis.get(k) for k in (
+        "receipt_date", "transaction_date", "date_edited", "date_month_day", "incomplete_pages",
     )):
         return analysis
     if path.lower().endswith(".pdf") and not analysis.get("transaction_canceled"):
@@ -456,7 +456,8 @@ def _saved_date_evidence(analysis: dict, path: str, taken: str) -> dict:
         suggested = with_saved_ride_date(Path(path).expanduser(), analysis)
         if suggested.get("receipt_date"):
             return suggested
-    if not analysis.get("vendor") or not analysis.get("printed_date") or analysis.get("total_amount") is None:
+    if (analysis.get("date_source") or not analysis.get("vendor") or not analysis.get("printed_date")
+            or analysis.get("total_amount") is None):
         return analysis
     hint = contextual_date_fields(analysis["printed_date"], "", filename=Path(path).name, capture=taken)
     if hint:

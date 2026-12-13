@@ -117,7 +117,7 @@ for i in range(int(sys.argv[3])):
     elif i == 1:
         path = root / "receipt-001.pdf"
         with pymupdf.open() as pdf:
-            heading = "Ride info\\n\\n2025-11-14, Fri\\n11:50 AM" if sys.argv[11] == "ride" else "Synthetic receipt"
+            heading = "Détails du trajet\\n\\nvendredi 14 novembre 2025 à 11h50" if sys.argv[11] == "ride" else "Synthetic receipt"
             pdf.new_page(width=1200, height=1800).insert_text((72, 72), heading)
             pdf.save(path)
     else:

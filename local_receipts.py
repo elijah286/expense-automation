@@ -598,7 +598,7 @@ def _saved_pdf_ride_day(path: Path, modified_ns: int, size: int) -> str:
     pages = list(_on_pdf_worker(_pdf_pages(path, lambda page: page.get_text(sort=True))))
     if any(not page.strip() or len(page) > 64_000 for page in pages):
         return ""
-    return suggested_ride_date("\n".join(pages))
+    return suggested_ride_date("\n".join(pages)) or ""
 
 
 def with_saved_ride_date(path: Path, receipt: dict) -> dict:
@@ -894,15 +894,19 @@ def _with_printed_facts(
         fallback_day=result["receipt_date"],
         seller_territory=territory if supported or path.suffix.lower() in _PHOTO_EXTENSIONS else "",
     )
+    ride = suggested_ride_date(text) if day is None else None
     if not day and not result.get("incomplete_pages") and (bill := _lodging_date(path, text, territory)):
         _suggest_date(result, *bill)
     elif day is not None:
         result["receipt_date"] = day
         result["date_source"] = "original" if day else "ambiguous"
-    elif (not result.get("incomplete_pages") and not result.get("transaction_canceled")
-          and not shows_cancellation("", result.get("purchase_facts"))
-          and (ride := suggested_ride_date(text)) and result["receipt_date"] in (None, "", ride)):
-        _suggest_date(result, ride, "ride")
+    elif ride is not None:
+        if (ride and result["receipt_date"] in (None, "", ride) and not result.get("incomplete_pages")
+                and not result.get("transaction_canceled") and not shows_cancellation("", result.get("purchase_facts"))):
+            _suggest_date(result, ride, "ride")
+        else:
+            # A guessed date must not resolve contradictory dates or a missing date order.
+            result.update(receipt_date="", date_source="ambiguous")
     elif not result["receipt_date"] and supported:
         result.update(receipt_date=supported, date_source="seller_locale")
     elif (
@@ -932,7 +936,7 @@ def _with_printed_facts(
     if shows_cancellation(text, result.get("purchase_facts")):
         result["transaction_canceled"] = True
     _check_symbol_total(path, result, text)
-    if not result["receipt_date"] and not result.get("incomplete_pages") and (
+    if ride is None and not result["receipt_date"] and not result.get("incomplete_pages") and (
         result.get("total_amount") is not None or result.get("vendor")
     ):
         hint = contextual_date_fields(
