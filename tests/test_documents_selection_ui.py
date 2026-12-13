@@ -523,6 +523,79 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 with Image.open(BytesIO(full_size.body())) as original:
                     self.assertGreater(max(original.size), 256)
 
+    def test_activity_footer_covers_the_bottom_and_leaves_the_last_receipt_reachable(self):
+        with self._documents_page(count=36) as page:
+            page.set_viewport_size({"width": 1280, "height": 700})
+            footer = page.locator(".activity-footer")
+            rows = page.locator(".receipt-card")
+            activity = footer.get_by_role("button", name="Activity", exact=True)
+            updates = page.get_by_role("region", name="Activity updates", include_hidden=True)
+            grip = footer.get_by_role("separator", name="Resize activity panel")
+
+            def check_dock():
+                page.wait_for_function("""() => {
+                    const footer = document.querySelector(".activity-footer").getBoundingClientRect();
+                    const workspace = document.querySelector(".detail-workspace-shell").getBoundingClientRect();
+                    const page = getComputedStyle(document.querySelector(".q-page-container"));
+                    return Math.abs(footer.left - workspace.left) < 1
+                        && Math.abs(footer.right - workspace.right) < 1
+                        && Math.abs(footer.bottom - document.documentElement.clientHeight) < 1
+                        && Math.abs(footer.height - parseFloat(page.paddingBottom)) < 1;
+                }""")
+                page.evaluate("window.scrollTo(0, document.scrollingElement.scrollHeight)")
+                self.assertTrue(footer.evaluate("""element => {
+                    const {left, width, bottom} = element.getBoundingClientRect();
+                    return getComputedStyle(element).backgroundColor.startsWith("rgb(")
+                        && element.contains(document.elementFromPoint(left + width / 2, bottom - 1));
+                }"""))
+                row, dock = rows.last.bounding_box(), footer.bounding_box()
+                self.assertGreaterEqual(row["y"], 0)
+                self.assertLessEqual(row["y"] + row["height"], dock["y"])
+
+            expect(rows).to_have_count(36)
+            expect(activity).to_have_attribute("aria-expanded", "false")
+            expect(activity).to_be_enabled()
+            expect(updates).to_be_hidden()
+            check_dock()
+            activity.press("Enter")
+            expect(activity).to_have_attribute("aria-expanded", "true")
+            expect(updates.get_by_text("No updates to show")).to_be_visible()
+            expect(footer.get_by_role("button", name="Copy log")).to_be_disabled()
+            check_dock()
+            expect(grip).to_have_attribute("aria-valuenow", re.compile(r"\d+"))
+            size = grip.get_attribute("aria-valuenow")
+            grip.press("ArrowUp")
+            expect(grip).not_to_have_attribute("aria-valuenow", size)
+            self.assertGreater(int(grip.get_attribute("aria-valuenow")), int(size))
+            check_dock()
+
+            page.set_viewport_size({"width": 390, "height": 640})
+            page.wait_for_function("document.querySelector('.activity-footer').getBoundingClientRect().left === 0")
+            check_dock()
+            activity.press("Space")
+            expect(updates).to_be_hidden()
+            check_dock()
+
+    def test_activity_footer_and_updates_use_the_current_app_theme(self):
+        with self._documents_page(count=2) as page:
+            footer = page.locator(".activity-footer")
+            updates = page.get_by_role("region", name="Activity updates")
+            theme = page.get_by_title("Switch theme")
+            expect(page.locator("html")).to_have_class(re.compile(r"\bea-view-ready\b"))
+            footer.get_by_role("button", name="Activity", exact=True).click()
+            expect(updates).to_be_visible()
+
+            theme.click()
+            page.locator("#ea-theme-item-light").click()
+            expect(page.locator("html")).not_to_have_class(re.compile(r"\bea-dark\b"))
+            light_colors = [item.evaluate("el => getComputedStyle(el).backgroundColor") for item in (footer, updates)]
+            theme.click()
+            page.locator("#ea-theme-item-dark").click()
+            expect(page.locator("html")).to_have_class(re.compile(r"\bea-dark\b"))
+            for item, light in zip((footer, updates), light_colors, strict=True):
+                self.assertNotEqual(item.evaluate("el => getComputedStyle(el).backgroundColor"), light)
+            expect(updates.get_by_text("No updates to show")).to_be_visible()
+
     def test_right_rail_image_zooms_and_pans_in_place(self):
         with self._documents_page(count=2, first_receipt_rotation=1) as page:
             page.get_by_text("Cafe 000", exact=True).click()
@@ -926,6 +999,59 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             bounds = rail.bounding_box()
             self.assertGreater(bounds["y"], 0)
             self.assertLessEqual(bounds["y"] + bounds["height"], 640)
+
+    def _assert_report_controls_cover_columns(self, table):
+        self.assertTrue(table.locator(".ea-column-head").evaluate("""async columns => {
+            const app = document.querySelector(".ea-header");
+            const report = document.querySelector(".report-header-bar");
+            scrollBy(0, columns.getBoundingClientRect().top - app.getBoundingClientRect().bottom - 4);
+            await new Promise(requestAnimationFrame);
+            const r = report.getBoundingClientRect();
+            const h = columns.getBoundingClientRect();
+            const x = Math.min(columns.parentElement.getBoundingClientRect().right, h.right) - 12;
+            const y = Math.max(r.top, h.top) + 4;
+            return Math.abs(r.top - app.getBoundingClientRect().bottom) < 1
+                && y < Math.min(r.bottom, h.bottom)
+                && report.contains(document.elementFromPoint(x, y));
+        }"""), "The report strip must cover the table headings across the full width while scrolling")
+
+    def test_scrolling_match_columns_do_not_cover_the_report_controls_during_activity(self):
+        with self._documents_page(
+            count=2, scan_mode="local", include_suggestions=True, extra_transactions=25, hold_matching=True,
+        ) as page:
+            page.set_viewport_size({"width": 1280, "height": 740})
+            page.goto("/matching")
+            table = page.get_by_role("region", name="Matches table")
+            report = page.locator(".report-header-bar")
+            toolbar = page.get_by_role("group", name="Matching selection")
+            table.locator(".match-grid").filter(has_text="Travel charge 04").get_by_role("checkbox").click()
+            expect(toolbar).to_contain_text("1 selected")
+            page.get_by_role("button", name="Run Auto-Match").click()
+            page.get_by_role("button", name="Continue with Qwen").click()
+            banner = page.get_by_role("region", name="Background activity")
+            expect(banner).to_be_visible()
+
+            self._assert_report_controls_cover_columns(table)
+            bounds = report.bounding_box()
+            self.assertAlmostEqual(toolbar.bounding_box()["y"], bounds["y"] + bounds["height"], delta=1)
+
+            banner.get_by_role("button", name="Cancel", exact=True).click()
+            self.assertTrue(page.request.post("/test/advance-scan").ok)
+            expect(banner).to_be_hidden()
+            page.wait_for_function("""() => {
+                const {bottom} = document.querySelector(".ea-header").getBoundingClientRect();
+                const {top} = document.querySelector(".report-header-bar").getBoundingClientRect();
+                return Math.abs(top - bottom) < 1;
+            }""")
+
+    def test_scrolling_transaction_columns_do_not_peek_out_beside_the_report_controls(self):
+        with self._documents_page(count=2, include_suggestions=True, extra_transactions=25) as page:
+            page.set_viewport_size({"width": 1280, "height": 740})
+            page.goto("/transactions")
+            table = page.get_by_role("region", name="Transactions table")
+            table.locator(".txn-grid").filter(has_text="Travel charge 04").get_by_role("checkbox").click()
+            expect(page.get_by_role("group", name="Transaction selection")).to_contain_text("1 selected")
+            self._assert_report_controls_cover_columns(table)
 
     def test_matching_notice_opens_unavailable_documents_and_removal_persists(self):
         with self._documents_page(count=2, scan_mode="local", missing_originals=True, include_linked=True) as page:
@@ -1391,8 +1517,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             banner = page.get_by_role("region", name="Background activity")
             status = banner.get_by_role("status")
             progress = banner.get_by_role("progressbar")
-            open_terminal = banner.get_by_role("button", name="Open Status", exact=True)
-            expect(page.locator("#terminal-header .terminal-title")).to_have_text("Status")
+            open_terminal = banner.get_by_role("button", name="View activity", exact=True)
+            expect(page.locator("#terminal-header .terminal-title")).to_have_text("Activity")
             badge = page.locator("#terminal-badge-text")
             terminal = page.locator("#terminal-content")
             at_start = "Receipt Rescan (0%, 0/2 scanned)"
@@ -1446,7 +1572,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(banner).to_be_visible()
             page.goto(urllib.parse.urljoin(documents_url, "/history"))
             terminal = page.locator("#terminal-content")
-            banner.get_by_role("button", name="Open Status", exact=True).click()
+            banner.get_by_role("button", name="View activity", exact=True).click()
             expect(terminal).to_be_visible()
             self.assertTrue(page.url.startswith(documents_url + "&receipt="))
             expect(drawer.get_by_label("Vendor", exact=True)).to_have_value("Cafe 001")
@@ -1466,7 +1592,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             banner = page.get_by_role("region", name="Background activity")
             terminal = page.locator("#terminal-content")
             preview = page.locator(".detail-side-drawer img")
-            banner.get_by_role("button", name="Open Status", exact=True).click()
+            banner.get_by_role("button", name="View activity", exact=True).click()
             page.get_by_placeholder("Search receipts…").fill("receipt-001.pdf")
             expect(page.locator(".receipt-card")).to_have_count(1)
 
@@ -1494,6 +1620,35 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(preview).to_have_attribute("src", re.compile(r"/api/pdf-thumb\?path=.*receipt-001\.pdf$"))
             expect(preview).to_have_js_property("naturalWidth", 1200)
             expect(terminal).to_be_visible()
+
+            footer = page.locator(".activity-footer")
+            footer.get_by_role("separator", name="Resize activity panel").press("Home")
+            terminal.evaluate("element => { element.scrollTop = 0; }")
+            latest = footer.get_by_role("button", name="Latest updates")
+            expect(latest).to_be_visible()
+            latest.press("Enter")
+            expect(latest).to_be_hidden()
+            self.assertTrue(terminal.evaluate(
+                "el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) <= 1"
+            ))
+
+            page.evaluate("""Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: {writeText: async text => { window.copiedActivity = text; }},
+            })""")
+            footer.get_by_role("button", name="Copy log").press("Enter")
+            expect(page.get_by_text("Copied to clipboard.", exact=True)).to_be_visible()
+            self.assertIn("SUCCESS  Receipt Analysis complete", page.evaluate("window.copiedActivity"))
+            page.evaluate("""() => {
+                navigator.clipboard.writeText = () => Promise.reject(new Error("Denied"));
+            }""")
+            footer.get_by_role("button", name="Copy log").press("Enter")
+            expect(page.get_by_text("Clipboard unavailable.", exact=False)).to_be_visible()
+            footer.get_by_role("button", name="Clear view").press("Enter")
+            expect(terminal.get_by_text("No updates to show")).to_be_visible()
+            expect(terminal.get_by_role("link")).to_have_count(0)
+            page.goto("/history?terminal=open")
+            expect(terminal.get_by_role("link")).to_have_count(2)
 
     def test_local_rescan_banner_tracks_progress_without_blocking_the_app(self):
         with self._documents_page(count=2, scan_mode="local") as page:
@@ -1527,7 +1682,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(banner.get_by_role("status")).to_contain_text("50% · 1/2 scanned")
             expect(progress).to_have_attribute("value", "50")
             expect(terminal).to_be_hidden()
-            banner.get_by_role("button", name="Open Status").click()
+            banner.get_by_role("button", name="View activity").click()
             expect(page).to_have_url(documents_url)
             expect(terminal).to_be_visible()
             expect(terminal).to_contain_text("Total: 18.50 USD")

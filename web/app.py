@@ -888,196 +888,228 @@ def _schedule_keychain_consent_if_needed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Terminal panel — real-time activity log
+# Activity panel
 # ---------------------------------------------------------------------------
 
 _TERMINAL_HTML = """\
 <div class="terminal-wrapper terminal-collapsed" id="terminal-wrapper">
-  <div class="terminal-resize" id="terminal-resize"></div>
+  <div class="terminal-resize" id="terminal-resize" hidden tabindex="0" role="separator"
+       aria-label="Resize activity panel" aria-controls="terminal-content" aria-orientation="horizontal"
+       title="Drag to resize, or use the Up and Down arrow keys"></div>
   <div class="terminal-header" id="terminal-header">
-    <span class="material-icons terminal-icon">terminal</span>
-    <span class="terminal-title">Status</span>
-    <span class="terminal-badge" id="terminal-badge">
-      <span class="terminal-badge-dot"></span>
-      <span id="terminal-badge-text"></span>
-      <span class="material-icons terminal-stop-btn" id="terminal-stop-btn"
-            title="Stop operation"
-            style="display:none;font-size:16px;cursor:pointer;color:#ef4444;margin-left:6px;vertical-align:middle"
-            >stop_circle</span>
-    </span>
-    <span class="terminal-status" id="terminal-status"></span>
-    <div class="terminal-actions">
-      <span class="material-icons terminal-action-btn" id="terminal-copy-all"
-            title="Copy all output">content_copy</span>
-      <span class="material-icons terminal-action-btn" id="terminal-clear"
-            title="Clear log">delete_outline</span>
-      <span class="material-icons terminal-action-btn terminal-toggle"
-            id="terminal-toggle-icon"
-            title="Toggle Status panel">expand_less</span>
+    <button type="button" class="terminal-disclosure" id="terminal-toggle" disabled aria-label="Activity"
+            aria-expanded="false" aria-controls="terminal-content">
+      <span class="material-icons terminal-icon" aria-hidden="true">timeline</span>
+      <span class="terminal-title">Activity</span>
+      <span class="terminal-status" id="terminal-status">No updates yet</span>
+      <span class="terminal-badge" id="terminal-badge" hidden>
+        <span class="terminal-badge-dot"></span>
+        <span id="terminal-badge-text"></span>
+      </span>
+      <span class="material-icons terminal-toggle" aria-hidden="true">expand_less</span>
+    </button>
+    <button type="button" class="terminal-action terminal-stop" id="terminal-stop-btn" hidden
+            aria-label="Stop operation" title="Stop operation">
+      <span class="material-icons" aria-hidden="true">stop_circle</span><span class="terminal-action-label">Stop</span>
+    </button>
+    <div class="terminal-actions" id="terminal-actions" hidden>
+      <button type="button" class="terminal-action terminal-jump" id="terminal-jump" hidden
+              aria-label="Latest updates" title="Jump to the latest updates">
+        <span class="material-icons" aria-hidden="true">arrow_downward</span>
+        <span class="terminal-action-label">Latest updates</span>
+      </button>
+      <button type="button" class="terminal-action" id="terminal-copy-all" disabled
+              aria-label="Copy log" title="Copy activity log">
+        <span class="material-icons" aria-hidden="true">content_copy</span>
+        <span class="terminal-action-label">Copy log</span>
+      </button>
+      <button type="button" class="terminal-action" id="terminal-clear" disabled
+              aria-label="Clear view" title="Clear this view without deleting saved logs">
+        <span class="material-icons" aria-hidden="true">delete_outline</span>
+        <span class="terminal-action-label">Clear view</span>
+      </button>
     </div>
   </div>
-  <div class="terminal-content" id="terminal-content"></div>
-  <button class="terminal-jump" id="terminal-jump" title="Resume auto-scroll">
-    <span class="material-icons">arrow_downward</span>
-  </button>
+  <div class="terminal-content" id="terminal-content" hidden tabindex="0" role="region" aria-label="Activity updates">
+    <div class="terminal-empty" id="terminal-empty">
+      <span class="material-icons terminal-empty-icon" aria-hidden="true">history</span>
+      <strong>No updates to show</strong>
+      <span>Progress and results from your tasks will appear here.</span>
+    </div>
+    <div id="terminal-entries"><!-- activity entries --></div>
+  </div>
 </div>
 """
 
 _TERMINAL_JS = """\
-(function(){
-  var hdr=document.getElementById('terminal-header');
-  var wrap=document.getElementById('terminal-wrapper');
-  var handle=document.getElementById('terminal-resize');
-  var content=document.getElementById('terminal-content');
-  var jump=document.getElementById('terminal-jump');
-  if(!hdr||!wrap||!handle||!content)return;
+(() => {
+    const byId = id => document.getElementById(`terminal-${id}`);
+    const wrap = byId("wrapper");
+    const toggle = byId("toggle");
+    const handle = byId("resize");
+    const content = byId("content");
+    const entries = byId("entries");
+    const empty = byId("empty");
+    const summary = byId("status");
+    const badge = byId("badge");
+    const badgeText = byId("badge-text");
+    const stop = byId("stop-btn");
+    const actions = byId("actions");
+    const copyAll = byId("copy-all");
+    const clear = byId("clear");
+    const jump = byId("jump");
+    let following = true;
 
-  // Follow-the-tail state, shared with the server-driven append helpers below.
-  window.__termState=window.__termState||{stick:true};
-
-  // Reserve just enough page bottom-padding to clear the fixed terminal: a small gap
-  // when collapsed, the panel height when expanded. Avoids a phantom vertical scrollbar
-  // over empty space (visible on Windows; hidden by macOS overlay scrollbars).
-  function updateClearance(){
-    var h=wrap.classList.contains('terminal-collapsed')?64:(wrap.offsetHeight+24);
-    document.documentElement.style.setProperty('--terminal-clearance',h+'px');
-  }
-  updateClearance();
-  wrap.addEventListener('transitionend',updateClearance);
-  window.addEventListener('resize',updateClearance);
-
-  function atBottom(){
-    return content.scrollHeight-content.scrollTop-content.clientHeight<24;
-  }
-  function syncJump(){
-    if(jump)jump.classList.toggle('terminal-jump-visible',!window.__termState.stick);
-  }
-
-  function setCollapsed(collapsed){
-    wrap.classList.toggle('terminal-collapsed',collapsed);
-    updateClearance();
-    if(!collapsed&&window.__termState.stick){
-      content.scrollTop=content.scrollHeight;
+    function syncScroll() {
+        if (following && !content.hidden) content.scrollTop = content.scrollHeight;
+        jump.hidden = following;
     }
-  }
-  window.__termExpand=function(){
-    window.__termState.stick=true;
-    syncJump();
-    setCollapsed(false);
-  };
-  var url=new URL(window.location.href);
-  if(url.searchParams.get('terminal')==='open'){
-    window.__termExpand();
-    url.searchParams.delete('terminal');
-    window.history.replaceState(window.history.state,'',url);
-  }
-  hdr.addEventListener('click',function(){
-    setCollapsed(!wrap.classList.contains('terminal-collapsed'));
-  });
-  document.getElementById('terminal-stop-btn')?.addEventListener('click',function(e){
-    e.stopPropagation();
-    fetch('/api/cancel-task',{method:'POST'});
-    this.style.display='none';
-  });
 
-  // Pause auto-scroll when the user scrolls up; resume when back at the bottom.
-  content.addEventListener('scroll',function(){
-    window.__termState.stick=atBottom();
-    syncJump();
-  });
-  if(jump){
-    jump.addEventListener('click',function(e){
-      e.stopPropagation();
-      window.__termState.stick=true;
-      content.scrollTop=content.scrollHeight;
-      syncJump();
+    function syncEntries() {
+        const count = entries.children.length;
+        empty.hidden = count > 0;
+        copyAll.disabled = clear.disabled = !count;
+        summary.textContent = count ? `${count} ${count === 1 ? "update" : "updates"}` : "No updates yet";
+        syncScroll();
+    }
+
+    function setCollapsed(collapsed) {
+        wrap.classList.toggle("terminal-collapsed", collapsed);
+        toggle.setAttribute("aria-expanded", String(!collapsed));
+        content.hidden = handle.hidden = actions.hidden = collapsed;
+        syncScroll();
+    }
+
+    window.__termExpand = () => {
+        following = true;
+        setCollapsed(false);
+    };
+    window.__termAppend = html => {
+        entries.insertAdjacentHTML("beforeend", html);
+        syncEntries();
+    };
+    window.__termTask = (label, canStop) => {
+        badge.hidden = !label;
+        summary.hidden = Boolean(label);
+        if (badgeText.textContent !== label) badge.title = badgeText.textContent = label;
+        stop.hidden = !canStop;
+    };
+    toggle.addEventListener("click", () => setCollapsed(!content.hidden));
+    content.addEventListener("scroll", () => {
+        if (content.hidden) return;
+        following = content.scrollHeight - content.scrollTop - content.clientHeight < 24;
+        jump.hidden = following;
     });
-  }
-
-  // Append/replace helpers used by the polling loop — only scroll when sticking.
-  window.__termAppend=function(html){
-    content.insertAdjacentHTML('beforeend',html);
-    if(window.__termState.stick){content.scrollTop=content.scrollHeight;}
-    syncJump();
-  };
-  window.__termSet=function(html){
-    content.innerHTML=html;
-    if(window.__termState.stick){content.scrollTop=content.scrollHeight;}
-    syncJump();
-  };
-
-  // Copy the entire log to the clipboard.
-  var copyAll=document.getElementById('terminal-copy-all');
-  if(copyAll){
-    copyAll.addEventListener('click',function(e){
-      e.stopPropagation();
-      var lines=[];
-      content.querySelectorAll('.terminal-line').forEach(function(ln){
-        var t=ln.querySelector('.terminal-time');
-        var c=ln.querySelector('.terminal-cat');
-        var m=ln.querySelector('.terminal-msg');
-        lines.push(((t?t.textContent:'')+'  '+(c?c.textContent.toUpperCase():'')+
-                    '  '+(m?m.textContent:'')).replace(/\\s+$/,''));
-      });
-      var text=lines.join('\\n');
-      if(navigator.clipboard&&navigator.clipboard.writeText){
-        navigator.clipboard.writeText(text);
-      }
-      copyAll.textContent='check';
-      setTimeout(function(){copyAll.textContent='content_copy';},900);
+    jump.addEventListener("click", () => {
+        content.focus({preventScroll: true});
+        following = true;
+        syncScroll();
     });
-  }
-
-  // Clear the log (and resume following the tail).
-  var clearBtn=document.getElementById('terminal-clear');
-  if(clearBtn){
-    clearBtn.addEventListener('click',function(e){
-      e.stopPropagation();
-      content.innerHTML='';
-      window.__termState.stick=true;
-      syncJump();
+    clear.addEventListener("click", () => {
+        entries.replaceChildren();
+        content.focus({preventScroll: true});
+        following = true;
+        syncEntries();
     });
-  }
 
-  var dragging=false,startY=0,startH=0;
-  handle.addEventListener('mousedown',function(e){
-    e.preventDefault();
-    if(wrap.classList.contains('terminal-collapsed'))return;
-    dragging=true;startY=e.clientY;
-    startH=wrap.offsetHeight;
-    document.body.style.cursor='ns-resize';
-    document.body.style.userSelect='none';
-  });
-  window.addEventListener('mousemove',function(e){
-    if(!dragging)return;
-    var h=startH+(startY-e.clientY);
-    if(h<60)h=60;if(h>window.innerHeight*0.7)h=window.innerHeight*0.7;
-    wrap.style.height=h+'px';
-    updateClearance();
-  });
-  window.addEventListener('mouseup',function(){
-    if(!dragging)return;
-    dragging=false;
-    document.body.style.cursor='';
-    document.body.style.userSelect='';
-  });
+    function notify(message, type) {
+        Quasar.Notify.create({message, type, position: "top"});
+    }
+
+    function logText(row) {
+        const time = row.querySelector(".terminal-time").textContent;
+        const message = row.querySelector(".terminal-msg").textContent;
+        return `${time}  ${row.dataset.category.toUpperCase()}  ${message}`;
+    }
+
+    async function copy(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch (error) {
+            console.warn("Could not copy activity:", error);
+            notify("Clipboard unavailable. Select and copy the activity text instead.", "warning");
+            return;
+        }
+        notify("Copied to clipboard.", "positive");
+    }
+
+    copyAll.addEventListener("click", () => copy(Array.from(entries.children, logText).join("\\n")));
+    entries.addEventListener("click", event => {
+        const button = event.target.closest(".terminal-copy");
+        if (button) copy(logText(button.closest(".terminal-line")));
+    });
+    stop.addEventListener("click", async () => {
+        stop.disabled = true;
+        try {
+            const response = await fetch("/api/cancel-task", {method: "POST"});
+            if (!response.ok) throw new Error(`Stop returned HTTP ${response.status}`);
+            stop.hidden = true;
+        } catch (error) {
+            console.warn("Could not stop activity:", error);
+            notify("Could not request a stop. Try again.", "warning");
+        } finally {
+            stop.disabled = false;
+        }
+    });
+
+    const maxHeight = () => Math.floor(window.innerHeight * 0.7);
+    const minHeight = () => Math.min(144, maxHeight());
+    function setHeight(height) {
+        const size = Math.min(maxHeight(), Math.max(minHeight(), height));
+        wrap.style.setProperty("--activity-open-height", `${size}px`);
+    }
+
+    let startY, startHeight;
+    handle.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        handle.focus({preventScroll: true});
+        handle.setPointerCapture(event.pointerId);
+        startY = event.clientY;
+        startHeight = wrap.offsetHeight;
+    });
+    handle.addEventListener("pointermove", event => {
+        if (handle.hasPointerCapture(event.pointerId)) setHeight(startHeight + startY - event.clientY);
+    });
+    handle.addEventListener("keydown", event => {
+        const heights = {
+            ArrowUp: wrap.offsetHeight + 24, ArrowDown: wrap.offsetHeight - 24,
+            Home: minHeight(), End: maxHeight(),
+        };
+        if (!Object.hasOwn(heights, event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setHeight(heights[event.key]);
+    });
+    new ResizeObserver(() => {
+        if (content.hidden) return;
+        handle.setAttribute("aria-valuemin", minHeight());
+        handle.setAttribute("aria-valuemax", maxHeight());
+        handle.setAttribute("aria-valuenow", wrap.offsetHeight);
+        syncScroll();
+    }).observe(wrap);
+
+    syncEntries();
+    toggle.disabled = false;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("terminal") === "open") {
+        window.__termExpand();
+        url.searchParams.delete("terminal");
+        window.history.replaceState(window.history.state, "", url);
+    }
 })();
 """
 
 
 def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | None = None):
-    """Inject the live terminal panel at the bottom of every page."""
-    ui.html(_TERMINAL_HTML)
-    ui.run_javascript(_TERMINAL_JS)
-
+    """Dock the live activity panel below the page content."""
     entries, count = activity_log.get_entries_since(0)
-    if entries:
-        html_str = _format_terminal_entries(entries)
-        ui.run_javascript(
-            'if(window.__termSet){window.__termSet(' + json.dumps(html_str) + ');}'
-            'else{var el=document.getElementById("terminal-content");'
-            'if(el){el.innerHTML=' + json.dumps(html_str) + ';el.scrollTop=el.scrollHeight;}}'
-        )
+    with ui.footer(wrap=False).classes("activity-footer"):
+        ui.html(
+            _TERMINAL_HTML.replace("<!-- activity entries -->", _format_terminal_entries(entries)),
+            sanitize=False,
+        ).classes("w-full")
+    ui.run_javascript(_TERMINAL_JS)
 
     seen = [count]
     shown_pause: Future[bool] | None = None
@@ -1108,13 +1140,7 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
                         "or sign in manually in the browser to continue.",
                         type="warning", timeout=0, close_button=True,
                     )
-            html_str = _format_terminal_entries(new_entries)
-            js.append(
-                'if(window.__termAppend){window.__termAppend(' + json.dumps(html_str) + ');}'
-                'else{var tc=document.getElementById("terminal-content");'
-                'if(tc){tc.insertAdjacentHTML("beforeend",' + json.dumps(html_str) + ');'
-                'tc.scrollTop=tc.scrollHeight;}}'
-            )
+            js.append(f"window.__termAppend({json.dumps(_format_terminal_entries(new_entries))});")
             seen[0] = new_count
 
         active = state["active_task"]
@@ -1122,24 +1148,11 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
         if (progress := state["progress"]) is not None:
             percent = 100 if progress == 1.0 else min(99, round(progress * 100))
             details.insert(0, f"{percent}%")
-        if active:
-            badge_text = f"{active} ({', '.join(details)})" if details else active
-            show_stop = "none" if state["cancel_requested"] else "inline"
-            js.append(
-                'var b=document.getElementById("terminal-badge");'
-                'if(b)b.classList.add("terminal-badge-active");'
-                f'var bt=document.getElementById("terminal-badge-text");'
-                f'if(bt)bt.textContent={json.dumps(badge_text)};'
-                'var sb=document.getElementById("terminal-stop-btn");'
-                f'if(sb)sb.style.display="{show_stop}";'
-            )
-        else:
-            js.append(
-                'var b=document.getElementById("terminal-badge");'
-                'if(b)b.classList.remove("terminal-badge-active");'
-                'var sb=document.getElementById("terminal-stop-btn");'
-                'if(sb)sb.style.display="none";'
-            )
+        stopping = state["cancel_requested"]
+        badge_text = f"{active} ({', '.join(details)})" if active and details else active
+        if active and stopping:
+            badge_text = f"Stopping {active}..."
+        js.append(f"window.__termTask({json.dumps(badge_text)}, {json.dumps(bool(active) and not stopping)});")
 
         if update_activity:
             update_activity(
@@ -1181,7 +1194,7 @@ def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
             ui.label("Oracle automation paused").classes("text-lg font-bold")
             ui.label(f"{task_name} — {step}").classes("font-semibold")
             ui.label(
-                "Review the error in the Status panel below. Correct it in Chromium or Settings, "
+                "Review the error in Activity below. Correct it in Chromium or Settings, "
                 "then choose Try Again to resume, or Cancel Operation to stop."
             )
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1191,12 +1204,25 @@ def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
     return dialog
 
 
+_ACTIVITY_CATEGORY_LABELS = {
+    "info": "Update",
+    "step": "Progress",
+    "llm": "Receipt AI",
+    "cache": "Saved result",
+    "match": "Matching",
+    "warning": "Needs attention",
+    "error": "Error",
+    "success": "Complete",
+}
+
+
 def _format_terminal_entries(entries: list[LogEntry]) -> str:
-    """Render log entries as terminal HTML lines."""
+    """Render activity entries, keeping their original categories for copying."""
     parts: list[str] = []
     for e in entries:
         ts = time.strftime("%H:%M:%S", time.localtime(e.timestamp))
-        cat = e.category
+        cat = escape(e.category)
+        label = escape(_ACTIVITY_CATEGORY_LABELS.get(e.category, e.category.capitalize()))
         msg = escape(e.message)
         if e.receipt_path is not None:
             target = _activity_target("/documents", receipt=_receipt_activity_key(e.receipt_path), terminal="open")
@@ -1206,17 +1232,14 @@ def _format_terminal_entries(entries: list[LogEntry]) -> str:
             )
         else:
             message_html = f'<span class="terminal-msg">{msg}</span>'
-        raw_text = f"{ts}  {cat.upper()}  {e.message}"
-        # Use JSON encoding for safe embedding in onclick attribute
-        raw_js = json.dumps(raw_text)
         parts.append(
-            f'<div class="terminal-line terminal-{cat}">'
+            f'<div class="terminal-line terminal-{cat}" data-category="{cat}">'
             f'<span class="terminal-time">{ts}</span>'
-            f'<span class="terminal-cat">{cat}</span>'
+            f'<span class="terminal-cat">{label}</span>'
             f'{message_html}'
-            f'<span class="terminal-copy" title="Copy" onclick="navigator.clipboard.writeText({escape(raw_js)});'
-            f'this.textContent=&quot;check&quot;;setTimeout(()=>this.textContent=&quot;content_copy&quot;,800)"'
-            f'>content_copy</span>'
+            '<button type="button" class="terminal-action terminal-copy" '
+            'aria-label="Copy activity update" title="Copy this update">'
+            '<span class="material-icons" aria-hidden="true">content_copy</span></button>'
             f'</div>'
         )
     return "".join(parts)
@@ -1320,7 +1343,7 @@ _GOOGLE_FONTS_HTML = (
     '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
     '<link rel="stylesheet"'
     ' href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700'
-    "&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    "&display=swap"
     '" media="print" onload="this.media=\'all\'">'
 )
 
@@ -1439,8 +1462,6 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
 }
 .nicegui-content:has(> .detail-workspace-shell) { gap: 0; }
 .nicegui-content:has(> .detail-workspace-shell) > .report-header-bar {
-    width: 100%;
-    flex-wrap: wrap;
     padding-inline: clamp(12px, 2vw, 24px);
 }
 .detail-workspace {
@@ -1461,8 +1482,7 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
     position: sticky;
     top: var(--table-sticky-top, 0px);
     width: clamp(var(--detail-rail-min), var(--detail-rail-width, 440px), calc(100% - var(--detail-list-min)));
-    /* The page clearance includes 24px beyond the fixed Status panel. */
-    height: max(48px, calc(100dvh - var(--table-sticky-top, 0px) - var(--terminal-clearance, 64px) + 24px));
+    height: max(48px, calc(100dvh - var(--table-sticky-top, 0px) - var(--activity-panel-height, 0px)));
     box-sizing: border-box;
     border-inline-start: 1px solid var(--border-default);
     background: var(--bg-card);
@@ -1497,7 +1517,7 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
         position: fixed;
         top: auto;
         inset-inline-end: 0;
-        inset-block-end: calc(var(--terminal-clearance, 64px) - 24px);
+        inset-block-end: var(--activity-panel-height, 0px);
         width: min(100%, 440px);
         max-height: 55dvh;
         z-index: 12;
@@ -1538,9 +1558,7 @@ html.ea-dark .q-drawer--left { background: #0f172a !important; border-right: 1px
 .page-container {
     max-width: 1400px;
     margin: 0 auto;
-    /* Bottom clearance tracks the live terminal height (collapsed by default) so the
-       window doesn't show a vertical scrollbar over empty space on Windows. */
-    padding: 32px 40px var(--terminal-clearance, 64px);
+    padding: 32px 40px 24px;
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
@@ -2043,13 +2061,15 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 .report-header-bar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    width: 100%;
     gap: 12px;
     padding: 10px 28px;
     background: var(--bg-card);
     border-bottom: 1px solid var(--border-default);
     position: sticky;
     top: var(--app-header-height, 0px);
-    z-index: 5;
+    z-index: 30; /* Keep report controls above the scrolling column headers and menus. */
 }
 .report-step-indicator {
     display: inline-flex;
@@ -2155,189 +2175,194 @@ html.ea-dark .q-drawer .nav-section-title { color: #475569; }
 .report-inline-select .q-field__control:before { border: none !important; }
 .report-inline-select .q-field__control:after { border: none !important; }
 
-/* ---- Terminal Panel (footer) ---- */
+/* ---- Activity panel ---- */
 
+.activity-footer {
+    --activity-accent: #1d4ed8;
+    padding: 0;
+    color: var(--text-primary);
+    background: var(--bg-card);
+    border-top: 1px solid var(--border-default);
+    box-shadow: 0 -4px 18px rgba(15, 23, 42, 0.10);
+}
+html.ea-dark .activity-footer { --activity-accent: #93c5fd; }
 .terminal-wrapper {
-    position: fixed;
-    bottom: 0;
-    left: 170px;
-    right: 0;
-    z-index: 100;
-    height: 260px;
+    container-type: inline-size;
+    height: min(var(--activity-open-height, 280px), 70dvh);
     display: flex;
     flex-direction: column;
-    box-shadow: 0 -2px 16px rgba(0,0,0,0.25);
-    transition: height 0.25s ease;
 }
-.terminal-collapsed {
-    height: 40px !important;
-    overflow: hidden;
-}
+.terminal-collapsed { height: auto; }
 .terminal-resize {
-    height: 5px;
+    flex: 0 0 10px;
     cursor: ns-resize;
-    background: transparent;
-    flex-shrink: 0;
+    touch-action: none;
+    user-select: none;
     position: relative;
 }
 .terminal-resize::after {
-    content: '';
+    content: "";
     position: absolute;
-    left: 50%; top: 50%;
-    transform: translate(-50%,-50%);
-    width: 36px; height: 3px;
-    border-radius: 2px;
-    background: #475569;
-    opacity: 0;
-    transition: opacity 0.15s;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 32px;
+    height: 3px;
+    border-radius: 4px;
+    background: var(--border-default);
 }
-.terminal-resize:hover::after { opacity: 1; }
-.terminal-collapsed .terminal-resize { display: none; }
+.terminal-resize:is(:hover, :active, :focus-visible)::after { background: var(--activity-accent); }
 .terminal-header {
-    background: #1e293b;
-    padding: 8px 20px;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 4px;
+    flex: none;
+    padding: 3px clamp(8px, 2cqw, 20px) 4px;
+}
+.terminal-disclosure, .terminal-action {
+    align-items: center;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-body);
     cursor: pointer;
-    border-top: 1px solid #334155;
-    user-select: none;
-    flex-shrink: 0;
-    min-height: 38px;
-    box-sizing: border-box;
+    font: inherit;
 }
-.terminal-header:hover { background: #253347; }
-.terminal-icon { color: #64748b; font-size: 1rem; }
-.terminal-title {
-    color: #e2e8f0; font-size: 0.8rem; font-weight: 600; letter-spacing: 0.02em;
-    flex-shrink: 0;
+.terminal-disclosure {
+    display: flex;
+    flex: 1;
+    gap: 8px;
+    min-width: 0;
+    min-height: 36px;
+    padding: 0 8px;
+    font-size: 0.875rem;
+    text-align: start;
 }
-
-@keyframes terminal-pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
+.terminal-disclosure:hover, .terminal-action:hover:enabled { background: var(--bg-row-hover); }
+.terminal-wrapper :focus-visible {
+    outline: 2px solid var(--activity-accent);
+    outline-offset: -2px;
 }
-.terminal-badge {
-    display: none;
+.terminal-icon {
+    border-radius: 8px;
+    padding: 5px;
+    background: var(--bg-row-selected);
+    color: var(--activity-accent);
+    font-size: 18px;
+}
+.terminal-title { color: var(--text-primary); font-weight: 650; }
+.terminal-toggle { margin-inline-start: auto; font-size: 20px; color: var(--text-muted); }
+.terminal-disclosure[aria-expanded="true"] .terminal-toggle { transform: rotate(180deg); }
+.terminal-status, #terminal-badge-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.terminal-status { color: var(--text-muted); font-size: 0.78rem; }
+.terminal-badge:not([hidden]) {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 2px 10px;
-    border-radius: 20px;
-    font-size: 0.68rem;
+    min-width: 0;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--bg-row-selected);
+    color: var(--activity-accent);
+    font-size: 0.75rem;
     font-weight: 600;
-    background: #1e3a5f;
-    color: #60a5fa;
-    margin-left: 8px;
-}
-.terminal-badge-active {
-    display: inline-flex;
-    animation: terminal-pulse 1.5s ease-in-out infinite;
 }
 .terminal-badge-dot {
-    width: 6px; height: 6px; border-radius: 50%; background: #60a5fa; flex-shrink: 0;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    flex: none;
 }
-.terminal-status {
-    color: #64748b; font-size: 0.72rem; margin-left: auto;
-    font-family: 'JetBrains Mono', monospace;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.terminal-actions:not([hidden]) { display: flex; align-items: center; gap: 2px; }
+.terminal-action:not([hidden]) {
+    display: inline-flex;
+    justify-content: center;
+    flex: none;
+    gap: 6px;
+    min-width: 32px;
+    min-height: 34px;
+    padding: 0 8px;
+    white-space: nowrap;
+    font-size: 0.78rem;
+    font-weight: 600;
 }
-.terminal-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.terminal-action-btn {
-    color: #64748b;
-    cursor: pointer;
-    font-size: 1rem;
-    border-radius: 4px;
-    padding: 2px;
-    transition: color 0.15s, background 0.15s;
-}
-.terminal-action-btn:hover { color: #e2e8f0; background: #334155; }
-.terminal-toggle {
-    transition: transform 0.3s;
-}
-.terminal-collapsed .terminal-toggle { transform: rotate(180deg); }
+.terminal-action .material-icons { font-size: 17px; }
+.terminal-action:disabled { opacity: 0.45; cursor: default; }
+.terminal-stop { color: var(--badge-low-color); }
+.terminal-jump { color: var(--activity-accent); }
 .terminal-content {
-    background: #0f172a;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 6px 0;
-    font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', monospace;
-    font-size: 0.78rem;
-    line-height: 1.6;
+    overscroll-behavior-y: contain;
+    padding: 4px clamp(8px, 2cqw, 20px);
+    border-top: 1px solid var(--border-default);
+    background: var(--bg-surface);
     user-select: text;
-    -webkit-user-select: text;
 }
-.terminal-collapsed .terminal-content {
-    display: none;
-}
-.terminal-content::-webkit-scrollbar { width: 6px; }
-.terminal-content::-webkit-scrollbar-track { background: transparent; }
-.terminal-content::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
-.terminal-content::-webkit-scrollbar-thumb:hover { background: #475569; }
-.terminal-jump {
-    position: absolute;
-    right: 18px;
-    bottom: 14px;
-    z-index: 5;
-    display: none;
+.terminal-empty:not([hidden]) {
+    display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    width: 32px; height: 32px;
-    padding: 0;
-    border: none;
-    border-radius: 50%;
-    background: #2563eb;
-    color: #fff;
-    cursor: pointer;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.4);
-    opacity: 0.9;
-    transition: opacity 0.15s, transform 0.15s, background 0.15s;
+    gap: 4px;
+    min-height: 100%;
+    padding: 12px;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    text-align: center;
 }
-.terminal-jump:hover { opacity: 1; background: #1d4ed8; transform: translateY(-1px); }
-.terminal-jump .material-icons { font-size: 18px; }
-.terminal-jump-visible { display: inline-flex; }
-.terminal-collapsed .terminal-jump { display: none !important; }
+.terminal-empty strong { color: var(--text-primary); font-size: 0.9rem; }
+.terminal-empty-icon { color: var(--activity-accent); font-size: 24px; }
 .terminal-line {
-    padding: 1px 20px;
-    display: flex;
-    gap: 10px;
-    align-items: baseline;
+    display: grid;
+    grid-template-columns: 4rem 7rem minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border-default);
+    color: var(--text-body);
+    font-size: 0.85rem;
+    line-height: 1.45;
 }
-.terminal-line:hover { background: rgba(255,255,255,0.02); }
-.terminal-time {
-    color: #475569; flex-shrink: 0; font-size: 0.72rem; min-width: 62px;
-}
+.terminal-line:last-child { border-bottom: 0; }
+.terminal-line:hover, .terminal-line:focus-within { background: var(--bg-row-hover); }
+.terminal-time { color: var(--text-muted); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .terminal-cat {
-    flex-shrink: 0; font-weight: 600; font-size: 0.72rem;
-    min-width: 58px; text-transform: uppercase; letter-spacing: 0.03em;
+    justify-self: start;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--badge-unmatched-bg);
+    color: var(--text-muted);
+    font-weight: 600;
+    font-size: 0.72rem;
 }
-.terminal-msg { color: #cbd5e1; word-break: break-word; }
-.terminal-link { text-decoration: underline; text-decoration-color: #60a5fa; text-underline-offset: 2px; }
-.terminal-link:hover { text-decoration-color: currentColor; }
-.terminal-link:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
-.terminal-copy {
-    font-family: 'Material Icons'; font-size: 14px; color: #475569;
-    cursor: pointer; opacity: 0; transition: opacity 0.15s;
-    flex-shrink: 0; margin-left: auto; padding: 0 4px;
-    user-select: none;
+.terminal-msg { overflow-wrap: anywhere; white-space: pre-wrap; }
+.terminal-link { color: var(--activity-accent); text-decoration: underline; text-underline-offset: 2px; }
+.terminal-action.terminal-copy { color: var(--text-muted); min-height: 30px; }
+@media (hover: hover) {
+    .terminal-line:not(:hover, :focus-within) .terminal-copy { opacity: 0; }
 }
-.terminal-line:hover .terminal-copy { opacity: 0.7; }
-.terminal-copy:hover { opacity: 1 !important; color: #94a3b8; }
-
-.terminal-llm .terminal-cat { color: #60a5fa; }
-.terminal-llm .terminal-msg { color: #93c5fd; }
-.terminal-cache .terminal-cat { color: #4ade80; }
-.terminal-cache .terminal-msg { color: #86efac; }
-.terminal-match .terminal-cat { color: #a78bfa; }
-.terminal-match .terminal-msg { color: #c4b5fd; }
-.terminal-error .terminal-cat { color: #f87171; }
-.terminal-error .terminal-msg { color: #fca5a5; }
-.terminal-info .terminal-cat { color: #94a3b8; }
-.terminal-info .terminal-msg { color: #cbd5e1; }
-.terminal-step .terminal-cat { color: #fbbf24; }
-.terminal-step .terminal-msg { color: #fde68a; font-weight: 500; }
-.terminal-success .terminal-cat { color: #34d399; }
-.terminal-success .terminal-msg { color: #6ee7b7; }
+.terminal-success .terminal-cat {
+    background: var(--badge-high-bg); color: var(--badge-high-color);
+}
+.terminal-warning .terminal-cat {
+    background: var(--badge-medium-bg); color: var(--badge-medium-color);
+}
+.terminal-error .terminal-cat {
+    background: var(--badge-low-bg); color: var(--badge-low-color);
+}
+@container (max-width: 560px) {
+    .terminal-action-label { display: none; }
+    .terminal-line { grid-template-columns: auto minmax(0, 1fr) auto; }
+    .terminal-msg { grid-column: 1 / 3; grid-row: 2; }
+    .terminal-copy { grid-column: 3; grid-row: 1 / 3; }
+}
 
 /* ---- Receipt and matching row activity ---- */
 
@@ -2706,7 +2731,7 @@ def shared_header(nav_drawer=None, *, report_id: str = "") -> Callable[[dict[str
                             local_tag = ui.label("Local Qwen").classes("activity-banner-detail text-xs")
                         task_detail = ui.label("").classes("activity-banner-detail text-xs")
                 with ui.row().classes("ml-auto items-center flex-nowrap gap-1"):
-                    ui.button("Open Status", icon="terminal", on_click=open_active_work, color=None).props(
+                    ui.button("View activity", icon="timeline", on_click=open_active_work, color=None).props(
                         "flat dense no-caps"
                     ).classes("activity-banner-open")
                     cancel_button = ui.button("Cancel", on_click=cancel_active_work, color=None).props(
@@ -2748,7 +2773,7 @@ def shared_nav(active: str, report_id: str = ""):
     Quasar's breakpoint prop auto-hides the drawer on narrow viewports.
     """
     _REPORT_NAV_PAGES = {"documents", "transactions", "cash", "mileage", "matching", "submit"}
-    drawer = ui.left_drawer(fixed=True, bordered=False).classes(
+    drawer = ui.left_drawer(fixed=True, bordered=False, bottom_corner=True).classes(
         ""
     ).props('width=170 :breakpoint=768')
     with drawer:
@@ -3243,21 +3268,26 @@ _THEME_SWITCHER_HTML = """
 """
 
 
-_TABLE_STICKY_TOP_JS = """
+_PAGE_LAYOUT_JS = """
 (() => {
     const header = document.querySelector(".ea-header");
     const reportHeader = document.querySelector(".report-header-bar");
+    const footer = document.querySelector(".activity-footer");
+    const height = element => element?.getBoundingClientRect().height ?? 0;
     const style = document.documentElement.style;
-    function sync() {
-        const headerHeight = header?.getBoundingClientRect().height ?? 0;
-        const reportHeight = reportHeader?.getBoundingClientRect().height ?? 0;
+
+    function syncLayout() {
+        const headerHeight = height(header);
         style.setProperty("--app-header-height", `${headerHeight}px`);
-        style.setProperty("--table-sticky-top", `${headerHeight + reportHeight}px`);
+        style.setProperty("--table-sticky-top", `${headerHeight + height(reportHeader)}px`);
+        style.setProperty("--activity-panel-height", `${height(footer)}px`);
     }
-    const observer = new ResizeObserver(() => requestAnimationFrame(sync));
-    if (header) observer.observe(header);
-    if (reportHeader) observer.observe(reportHeader);
-    sync();
+
+    const observer = new ResizeObserver(() => requestAnimationFrame(syncLayout));
+    for (const element of [header, reportHeader, footer]) {
+        if (element) observer.observe(element);
+    }
+    syncLayout();
 })();
 """
 
@@ -3273,8 +3303,7 @@ def page_frame(active: str, report_id: str = "") -> ui.select | None:
     nav_drawer = shared_nav(active, report_id)
     _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
-    if active in {"Documents", "Matching", "Transactions"}:
-        ui.run_javascript(_TABLE_STICKY_TOP_JS)
+    ui.run_javascript(_PAGE_LAYOUT_JS)
     if active not in {"Dashboard", "Settings", "History", "Documents"} and not svc.credentials_ready():
         ui.navigate.to("/settings")
     return report_select
@@ -8106,7 +8135,7 @@ def page_submit(request: Request):
             activity_log.emit("step", f"Submitting report: {report_name}")
             ui.notify(
                 "Browser automation triggered. The Chromium browser will open and "
-                "navigate through the Oracle wizard. Check the Status panel for progress.",
+                "navigate through the Oracle wizard. Check Activity for progress.",
                 type="info",
                 timeout=8000,
             )
