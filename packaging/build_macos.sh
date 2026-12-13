@@ -37,6 +37,7 @@ python -m pip install -q -r requirements.txt -r requirements-build.txt
 
 python "$ROOT/packaging/prepare_receipt_ocr.py" --orientation-only
 python -m unittest discover -s tests -p "test_receipt_orientation.py"
+python -m unittest discover -s tests -p "test_receipt_date_roles.py"
 python "$ROOT/packaging/generate_icons.py"
 python "$ROOT/packaging/generate_dmg_background.py"
 

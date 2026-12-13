@@ -269,6 +269,16 @@ def _float_safe(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def purchase_date_review_message(scan: dict) -> str:
+    if scan.get("date_basis") == "hotel_bill":
+        return "The bill date agrees with checkout. Confirm when the card was charged."
+    if scan.get("date_basis") == "hotel_checkout":
+        return "Using checkout as a suggested date. Confirm when the card was charged."
+    if scan.get("date_from_enhanced_ocr"):
+        return "Two sharpened views agreed on the date. Please check the original."
+    return "Confirm the transcribed purchase date"
+
+
 def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
     vendor = parsed.get("vendor")
     amount = _float_safe(str(parsed.get("total_amount")), math.nan)
@@ -300,7 +310,7 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
     if parsed.get("currency_inferred"):
         details.append("Confirm currency inferred from seller location")
     if parsed.get("date_source") == "transcription_unverified":
-        details.append("Confirm the transcribed purchase date")
+        details.append(purchase_date_review_message(parsed))
     if parsed.get("total_reconciled"):
         details.append("Confirm tipped total recovered from printed amounts")
     if conflicts:
@@ -2608,6 +2618,7 @@ class ExpenseService:
                         a.pop("vendor_english", None)
                     if "receipt_date" in updates:
                         a.pop("date_from_enhanced_ocr", None)
+                        a.pop("date_basis", None)
                         day = str(updates["receipt_date"] or "").strip()
                         if day and not _valid_manual_day(day):
                             return False

@@ -71,6 +71,7 @@ from web.service import (
     ReceiptDoc,
     ReportReadiness,
     TransactionRow,
+    purchase_date_review_message,
 )
 from web.activity_log import LogEntry, ReceiptScanState, activity_log
 from web.manual_expenses import ManualExpenseStore
@@ -4595,15 +4596,16 @@ async def page_documents(request: Request):
                         date_input.on("keydown.enter", _save_date)
 
                     if isinstance(literal := raw.get("printed_date"), str) and literal.strip() and literal != doc.date:
-                        label = "First reading" if raw.get("date_from_enhanced_ocr") else "Transcribed date"
+                        label = "First reading" if raw.get("date_from_enhanced_ocr") or raw.get("date_basis") else "Transcribed date"
                         ui.label(f"{label}: {literal[:160]}").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "seller_locale":
                         ui.label("Date order from the printed seller location or format").classes("text-xs text-slate-500")
                     if raw.get("date_source") == "transcription_unverified":
-                        message = (
-                            "Two sharpened views agreed on the date. Please check the original."
-                            if raw.get("date_from_enhanced_ocr") else "Verify the transcribed date against the receipt"
-                        )
+                        ui.label(purchase_date_review_message(raw)).classes("text-xs text-slate-500")
+                    elif doc.analyzed and not doc.date and not raw.get("date_edited"):
+                        message = "No purchase date verified."
+                        if doc.photo_taken_date:
+                            message += " The photo date can still help suggest a match."
                         ui.label(message).classes("text-xs text-slate-500")
                     if doc.photo_taken_date:
                         ui.label(f"Photo taken: {doc.photo_taken_date}").classes("text-xs text-slate-500")

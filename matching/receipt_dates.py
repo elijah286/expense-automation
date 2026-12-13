@@ -359,6 +359,18 @@ def read_printed_date(value: object, *, seller_territory: str = "") -> str:
     return _plausible_purchase_day(dates) if dates else ""
 
 
+def agreeing_printed_day(first: object, second: object, *, seller_territory: str = "") -> str:
+    """Resolve a localized date only when two complete printed readings intersect on one day."""
+    if not isinstance(first, str) or not isinstance(second, str):
+        return ""
+    _, region, locale, _ = _header_hints("", seller_territory)
+    a, b = (
+        _date_candidates(_normalized(value.strip()[:160]), region=region, locale=locale)
+        for value in (first, second)
+    )
+    return _plausible_purchase_day(a & b) if a and b else ""
+
+
 def date_from_literal(
     value: object, text: str, *, seller_territory: str = "", require_ocr: bool = True,
 ) -> str:
@@ -415,6 +427,89 @@ _EMBEDDED_STAMP = re.compile(
 )
 _TRANS_DATE = re.compile(r"^trans(?:action)? date\s*:", re.I)
 _ORDERED = re.compile(r"^[\s*=|.-]*ordered\s*:", re.I)
+
+
+# A lodging bill often repeats its checkout day above the line items. A booking
+# confirmation, an itinerary and an unlabelled stay range are not bills.
+_LODGING = re.compile(
+    r"\b(?:folio|room (?:no|number|charge)|stay details|hotel|habitación|chambre|zimmer)\b|房费|房号", re.I,
+)
+_DEPARTURE = re.compile(
+    r"\b(?:departur[eé]|check[ -]?out|salida|départ|abreise|partenza|saída)\b|离店|退房", re.I,
+)
+_BILL_COLUMNS = re.compile(r"\b(?:charges?|credits?|cargos?|débits?|belastung)\b|借方|贷方", re.I)
+_BILL_TOTAL = re.compile(r"\b(?:balance|total|saldo|solde|gesamt(?:betrag)?)\b|余额|合计", re.I)
+_BOOKING = re.compile(
+    r"\b(?:estimated (?:total|cost|average nightly rate)|not yet confirmed|quotation|pro[ -]?forma|"
+    r"booking confirmation|reservation confirmation|reservation cancel(?:led|ed)|itinerary|flight number)\b", re.I,
+)
+_BILL_DATE = re.compile(
+    r"^(?:(?:invoice|bill|folio|statement) date|date|fecha(?: de factura)?|datum|data|日期)\s*[:：-]?\s*", re.I,
+)
+
+
+def is_lodging_bill(text: str) -> bool:
+    """Only use a stay end as a review clue on an itemized account."""
+    return bool(
+        (_LODGING.search(text) or all(re.search(rf"\b{term}\b", text, re.I)
+                                     for term in ("arrival", "charges", "credit", "balance")))
+        and _DEPARTURE.search(text) and _BILL_COLUMNS.search(text)
+        and _BILL_TOTAL.search(text) and re.search(r"\d+[.,]\d{2}\b", text)
+        and not _BOOKING.search(text)
+    )
+
+
+def lodging_bill_date(text: str, *, header: str = "", seller_territory: str = "") -> tuple[str, str] | None:
+    """Distinguish a repeated statement date from a checkout-only suggestion.
+
+    Never let a lower-priority clue resolve conflicting payments or a date
+    format conflict. Read each view separately so columns cannot bleed across
+    the boundary between the original and a focused crop.
+    """
+    text = _normalized(text)
+    if not is_lodging_bill(text) or _PURCHASE_LABEL.search(text):
+        return None
+    if any(_CLOSED.match(line) or _TRANS_DATE.match(line.strip()) or _SALE_TIME_LABEL.match(line.strip())
+           for line in text.splitlines()):
+        return None
+    declared, region, locale, _ = _header_hints(text, seller_territory)
+    if len(declared) > 1:
+        return None
+    order = next(iter(declared), "")
+
+    def days(value: str) -> set[date]:
+        return _date_candidates(value, declared=order, region=region, locale=locale) or set()
+
+    departures: list[set[date]] = []
+    statements: list[set[date]] = []
+    standalone: set[date] = set()
+    for view in (text, _normalized(header)):
+        rows = [line.strip() for line in view.splitlines() if line.strip()]
+        for i, row in enumerate(rows):
+            if label := _DEPARTURE.search(row):
+                value = re.sub(r"^(?:\s|[:：-]|date\b)*", "", row[label.end():], flags=re.I)
+                if not value and i + 1 < len(rows):
+                    value = rows[i + 1]
+                if candidates := days(value):
+                    departures.append(candidates)
+            elif i < 24 and not _NON_PURCHASE_DATE.search(row):
+                if label := _BILL_DATE.match(row):
+                    if candidates := days(row[label.end():]):
+                        statements.append(candidates)
+                elif i == 0 or not _NON_PURCHASE_DATE.search(rows[i - 1]):
+                    # A date above the charges can share a row with a field in
+                    # another column. It can corroborate, never create, a day.
+                    if end := _HEADER_DAY.search(row):
+                        prefix = row[:end.start()].strip()
+                        if not prefix or re.fullmatch(r"(?:company|group|guest) (?:name|code)", prefix, re.I):
+                            standalone.update(days(end[1]))
+    if not departures:
+        return None
+    day = _plausible_purchase_day(set.intersection(*departures, *statements))
+    if not day:
+        return None
+    repeated = statements or date.fromisoformat(day) in standalone
+    return day, "hotel_bill" if repeated else "hotel_checkout"
 
 
 def _register_days(
