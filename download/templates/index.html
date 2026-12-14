@@ -26,7 +26,7 @@
     </p>
 
     <a class="demo-preview" href="{{ demo_url }}" aria-label="Watch the demo of Expense Automator, {{ demo_duration }}">
-      <img src="{{ url_for('static', filename='demo.svg') }}" width="800" height="450" alt="" />
+      <img src="{{ url_for('static', filename='demo-thumbnail.webp') }}" width="1200" height="675" alt="" />
       <span class="demo-play">
         <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
           <path d="M3 3a1.4 1.4 0 0 1 2.1-1.2l10 6a1.4 1.4 0 0 1 0 2.4l-10 6A1.4 1.4 0 0 1 3 15Z"/>
@@ -253,8 +253,8 @@
           <p>Start with a small batch. Check extracted fields against the receipt in Documents, then review possible matches and suggested expense details in Matching. You can select a different receipt or leave an uncertain charge unresolved instead of accepting it.</p>
         </details>
         <details>
-          <summary>How do I get more useful expense descriptions?</summary>
-          <p>Turn on <strong>Generate rich descriptions</strong> in <strong>Settings &rarr; Receipt AI</strong>. The app can use printed items, quantities, and location to suggest a justification for a matched charge. Review it and add any required business purpose before submitting.</p>
+          <summary>How are rich expense descriptions generated?</summary>
+          <p>The app drafts rich descriptions from the receipt details that belong to a matched charge. It can use what was bought, printed quantities, the length of a hotel stay, or a supported location. For example, the receipt above can become &ldquo;Two sandwiches and two coffees in Lyon.&rdquo; Review the draft before it goes into Oracle's <strong>Justification</strong> field. If the receipt doesn't support a useful description, the app uses the expense type label instead.</p>
         </details>
         <details>
           <summary>Does the app send usage statistics?</summary>
