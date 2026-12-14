@@ -1,10 +1,15 @@
 import asyncio
 from dataclasses import replace
+from datetime import date
+from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
+import httpx
 from nicegui import Client, core, ui
 from nicegui.events import GenericEventArguments
 from PIL import Image
@@ -103,6 +108,120 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
                         if call.args[1].__name__ == "_refresh_matches")
         with self.client:
             callback()
+
+    def labels(self):
+        return {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
+
+    def search(self, query):
+        search = next(e for e in self.client.elements.values() if isinstance(e, ui.input))
+        listener = next(e for e in search._event_listeners.values() if e.handler.__name__ == "_on_match_search")
+        with self.client:
+            search._handle_event({"listener_id": listener.id, "args": query})
+
+    async def finish_loading_rates(self):
+        callback = next(call.args[1] for call in self.timers.call_args_list
+                        if call.args[1].__name__ == "_load_matching_rates")
+        with self.client:
+            await callback()
+
+    async def test_usd_total_follows_the_displayed_report_status_and_search(self):
+        lines = [
+            {"line_id": "one", "merchant_name": "Domestic Cafe", "amount": "USD 1,000.30", "currency": "USD"},
+            {"line_id": "two", "merchant_name": "Foreign Hotel", "amount": "MXN 2,000.10", "currency": "MXN",
+             "transaction_date": "05-Jan-2025"},
+            {"line_id": "refund", "merchant_name": "Domestic Refund", "amount": "(10.20) USD", "currency": "USD"},
+            {"line_id": "other", "merchant_name": "Other Report", "amount": "999.00", "currency": "USD"},
+        ]
+        save_expense_lines_cache(self.data_dir, lines)
+        report = self.service.create_expense_report_group("Travel")
+        self.service.assign_transactions_to_report(["one", "two", "refund"], report.id)
+        payload = BytesIO()
+        with ZipFile(payload, "w") as archive:
+            archive.writestr("eurofxref-hist.csv", "Date,USD,MXN,\n2025-01-06,1.2,20,\n2025-01-03,1.1,22,\n")
+        response = httpx.Response(200, content=payload.getvalue(), request=httpx.Request("GET", "https://ecb.example"))
+        self.addCleanup(matching.load_usd_reference_rates.cache_clear)
+        with patch("web.exchange_rates.httpx.get", return_value=response) as download:
+            self.timers.reset_mock()
+            self.build_page(f"report={report.id}&filter=high".encode())
+            self.assertIn("1 of 3 transactions", self.labels())
+            self.assertIn("· USD total: loading exchange rates", self.labels())
+            hotel_label = next(e for e in self.client.elements.values()
+                               if isinstance(e, ui.label) and e.text == "Foreign Hotel")
+            await self.finish_loading_rates()
+            self.assertIn("· Estimated USD total: $100.01", self.labels())
+            self.assertIs(self.client.elements.get(hotel_label.id), hotel_label)
+
+            self.click(self.button("All (3)"))
+            self.assertIn("· Estimated USD total: $1,090.11", self.labels())
+            self.search("domestic")
+            self.assertIn("2 of 3 transactions", self.labels())
+            self.assertIn("· USD total: $990.10", self.labels())
+            self.click(self.button("High Confidence (1)"))
+            self.assertIn("· USD total: $0.00", self.labels())
+            self.search("")
+            self.assertIn("· Estimated USD total: $100.01", self.labels())
+
+            lines[1].update(amount="400.00", transaction_date="2025-01-06")
+            save_expense_lines_cache(self.data_dir, lines)
+            self.poll()
+            self.assertIn("· Estimated USD total: $24.00", self.labels())
+            download.assert_called_once()
+
+    async def test_usd_total_discloses_unconverted_rows_when_rates_fail(self):
+        save_expense_lines_cache(self.data_dir, [
+            {"line_id": "one", "merchant_name": "USD purchase", "amount": "12.30 USD"},
+            {"line_id": "two", "merchant_name": "Foreign purchase", "amount": "25,000", "currency": "JPY",
+             "transaction_date": "2025-01-03"},
+            {"line_id": "unknown", "merchant_name": "Unknown currency", "amount": "99.00"},
+        ])
+        with (
+            patch.object(matching, "load_usd_reference_rates", side_effect=matching.ReferenceRatesUnavailable("Offline")),
+            self.assertLogs(matching.__name__, level="WARNING"),
+        ):
+            self.build_page(b"")
+            await self.finish_loading_rates()
+
+        self.assertIn("· USD total: $12.30 (2 without USD amounts)", self.labels())
+        self.search("foreign")
+        self.assertIn("· USD total unavailable (1 without USD amounts)", self.labels())
+
+    async def test_amount_column_ranks_usd_and_keeps_the_original_in_currency(self):
+        save_expense_lines_cache(self.data_dir, [
+            {"line_id": "one", "amount": "3,066.00 MXN", "currency": "MXN", "transaction_date": "2025-01-03"},
+            {"line_id": "two", "amount": "221.08", "currency": "USD"},
+            {"line_id": "refund", "amount": "($315.39)", "currency": "USD"},
+            {"line_id": "zero", "amount": "0.00", "currency": "USD"},
+            {"line_id": "unsupported", "amount": "9,999", "currency": "XXX", "transaction_date": "2025-01-03"},
+        ])
+        rates = matching.UsdReferenceRates({date(2025, 1, 3): {"USD": Decimal("1.1"), "MXN": Decimal("22")}})
+        with patch.object(matching, "load_usd_reference_rates", return_value=rates):
+            self.build_page(b"")
+            await self.finish_loading_rates()
+        header = next(e for e in self.client.elements.values()
+                      if isinstance(e, ui.label) and e.text == "Amount (USD)" and "sortable-header" in e.classes)
+        rows = next(e for e in self.client.elements.values()
+                    if "match-grid" in e.classes and "ea-column-head" not in e.classes).parent_slot.parent.parent_slot
+
+        def amounts():
+            return [
+                tuple(e.text for e in slot.default_slot.children[0].default_slot.children
+                      if isinstance(e, ui.label) and e._props.get("data-ea-column") in {"amount", "currency"})
+                for slot in rows.children
+            ]
+
+        self.click(header)
+        self.assertEqual(header.text, "Amount (USD) \u25bc")
+        self.assertEqual(amounts(), [
+            ("$221.08", "USD"), ("\u2248$153.30", "MXN (3,066.00)"), ("$0.00", "USD"),
+            ("-$315.39", "USD"), ("\u2014", "XXX (9,999)"),
+        ])
+        self.assertIn("· Estimated USD total: $58.99 (1 without USD amounts)", self.labels())
+        self.click(header)
+        self.assertEqual(header.text, "Amount (USD) \u25b2")
+        self.assertEqual(amounts(), [
+            ("-$315.39", "USD"), ("$0.00", "USD"), ("\u2248$153.30", "MXN (3,066.00)"),
+            ("$221.08", "USD"), ("\u2014", "XXX (9,999)"),
+        ])
 
     async def test_run_auto_match_uses_visible_report_lines(self):
         report = self.service.create_expense_report_group("Meals")

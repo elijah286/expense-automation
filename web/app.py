@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -18,7 +19,7 @@ import urllib.parse
 import webbrowser
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from html import escape
@@ -41,6 +42,9 @@ from matching.receipt_details import MAX_DESCRIPTION_LENGTH
 from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_photo, image_thumbnail, pdf_thumbnail
 from web import startup
 from web.env_paths import user_data_dir
+from web.exchange_rates import (
+    MatchAmount, ReferenceRatesUnavailable, UsdReferenceRates, format_usd, load_usd_reference_rates, matching_amount,
+)
 from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
 from web.table_columns import TABLE_COLUMNS_HEAD, Column, column_grid_style, table_columns
 from web.usage_reporting import usage_endpoint
@@ -6683,7 +6687,8 @@ def _esc(s: str) -> str:
 
 _MATCH_COLUMNS = (
     Column("select", width=28), Column("activity", width=24), Column("merchant", "Merchant", 112, 1.5),
-    Column("date", "Date", 92, .8), Column("amount", "Amount", 80, .8), Column("match", "Match", 102, 1),
+    Column("date", "Date", 92, .8), Column("amount", "Amount (USD)", 112, .8),
+    Column("currency", "Currency", 132, 1), Column("match", "Match", 102, 1),
     Column("type", "Type", 88, 1), Column("description", "Description", 148, 2),
     Column("receipt", "Receipt", 152, 1.5), Column("missing", "Receipt missing", 32),
 )
@@ -6774,14 +6779,15 @@ def page_matching(request: Request):
                 report_filter_name = g.name
                 break
 
-    full_queue = svc.get_match_review_queue()
+    def _report_queue() -> list[MatchReviewItem]:
+        items = svc.get_match_review_queue()
+        if report_filter_id == "__uncategorized__":
+            return [q for q in items if not q.transaction.report_id]
+        if report_filter_id:
+            return [q for q in items if q.transaction.report_id == report_filter_id]
+        return items
 
-    if report_filter_id == "__uncategorized__":
-        queue = [q for q in full_queue if not q.transaction.report_id]
-    elif report_filter_id:
-        queue = [q for q in full_queue if q.transaction.report_id == report_filter_id]
-    else:
-        queue = full_queue
+    queue = _report_queue()
     total = len(queue)
 
     if total == 0:
@@ -6890,21 +6896,22 @@ def page_matching(request: Request):
         row_items: dict[str, MatchReviewItem] = {}
         row_approval_icons: dict[str, ui.element] = {}
         row_activity: dict[str, ui.html] = {}
+        row_amount_cells: dict[str, tuple[ui.label, ui.label]] = {}
         row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
         displayed_lids: list[str] = []
         shown_detail: MatchReviewItem | None = None
         detail_approval_update: Callable[[bool], None] | None = None
         viewport_revision = 0
+        reference_rates: UsdReferenceRates | None = None
+        rates_status: Literal["idle", "loading", "ready", "unavailable"] = "idle"
+        display_amounts: dict[str, MatchAmount] = {}
 
         def _refresh_queue():
             nonlocal queue, total, n_review, n_high, n_approved, n_unmatched, n_missing
-            fresh = svc.get_match_review_queue()
-            if report_filter_id == "__uncategorized__":
-                queue = [q for q in fresh if not q.transaction.report_id]
-            elif report_filter_id:
-                queue = [q for q in fresh if q.transaction.report_id == report_filter_id]
-            else:
-                queue = fresh
+            fresh = {q.transaction.line_id: q for q in _report_queue()}
+            # Merge by identity rather than adopting the service's new confidence order.
+            queue = [fresh.pop(lid) for q in queue if (lid := q.transaction.line_id) in fresh]
+            queue.extend(fresh.values())
             total = len(queue)
             n_review = sum(1 for q in queue if q.transaction.match_status in ("unmatched", "low", "medium"))
             n_high = sum(1 for q in queue if q.display_status == "high")
@@ -6934,16 +6941,51 @@ def page_matching(request: Request):
                 progress = ui.element("div").classes("review-progress-fill")
             approval_count = ui.label().classes("text-sm font-medium text-slate-500")
 
-        def _update_summary():
+        async def _load_matching_rates() -> None:
+            nonlocal reference_rates, rates_status
+            try:
+                reference_rates = await run.io_bound(load_usd_reference_rates, date.today())
+            except ReferenceRatesUnavailable as exc:
+                rates_status = "unavailable"
+                logging.getLogger(__name__).warning("Could not load Matching exchange rates: %s", exc.__cause__ or exc)
+            else:
+                if reference_rates is None:
+                    return
+                rates_status = "ready"
+            if not layout_container.is_deleted:
+                _render_all()
+
+        def _matching_total_text(items: list[MatchReviewItem]) -> str:
+            nonlocal rates_status
+            amounts = [display_amounts[item.transaction.line_id] for item in items]
+            total_amt = sum((amount.usd for amount in amounts if amount.usd is not None), Decimal(0))
+            estimated = any(amount.status == "estimated" for amount in amounts)
+            missing = sum(amount.status == "unavailable" for amount in amounts)
+            waiting = sum(amount.status == "pending" for amount in amounts)
+            if waiting and rates_status == "idle":
+                rates_status = "loading"
+                ui.timer(0, _load_matching_rates, once=True)
+            if items and waiting + missing == len(items):
+                text = "· USD total: loading exchange rates" if waiting else "· USD total unavailable"
+            else:
+                label = "Estimated USD total" if estimated else "USD total"
+                text = f"· {label}: {format_usd(total_amt)}"
+                if waiting:
+                    text += f" ({waiting} awaiting exchange rates)"
+            if missing:
+                text += f" ({missing} without USD amounts)"
+            return text
+
+        def _update_summary(items: list[MatchReviewItem]):
             high_count = sum(
                 1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved
             )
             approve_all_btn.set_text(f"Accept All High ({high_count})")
             approve_all_btn.set_visibility(high_count > 0)
-            total_label.set_text(f"{total} transaction{'s' if total != 1 else ''}")
-            total_amt = sum(_safe_amount_float(q.transaction.amount) for q in queue)
-            amount_label.set_text(f"·  Total: ${total_amt:,.2f}")
-            amount_label.set_visibility(bool(total_amt))
+            count = len(items)
+            shown = str(count) if count == total else f"{count} of {total}"
+            total_label.set_text(f"{shown} transaction{'s' if total != 1 else ''}")
+            amount_label.set_text(_matching_total_text(items))
             for label, count, text in (
                 (approved_badge, n_approved, "approved"), (high_badge, n_high, "high"),
                 (review_badge, n_review, "needs review"), (unmatched_badge, n_unmatched, "unmatched"),
@@ -6989,49 +7031,74 @@ def page_matching(request: Request):
                     t = item.transaction
                     r = item.display_receipt
                     haystack = " ".join([
-                        t.merchant, t.date, str(t.amount),
+                        t.merchant, t.date, t.amount, t.currency,
                         t.expense_type or "", t.rich_description, item.display_status.replace("_", " "),
                         "suggested" if item.alternatives else "",
                         " ".join((r.vendor, r.vendor_english, r.filename)) if r else "",
                     ]).lower()
                     return _q in haystack
                 result = [q for q in result if _item_matches(q)]
-            col = state["sort_col"]
-            if col:
-                key_funcs = {
-                    "merchant": lambda q: q.transaction.merchant.lower(),
-                    "date": lambda q: _parse_date_sort_key(q.transaction.date),
-                    "amount": lambda q: _safe_amount_float(q.transaction.amount),
-                    "match": lambda q: (
-                        (q.suggestion_score / 100 if q.suggestion_score is not None else q.transaction.match_confidence),
-                        q.display_status,
-                    ),
-                    "type": lambda q: (q.transaction.expense_type or "").lower(),
-                    "description": lambda q: q.transaction.rich_description.lower(),
-                    "receipt": lambda q: (r.display_vendor or r.filename).lower() if (r := q.display_receipt) else "",
-                }
-                fn = key_funcs.get(col)
-                if fn:
-                    result.sort(key=fn, reverse=not state["sort_asc"])
             return result
+
+        sort_keys: dict[str, Callable[[MatchReviewItem], str | tuple[float, str]]] = {
+            "merchant": lambda q: q.transaction.merchant.lower(),
+            "date": lambda q: _parse_date_sort_key(q.transaction.date),
+            "currency": lambda q: display_amounts[q.transaction.line_id].currency,
+            "match": lambda q: (
+                (q.suggestion_score / 100 if q.suggestion_score is not None else q.transaction.match_confidence),
+                q.display_status,
+            ),
+            "type": lambda q: (q.transaction.expense_type or "").lower(),
+            "description": lambda q: q.transaction.rich_description.lower(),
+            "receipt": lambda q: (r.display_vendor or r.filename).lower() if (r := q.display_receipt) else "",
+        }
 
         def _set_filter(f: str):
             state["filter"] = f
             state["selected_lids"].clear()
             _render_all(reorder=True)
 
+        def _sorted_matches(items: list[MatchReviewItem], col: str, ascending: bool) -> list[MatchReviewItem]:
+            if col == "amount":
+                def usd_key(item: MatchReviewItem) -> tuple[bool, Decimal]:
+                    value = display_amounts[item.transaction.line_id].usd
+                    if value is None:
+                        return True, Decimal(0)
+                    return False, value if ascending else value.copy_negate()
+
+                return sorted(items, key=usd_key)
+            return sorted(items, key=sort_keys[col], reverse=not ascending)
+
         def _match_toggle_sort(col: str):
+            nonlocal queue
+            if col == "amount" and any(
+                display_amounts[item.transaction.line_id].status == "pending" for item in _filtered_queue()
+            ):
+                ui.notify("Wait for exchange rates to load before sorting by USD amount.", type="info")
+                return
             if state["sort_col"] == col:
                 state["sort_asc"] = not state["sort_asc"]
             else:
                 state["sort_col"] = col
-                state["sort_asc"] = True
+                state["sort_asc"] = col != "amount"
+            queue = _sorted_matches(queue, col, state["sort_asc"])
             _render_all(reorder=True)
 
         def _render_all(*, reorder: bool = False):
-            _update_summary()
+            today = date.today()
+            display_amounts.clear()
+            for item in queue:
+                t = item.transaction
+                display_amounts[t.line_id] = matching_amount(
+                    t.amount, t.currency, t.date, today=today, rates=reference_rates,
+                    rates_unavailable=rates_status == "unavailable",
+                )
+            items = _filtered_queue()
+            if (col := state["sort_col"]) is not None and items != _sorted_matches(items, col, state["sort_asc"]):
+                state["sort_col"] = None
+            _update_summary(items)
             _update_filter_chips()
-            _render_table(_filtered_queue(), reorder=reorder)
+            _render_table(items)
             _sync_match_selection(keep_position=not reorder)
 
         def _select_all_value() -> bool | None:
@@ -7279,7 +7346,58 @@ def page_matching(request: Request):
                 waits_for_receipts=not (t.approved or t.receipt_missing),
             )
 
-        def _render_table(items: list[MatchReviewItem], *, reorder: bool):
+        def _update_amount_cells(lid: str) -> None:
+            amount = display_amounts[lid]
+            usd_cell, currency_cell = row_amount_cells[lid]
+            if amount.usd is None:
+                usd_text = "\u2026" if amount.status == "pending" else "\u2014"
+            else:
+                usd_text = format_usd(amount.usd)
+                if amount.status == "estimated":
+                    usd_text = "\u2248" + usd_text
+            usd_cell.set_text(usd_text)
+            hint = {
+                "estimated": "Estimated using an ECB reference rate; may differ from the amount billed.",
+                "pending": "Loading historical exchange rates.",
+                "unavailable": "USD amount unavailable.",
+            }.get(amount.status)
+            if hint:
+                usd_cell.props["title"] = hint
+            else:
+                usd_cell.props(remove="title")
+
+            currency_text = amount.currency or "\u2014"
+            if amount.original:
+                currency_text += f" ({amount.original})"
+            currency_cell.set_text(currency_text)
+
+        def _build_match_row(lid: str) -> tuple[ui.element, ui.checkbox]:
+            row = ui.element("div").classes("match-grid").style(
+                "padding-block:8px;border-bottom:1px solid var(--border-subtle);"
+                "font-size:0.875rem;color:var(--text-secondary);"
+                "cursor:pointer;transition:background 0.1s;user-select:none;"
+            )
+            row.on(
+                "click",
+                lambda e: _select_item(
+                    lid,
+                    shift=e.args.get("shiftKey", False) if isinstance(e.args, dict) else False,
+                    ctrl=e.args.get("ctrlKey", False) or e.args.get("metaKey", False)
+                    if isinstance(e.args, dict) else False,
+                ),
+                ["shiftKey", "ctrlKey", "metaKey"],
+            )
+            with row:
+                checkbox = ui.checkbox("").props("dense size=xs").style("margin:0;padding:0;min-height:0")
+                checkbox.on("click.stop")
+                checkbox.on(
+                    "update:model-value",
+                    lambda e: _toggle_item_checkbox(lid, e.args[0], shift=e.args[1]),
+                    js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
+                )
+            return row, checkbox
+
+        def _render_table(items: list[MatchReviewItem]):
             nonlocal displayed_lids
             filtered_count = len(items)
             table_count.set_text(
@@ -7299,33 +7417,35 @@ def page_matching(request: Request):
 
             by_id = {item.transaction.line_id: item for item in items}
             order = list(by_id)
-            if not reorder:
-                # Status changes must not send a row to a different part of the review queue.
-                order = [lid for lid in displayed_lids if lid in by_id] + [lid for lid in by_id if lid not in row_slots]
 
             for lid in row_slots.keys() - by_id.keys():
                 row_slots.pop(lid).delete()
                 row_items.pop(lid)
                 row_activity.pop(lid)
+                row_amount_cells.pop(lid)
                 row_approval_icons.pop(lid, None)
                 row_selection_controls.pop(lid)
             for lid in order:
                 item = by_id[lid]
                 previous = row_items.get(lid)
                 row_items[lid] = item
-                if previous == item:
-                    continue
                 if previous is not None and _same_match_contents(previous, item):
-                    if icon := row_approval_icons.get(lid):
-                        icon.set_visibility(item.transaction.approved)
-                    row_activity[lid].set_content(_match_row_activity(item))
+                    if previous.transaction.approved != item.transaction.approved:
+                        if icon := row_approval_icons.get(lid):
+                            icon.set_visibility(item.transaction.approved)
+                        row_activity[lid].set_content(_match_row_activity(item))
+                    _update_amount_cells(lid)
                     continue
                 if lid not in row_slots:
-                    with rows_container:
-                        row_slots[lid] = ui.element("div")
+                    with rows_container, ui.element("div") as slot:
+                        row_slots[lid] = slot
+                        row_selection_controls[lid] = _build_match_row(lid)
                 else:
-                    row_slots[lid].clear()
                     row_approval_icons.pop(lid, None)
+                row_el, row_checkbox = row_selection_controls[lid]
+                for cell in tuple(row_el.default_slot.children):
+                    if cell is not row_checkbox:
+                        cell.delete()
                 with row_slots[lid]:
                     t = item.transaction
                     status_colors = {
@@ -7333,34 +7453,8 @@ def page_matching(request: Request):
                         "low": "var(--color-low)", "unmatched": "var(--color-unmatched)",
                     }
                     left_accent = f"box-shadow:inset 3px 0 0 {status_colors.get(item.display_status, 'var(--border-default)')};"
-                    row_el = ui.element("div").classes("match-grid").style(
-                        "padding-block:8px;border-bottom:1px solid var(--border-subtle);"
-                        "font-size:0.875rem;color:var(--text-secondary);"
-                        f"cursor:pointer;transition:background 0.1s;user-select:none;{left_accent}"
-                    )
-                    row_el.on(
-                        "click",
-                        lambda e, lid=t.line_id: _select_item(
-                            lid,
-                            shift=e.args.get("shiftKey", False) if isinstance(e.args, dict) else False,
-                            ctrl=e.args.get("ctrlKey", False) or e.args.get("metaKey", False)
-                            if isinstance(e.args, dict) else False,
-                        ),
-                        ["shiftKey", "ctrlKey", "metaKey"],
-                    )
+                    row_el.style(left_accent)
                     with row_el:
-                        row_checkbox = ui.checkbox("").props(
-                            "dense size=xs"
-                        ).style("margin:0;padding:0;min-height:0")
-                        row_selection_controls[t.line_id] = (row_el, row_checkbox)
-                        row_checkbox.on("click.stop")
-                        row_checkbox.on(
-                            "update:model-value",
-                            lambda e, lid=t.line_id: _toggle_item_checkbox(
-                                lid, e.args[0], shift=e.args[1],
-                            ),
-                            js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
-                        )
                         row_activity[lid] = ui.html(_match_row_activity(item))
 
                         with ui.element("div").props("data-ea-column=merchant").style(
@@ -7372,12 +7466,14 @@ def page_matching(request: Request):
 
                         ui.label(t.date).props("data-ea-column=date").classes("text-slate-500 text-sm")
 
-                        with ui.element("div").props("data-ea-column=amount"):
-                            ui.label(t.amount).classes("text-sm font-medium").style(
-                                "font-variant-numeric:tabular-nums"
-                            )
-                            if t.currency and t.currency != "USD":
-                                ui.label(t.currency).classes("text-xs text-slate-400")
+                        usd_cell = ui.label().props("data-ea-column=amount").classes(
+                            "text-right text-sm font-medium whitespace-nowrap"
+                        ).style("font-variant-numeric:tabular-nums")
+                        currency_cell = ui.label().props("data-ea-column=currency").classes(
+                            "truncate text-sm text-slate-500"
+                        )
+                        row_amount_cells[lid] = usd_cell, currency_cell
+                        _update_amount_cells(lid)
 
                         badge = ui.html(_review_badge_html(item)).props("data-ea-column=match")
                         if item.alternatives:

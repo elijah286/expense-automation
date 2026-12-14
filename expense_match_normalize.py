@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 
@@ -78,6 +79,34 @@ def normalize_date_for_match(s: str) -> str:
     if iso:
         return iso
     return re.sub(r"\s+", " ", t).upper()
+
+
+def parse_transaction_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
+    """Read a signed Oracle amount with an explicit, unambiguous currency code."""
+    text = value.strip().upper()
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1].strip()
+    parts = re.fullmatch(r"([A-Z]{3}\s*)?([^A-Z]+?)(\s*[A-Z]{3})?", text)
+    if parts is None:
+        return None
+    prefix, number, suffix = parts.groups("")
+    codes = {code for raw in (currency.upper(), prefix, suffix) if (code := raw.strip())}
+    if len(codes) != 1 or not re.fullmatch(r"[A-Z]{3}", code := codes.pop()):
+        return None
+
+    number = number.strip()
+    if not negative and number.startswith("(") and number.endswith(")"):
+        negative = True
+        number = number[1:-1].strip()
+    symbol = {"EUR": "\u20ac", "GBP": "\u00a3", "JPY": "\u00a5", "CNY": "\u00a5"}.get(code, "$")
+    number = re.sub(rf"^([+-]?){re.escape(symbol)}\s*", r"\1", number)
+    if negative and number.startswith(("-", "+")):
+        return None
+    if not re.fullmatch(r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?", number):
+        return None
+    amount = Decimal(number.replace(",", ""))
+    return (amount.copy_negate() if negative else amount), code
 
 
 def _parse_amount_currency_token(s: str) -> tuple[str, str]:

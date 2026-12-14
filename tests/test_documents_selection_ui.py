@@ -35,6 +35,7 @@ web.env_paths.user_data_dir = lambda: root
 import web.app as module
 import browser_automation
 from expense_lines_cache import (
+    load_receipt_line_matches,
     save_analyses_snapshot,
     save_expense_lines_cache,
     save_receipt_line_matches,
@@ -225,6 +226,19 @@ if sys.argv[9] == "hold-matching":
         return real_match(*args, **kwargs)
 
     pipeline.match_transactions_to_receipts = slow_match
+if sys.argv[13] == "hold-rescan":
+    save_receipt_line_matches(root, {})
+
+    def rescan_selected(line_ids, *, on_status, ai):
+        matches = load_receipt_line_matches(root)
+        for index, lid in enumerate(sorted(line_ids)):
+            if not steps.acquire(timeout=30):
+                raise TimeoutError("Test did not advance selected matching")
+            matches[lid] = {"best_receipt": analyses[index]["source_file"], "confidence": 0.92}
+            save_receipt_line_matches(root, matches)
+        return {"llm_updated": len(line_ids)}
+
+    module.svc.rescan_lines_for_match = rescan_selected
 module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 """
 
@@ -237,6 +251,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
         self, *, count=_RECEIPT_COUNT, scan_mode=None, pending_previews=None, missing_originals=False,
         include_linked=False, include_unscanned=False, first_receipt_rotation=0, hold_matching=False,
         include_translations=False, partial_date=False, include_suggestions=False, extra_transactions=0, date_role="",
+        hold_rescan=False,
     ):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -255,6 +270,7 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                         "translated" if include_translations else "untranslated",
                         date_role or ("partial" if partial_date else "complete"),
                         str(extra_transactions),
+                        "hold-rescan" if hold_rescan else "rescan",
                     ],
                     cwd=root, stdout=log, stderr=log,
                     env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
@@ -469,7 +485,8 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             description = matches.get_by_text("Dinner with 3 entrees and two sides in Munich", exact=True)
             page.get_by_role("button", name="Columns for Matches").click()
             page.get_by_role("checkbox", name="Description", exact=True).uncheck()
-            page.get_by_role("checkbox", name="Amount", exact=True).uncheck()
+            page.get_by_role("checkbox", name="Amount (USD)", exact=True).uncheck()
+            expect(matches.locator(".ea-column-head [data-ea-column=currency]")).to_be_visible()
             expect(description).to_be_hidden()
             page.get_by_placeholder("Search matches…").fill("Cafe card")
             expect(matches.get_by_text("1 of 2 matches")).to_be_visible()
@@ -1033,6 +1050,53 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 self.assertAlmostEqual(second.bounding_box()["y"], row_y, delta=2)
                 self.assertEqual(first.get_attribute("id"), row_id)
                 self.assertEqual(toolbar.get_attribute("id"), toolbar_id)
+
+    def test_matching_rescan_updates_rows_in_place_and_clears_stale_sort(self):
+        with self._documents_page(
+            count=2, scan_mode="local", include_suggestions=True, extra_transactions=25, hold_rescan=True,
+        ) as page:
+            page.set_viewport_size({"width": 1080, "height": 740})
+            page.goto("/matching")
+            table = page.get_by_role("region", name="Matches table")
+            match_header = table.locator(".ea-column-head [data-ea-column=match]")
+            match_header.click()
+            expect(match_header).to_have_text("Match \u25b2")
+            rows = table.locator(".match-grid:not(.ea-column-head)")
+            merchants = rows.locator("[data-ea-column=merchant]")
+            original_order = merchants.all_text_contents()
+            first = rows.filter(has_text="Travel charge 12")
+            second = rows.filter(has_text="Travel charge 15")
+            row_id = first.get_attribute("id")
+            checkbox_id = first.get_by_role("checkbox").get_attribute("id")
+            for row in (first, second):
+                expect(row.locator("[data-ea-column=match]")).to_have_text("Not scanned")
+                row.get_by_role("checkbox").click()
+            page.get_by_role("button", name="Rescan selected", exact=True).click()
+            page.get_by_role("button", name="Continue with Qwen", exact=True).click()
+            banner = page.get_by_role("region", name="Background activity")
+            expect(banner).to_be_visible()
+            second.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 340)")
+            self.assertGreater(page.evaluate("scrollY"), 350)
+            scroll_x = table.evaluate("el => { el.scrollLeft = 40; return el.scrollLeft; }")
+            self.assertGreater(scroll_x, 0)
+            anchor_y = second.bounding_box()["y"]
+
+            for row in (first, second):
+                self.assertTrue(page.request.post("/test/advance-scan").ok)
+                expect(row.locator("[data-ea-column=match]")).to_have_text("92% High")
+                expect(merchants).to_have_text(original_order)
+                expect(match_header).to_have_text("Match")
+                expect(first).to_have_attribute("id", row_id)
+                expect(first.get_by_role("checkbox")).to_have_attribute("id", checkbox_id)
+                expect(row.get_by_role("checkbox")).to_be_checked()
+                self.assertAlmostEqual(second.bounding_box()["y"], anchor_y, delta=2)
+                self.assertEqual(table.evaluate("el => el.scrollLeft"), scroll_x)
+            expect(banner).to_be_hidden()
+            expect(page.get_by_role("group", name="Matching selection")).to_contain_text("2 selected")
+
+            match_header.click()
+            expect(match_header).to_have_text("Match \u25b2")
+            self.assertEqual(merchants.all_text_contents()[-2:], ["Travel charge 12", "Travel charge 15"])
 
     def test_approving_a_suggestion_and_marking_missing_keep_the_view_in_place(self):
         with self._documents_page(count=2, include_suggestions=True, extra_transactions=25) as page:

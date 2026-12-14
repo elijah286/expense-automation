@@ -446,6 +446,17 @@ or show only unavailable receipts. Use the toolbar above the list to
 the side panel is reserved for an individual preview. Selecting or clearing
 rows keeps the table in place. Switching previews does not scroll the list.
 
+The **Matching** USD total includes only rows shown by the current report,
+status filter, and search. Click **Amount (USD)** to rank largest first, then
+again for smallest first. Refunds remain negative, and unavailable amounts sort
+last both ways. The **Currency** column shows the original amount in parentheses
+for non-USD charges. Converted USD amounts are estimates based on the
+[ECB reference rate](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)
+on the transaction date or the most recent published rate within the previous
+week. They may differ from the amount your card issuer billed. Rows without a
+usable USD amount are flagged and excluded from the total. The app downloads
+public rates without sending transaction details.
+
 Use **Choose receipt** in **Matching** to open a full-window receipt picker
 with the same thumbnails and receipt details as **Documents**. Search by
 vendor (original or English), filename, date, or amount. Suggested receipts
@@ -472,9 +483,10 @@ not selected states. Accepting changes the button to **Accepted** and updates ap
 counts without navigating away, advancing selection, or resetting the receipt preview.
 Use **Unapprove** to undo acceptance. Rejecting clears the match and shows **Rejected**
 while keeping the transaction selected. The **A** / **R** shortcuts use the same behavior.
-Review actions such as approving a suggestion or marking a receipt missing keep the
-current row order and scroll position. Active filters still hide rows that no longer
-qualify. Click a column heading to sort again.
+Scan results and review actions such as approving a suggestion or marking a
+receipt missing keep the current row order and scroll position. Active filters
+still hide rows that no longer qualify. If an update makes the current sort
+inaccurate, its indicator clears; click a column heading to sort again.
 
 ### Optional cash and mileage expenses
 

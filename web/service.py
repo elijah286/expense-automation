@@ -55,6 +55,7 @@ from expense_lines_cache import (
 import keychain_credentials
 from browser.reliability import OracleOperationCancelled, OracleRecovery
 from browser.runtime import BrowserWindow
+from expense_match_normalize import parse_transaction_amount
 from classification.service import vendor_expense_type
 from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
@@ -750,7 +751,7 @@ class ExpenseService:
                 merchant=merchant,
                 date=str(line.get("transaction_date", "")).strip(),
                 amount=str(line.get("amount", "")).strip(),
-                currency=str(line.get("currency", "USD")).strip(),
+                currency=str(line.get("currency") or "").strip(),
                 scrape_issue=line.get("scrape_issue", ""),
                 match_status=status,
                 match_confidence=conf if has_file else 0.0,
@@ -787,18 +788,9 @@ class ExpenseService:
         amounts: dict[str, Decimal | None] = dict.fromkeys(line_ids)
         for line in lines:
             lid = str(line.get("line_id", "")).strip()
-            if lid not in line_ids or str(line.get("currency") or "").strip().upper() != "USD":
-                continue
-            amount = str(line.get("amount", "")).strip().upper()
-            amount = amount.removeprefix("USD ").removesuffix(" USD").strip()
-            if amount.startswith("(") and amount.endswith(")"):
-                amount = "-" + amount[1:-1].strip()
-            if amount.startswith(("-$", "+$")):
-                amount = amount[0] + amount[2:]
-            else:
-                amount = amount.removeprefix("$")
-            if re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", amount):
-                amounts[lid] = Decimal(amount.replace(",", ""))
+            if lid in line_ids and str(line.get("currency") or "").strip().upper() == "USD":
+                if parsed := parse_transaction_amount(str(line.get("amount", "")), "USD"):
+                    amounts[lid] = parsed[0]
         return amounts
 
     def _get_valid_line_ids(self) -> set[str]:
