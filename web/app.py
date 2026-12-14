@@ -3454,6 +3454,8 @@ def _detail_rail(
 
 def _open_update_check_dialog():
     """Opens a dialog that checks for updates and offers upgrade option."""
+    from web.updater import check_for_update, release_note_bullets
+
     global _update_info, _update_checked
 
     with ui.dialog() as dlg, ui.card().style(
@@ -3620,63 +3622,47 @@ def _open_update_check_dialog():
                 status_label.style("color:#1e40af;font-weight:600")
                 releases_btn.visible = True
 
-            notes = info.get("notes", "").strip()
-            changelog = info.get("changelog", [])
+            entries = []
+            for entry in info.get("changelog", []):
+                bullets = release_note_bullets(entry.get("description") or "")
+                if bullets:
+                    entries.append((entry.get("version", ""), bullets, entry.get("date", "")))
+            if not entries:
+                bullets = release_note_bullets(info.get("notes") or "")
+                if bullets:
+                    entries.append((version, bullets, ""))
 
-            if changelog:
+            if entries:
                 result_container.style("display:block")
-                try:
-                    with result_container:
-                        with ui.expansion("What's new").classes(
-                            "w-full"
-                        ).props("dense header-class='text-sm text-slate-600 font-medium'").style(
-                            "margin-top:8px;border:1px solid #e2e8f0;border-radius:8px;"
-                            "background:#f8fafc"
-                        ) as exp:
-                            exp.style("padding:0")
-                            for entry in changelog:
-                                ver = entry.get("version", "")
-                                desc = entry.get("description", "")
-                                date = entry.get("date", "")
-                                if not desc:
-                                    continue
-                                with ui.element("div").style(
-                                    "padding:6px 14px;border-bottom:1px solid #f1f5f9"
-                                ):
-                                    with ui.row().classes("items-center gap-2"):
-                                        if ver:
-                                            ui.html(
-                                                f'<span style="background:#e0e7ff;color:#3730a3;'
-                                                f'padding:1px 8px;border-radius:999px;font-size:0.7rem;'
-                                                f'font-weight:600">{_esc(ver)}</span>'
-                                            )
-                                        ui.label(desc).style(
-                                            "font-size:0.82rem;color:#334155;line-height:1.4"
-                                        )
-                                    if date:
-                                        ui.label(date).style(
-                                            "font-size:0.7rem;color:#94a3b8;margin-top:1px"
-                                        )
-                except Exception:
-                    pass
-            elif notes:
-                result_container.style("display:block")
-                try:
-                    with result_container:
+                with result_container, ui.expansion("What's new").classes(
+                    "w-full"
+                ).props("dense header-class='text-sm text-slate-600 font-medium'").style(
+                    "margin-top:8px;border:1px solid #e2e8f0;border-radius:8px;"
+                    "background:#f8fafc;padding:0"
+                ), ui.element("div").style("max-height:240px;overflow-y:auto"):
+                    for ver, bullets, date in entries:
                         with ui.element("div").style(
-                            "max-height:160px;overflow-y:auto;font-size:0.82rem;line-height:1.55;"
-                            "color:#475569;background:#f8fafc;border-radius:8px;padding:10px 14px;"
-                            "margin-top:8px;border:1px solid #e2e8f0"
+                            "padding:6px 14px;border-bottom:1px solid #f1f5f9"
                         ):
-                            ui.html(f"<div style='white-space:pre-wrap'>{notes}</div>")
-                except Exception:
-                    pass
+                            with ui.row().classes("items-center gap-2"):
+                                if ver:
+                                    ui.label(ver).style(
+                                        "background:#e0e7ff;color:#3730a3;padding:1px 8px;"
+                                        "border-radius:999px;font-size:0.7rem;font-weight:600"
+                                    )
+                                if date:
+                                    ui.label(date).style("font-size:0.7rem;color:#64748b")
+                            with ui.element("ul").classes("pl-4 list-disc space-y-1 mt-1").style(
+                                "font-size:0.82rem;color:#334155;line-height:1.4;overflow-wrap:anywhere"
+                            ):
+                                for bullet in bullets:
+                                    with ui.element("li"):
+                                        ui.label(bullet)
 
         _check_done = {"value": False, "info": None}
 
         def _check():
             # Always do a fresh check so we get the latest asset URLs
-            from web.updater import check_for_update
             result = check_for_update(_VERSION)
             with _update_lock:
                 global _update_info, _update_checked

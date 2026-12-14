@@ -39,6 +39,16 @@ In the app, open **About > Want to contribute code?** and choose **Copy IDE prom
 2. Follow the [Quick Start](README.md#quick-start--get-the-app-running-in-5-minutes) to install dependencies and run the app from source. Make a focused change, then run the relevant tests with fictional data. For example, `python -m unittest discover -s tests -p test_receipt_ai.py` runs the receipt AI unit tests without a live API key.
 3. Review the diff, commit your change, and push the branch to your fork (`git push -u origin fix/describe-your-change`). Open a pull request from that branch into `elijah286/expense-automation:main`. Describe what changed, why it helps, and how you tested it. Link a related issue or discussion if there is one.
 
+## Write upgrade notes
+
+When bumping `VERSION`, update [the upgrade notes](.github/release-notes.md) in the same commit. The release workflow publishes these notes, not the commit message.
+
+- Start with `# v<version>` matching `VERSION`, followed by 1 to 5 single-line `- ` bullets. Limit each bullet's text to 140 characters, not counting `- `.
+- Put any required upgrade action first. Use plain language and group related user-visible changes.
+- Leave out internal changes, build and test details, and commit trailers. Example: `- Find receipts with the searchable picker in Matching.`
+
+From the repository root, run `python3 .github/scripts/validate_release_notes.py` to check the format and print the exact release body.
+
 ## Usage collector
 
 The website has no public stats display or read API. To test the write endpoint

@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      notes: ${{ steps.notes.outputs.body }}
     steps:
       - uses: actions/checkout@v4
       - name: Read release version
@@ -37,6 +38,13 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Validate upgrade notes
+        if: inputs.windows_smoke_only != true
+        id: notes
+        shell: bash
+        run: |
+          notes=$(python3 .github/scripts/validate_release_notes.py)
+          printf 'body<<RELEASE_NOTES\n%s\nRELEASE_NOTES\n' "$notes" >> "$GITHUB_OUTPUT"
 
   receipt-quality:
     needs: release-info
@@ -130,4 +138,4 @@ jobs:
             installers/release-windows/ExpenseAutomator_Setup.exe
           fail_on_unmatched_files: true
           make_latest: true
-          body: ${{ github.event.head_commit.message }}
+          body: ${{ needs.release-info.outputs.notes }}

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import ssl
 import subprocess
@@ -231,12 +232,24 @@ def _build_changelog(
 
 def _strip_version_prefix(name: str) -> str:
     """'v1.1.2: fix foo' → 'fix foo'.  Returns '' for bare tags like 'v1.1.2'."""
-    import re as _re
     # If name is purely a version tag (e.g. "v1.1.5"), return empty.
-    if _re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", name.strip()):
+    if re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", name.strip()):
         return ""
-    m = _re.match(r"^v?\d+\.\d+(?:\.\d+)?[:\s]+(.+)", name)
+    m = re.match(r"^v?\d+\.\d+(?:\.\d+)?[:\s]+(.+)", name, re.DOTALL)
     return m.group(1).strip() if m else name.strip()
+
+
+def release_note_bullets(notes: str) -> list[str]:
+    """Return list items from authored bullets or legacy commit-message notes."""
+    lines = [
+        line for line in (line.strip() for line in notes.splitlines())
+        if line and not line.casefold().startswith(("co-authored-by:", "signed-off-by:"))
+    ]
+    if lines and re.match(r"^Release v\d+\.\d+\b", lines[0]):
+        title = _strip_version_prefix(lines.pop(0).removeprefix("Release "))
+        if not lines and title:
+            lines.append(title)
+    return [re.sub(r"^[-*+]\s+", "", line) for line in lines]
 
 
 def _commit_message_for_tag(tag: str) -> str:
@@ -290,8 +303,7 @@ def _changelog_from_compare(
         desc = _strip_version_prefix(msg)
         if desc:
             # Extract version from message if present
-            import re as _re
-            m = _re.match(r"^v?(\d+\.\d+(?:\.\d+)?)", msg)
+            m = re.match(r"^v?(\d+\.\d+(?:\.\d+)?)", msg)
             ver = m.group(1) if m else ""
             date_str = (commit.get("commit", {}).get("committer", {}).get("date", "") or "")[:10]
             entries.append({"version": ver, "description": desc, "date": date_str})
