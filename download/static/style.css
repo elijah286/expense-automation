@@ -177,6 +177,178 @@ a:hover {
   color: rgba(255, 255, 255, 0.5);
 }
 
+/* ── Tutorial ───────────────────────────────────────────── */
+.hero-with-demo {
+  padding: clamp(2rem, 6vw, 5rem) 20px;
+}
+
+.hero-with-demo .container {
+  padding: 0;
+}
+
+.hero-with-demo .hero-subtitle {
+  text-wrap: balance;
+  margin-bottom: 1.75rem;
+}
+
+.hero-with-demo .download-hint {
+  color: #ffffffb3;
+  text-wrap: balance;
+}
+
+.hero-with-demo .download-hint a {
+  white-space: nowrap;
+}
+
+.hero.hero-with-demo h1 {
+  font-size: clamp(1.625rem, 8vw, 3rem);
+  line-height: 1.25;
+}
+
+.hero-with-demo .about-trigger {
+  text-decoration: none;
+}
+
+.hero-with-demo .about-trigger:hover {
+  text-decoration: underline dotted;
+  text-decoration-thickness: 2px;
+}
+
+.demo-preview {
+  position: relative;
+  display: block;
+  max-width: 560px;
+  margin: 0 auto 2rem;
+  border-radius: 20px;
+  box-shadow: 0 0 0 5px #ffffff1f, 0 18px 44px #0f0c2959;
+}
+
+.demo-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: inherit;
+}
+
+.demo-play {
+  position: absolute;
+  inset: auto 0 8%;
+  margin: auto;
+  width: max-content;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #211d4b;
+  color: white;
+  border-radius: 999px;
+  padding: 0.65em 1.3em;
+  font-size: clamp(0.875rem, 3vw, 1rem);
+  font-weight: 600;
+  box-shadow: 0 5px 14px #211d4b33;
+}
+
+.demo-duration {
+  padding-left: 10px;
+  border-left: 1px solid #ffffff59;
+  font-size: 0.9em;
+  color: #e0dcff;
+}
+
+.demo-preview:hover .demo-play,
+.demo-preview:focus-visible .demo-play {
+  background: #503cbd;
+}
+
+.demo-preview:focus-visible {
+  outline: 3px solid white;
+  outline-offset: 6px;
+}
+
+@media (min-width: 1024px) {
+  .hero-with-demo .container {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    align-items: center;
+    column-gap: 4%;
+    max-width: 1160px;
+    text-align: left;
+  }
+
+  .hero-with-demo .hero-badge {
+    justify-self: start;
+  }
+
+  .demo-preview {
+    grid-column: 2;
+    grid-row: 1 / 6;
+    margin: 0;
+  }
+
+  .hero-with-demo .hero-subtitle {
+    margin-inline: 0;
+  }
+
+  .hero-with-demo .download-buttons {
+    justify-content: flex-start;
+  }
+
+  .hero-with-demo .btn {
+    padding-inline: clamp(14px, 6vw - 48px, 24px);
+  }
+}
+
+#demo {
+  margin: auto;
+  width: min(1080px, 96vw, calc((100dvh - 120px) * 16 / 9));
+  min-width: min(96vw, 360px);
+  background: #131129;
+  color: #fff;
+  border: none;
+  border-radius: 14px;
+}
+
+#demo::backdrop {
+  background: rgba(9, 7, 28, 0.84);
+}
+
+.demo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 6px 18px;
+}
+
+.demo-header h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.demo-header button {
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+  width: 44px;
+  height: 44px;
+  font-size: 1.75rem;
+}
+
+#demo iframe {
+  display: block;
+  border: 0;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: 200px;
+  background: #000;
+}
+
+#demo a {
+  display: inline-block;
+  padding: 12px 18px;
+  color: #d1caff;
+  font-size: 0.875rem;
+}
+
 /* ── Features ───────────────────────────────────────────── */
 .features {
   padding: 5rem 24px;

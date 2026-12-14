@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" width="800" height="450">
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1">
+      <stop stop-color="#edeaff"/>
+      <stop offset=".6" stop-color="#c5c0ff"/>
+      <stop offset="1" stop-color="#ada3f7"/>
+    </linearGradient>
+    <linearGradient id="card" x2=".9" y2="1">
+      <stop stop-color="#7564ea"/>
+      <stop offset=".5" stop-color="#5043be"/>
+      <stop offset="1" stop-color="#2b216e"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1.6" fill="#6c5ce7" opacity=".2"/>
+    </pattern>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="200%">
+      <feDropShadow dx="0" dy="14" stdDeviation="13" flood-color="#302166" flood-opacity=".24"/>
+    </filter>
+    <path id="star" d="M0-18Q2-2 16 0Q2 2 0 18Q-2 2-16 0Q-2-2 0-18"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h800v450H0z"/>
+  <path fill="url(#dots)" d="M0 0h800v450H0z"/>
+  <g fill="none" stroke="#fff" stroke-width="2" opacity=".5">
+    <ellipse cx="400" cy="214" rx="485" ry="153" transform="rotate(-16 400 214)"/>
+    <ellipse cx="400" cy="214" rx="485" ry="170" transform="rotate(-16 400 214)"/>
+  </g>
+  <use href="#star" x="103" y="136" fill="#8676f5"/>
+  <use href="#star" x="695" y="80" fill="#fff"/>
+  <use href="#star" x="594" y="343" fill="#fff"/>
+  <g transform="translate(147 52) rotate(-10 94 120)" filter="url(#shadow)">
+    <path fill="white" d="M0 0H192V240l-16-10-16 10-16-10-16 10-16-10-16 10-16-10-16 10-16-10-16 10-16-10-16 10Z"/>
+    <g fill="none" stroke-linecap="round">
+      <path d="M29 36h66" stroke="#3d366e" stroke-width="13"/>
+      <path d="M29 73h72m40 0h22M29 99h48m64 0h22M29 125h60m52 0h22" stroke="#c6c4e4" stroke-width="9"/>
+      <path d="M24 156h144" stroke="#afacce" stroke-width="3" stroke-dasharray="5 8"/>
+      <path d="M29 188h34m50 0h50" stroke="#3d366e" stroke-width="12"/>
+    </g>
+  </g>
+  <g transform="translate(472 95) rotate(11 125 80)" filter="url(#shadow)">
+    <rect width="250" height="160" rx="19" fill="url(#card)"/>
+    <path fill="#fff" opacity=".1" d="M65 160C161 128 95 50 191 0h40a19 19 0 0 1 19 19v20C165 41 203 131 150 160Z"/>
+    <rect x="25" y="35" width="43" height="33" rx="7" fill="#ffe1a3"/>
+    <path d="M25 47h13V35m30 21H55v12M25 56h13v12m30-21H55V35" stroke="#db9e58" stroke-width="2" fill="none"/>
+    <path d="M29 107h93" stroke="white" stroke-width="8" stroke-linecap="round" stroke-dasharray="1 15"/>
+    <circle cx="188" cy="118" r="19" fill="#fff" opacity=".7"/>
+    <circle cx="210" cy="118" r="19" fill="#fff" opacity=".55"/>
+  </g>
+  <path d="M328 180h154" stroke="#7766d7" stroke-width="5" stroke-dasharray="1 12" stroke-linecap="round"/>
+  <circle cx="404" cy="180" r="42" fill="#0f867a" stroke="#fff" stroke-width="8" filter="url(#shadow)"/>
+  <path d="m386 180 12 12 24-26" fill="none" stroke="white" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
