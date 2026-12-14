@@ -48,7 +48,7 @@ class SeatReceiptTests(TestCase):
             svc = ExpenseService(root)
             source = svc.import_uploaded_content("test.pdf", seat_pdf())
             svc._settings_path().write_text(json.dumps({
-                "portal_expense_types": ["Meals", "Airfare", "Transportation"], "generate_rich_descriptions": True,
+                "portal_expense_types": ["Meals", "Airfare", "Transportation"],
             }))
             save_expense_lines_cache(root, [_LINE])
             group = svc.create_expense_report_group("Sample")
@@ -57,7 +57,7 @@ class SeatReceiptTests(TestCase):
                 "source_file": source, "vendor_conflict": True, "card_charge_conflict": True,
                 "items_incomplete": True, "currency_symbol": "$", "local_retry": "incomplete",
             }])
-            ai = ReceiptAIConfig("", "", mode="local", generate_rich_descriptions=True)
+            ai = ReceiptAIConfig("", "", mode="local")
             messages = []
             self.assertEqual(svc.rescan_receipts([source], messages.append, ai=ai)["rescanned"], 1)
             row, = load_analyses_snapshot(root)
@@ -116,17 +116,14 @@ class SeatReceiptTests(TestCase):
         self.assertEqual(row["card_payments"], [])
         self.assertEqual(row["total_amount"], 69)
         split = structured_receipt("\n".join((_TRIP, _COSTS, _PAYMENTS, _FOOTER)))
-        for enabled in (False, True):
-            ai = ReceiptAIConfig("", "", mode="local", generate_rich_descriptions=enabled)
-            details = suggest_receipt_details(
-                dict(_LINE, amount="30.00 USD"), split, ["Meals", "Airfare"], ai, Path("."),
-                cancel_check=lambda: False, on_warning=self.fail,
-            )
-            self.assertEqual(details["suggested_expense_type"], "Airfare")
-            self.assertEqual("rich_description" in details, enabled)
-            if enabled:
-                self.assertIn("preferred seat", details["rich_description"])
-                self.assertNotIn("standard seat", details["rich_description"])
+        details = suggest_receipt_details(
+            dict(_LINE, amount="30.00 USD"), split, ["Meals", "Airfare"],
+            ReceiptAIConfig("", "", mode="local"), Path("."),
+            cancel_check=lambda: False, on_warning=self.fail,
+        )
+        self.assertEqual(details["suggested_expense_type"], "Airfare")
+        self.assertIn("preferred seat", details["rich_description"])
+        self.assertNotIn("standard seat", details["rich_description"])
 
     def test_unreconciled_table_uses_existing_local_reader(self):
         with TemporaryDirectory() as temp, patch("local_receipts.local_reader") as reader:

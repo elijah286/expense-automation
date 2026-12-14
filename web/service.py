@@ -16,7 +16,7 @@ import threading
 import uuid as _uuid
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -130,7 +130,7 @@ def _transaction_description(line: dict, receipt_description: object) -> str:
     return valid_rich_description(override if isinstance(override, str) else receipt_description)
 
 
-def _suggestion_details(match: dict, options: list[str], rich: bool) -> dict[str, str]:
+def _suggestion_details(match: dict, options: list[str]) -> dict[str, str]:
     """Validate provisional fields separately from details eligible for submission."""
     details = match.get("suggestion_details")
     if not isinstance(details, dict) or match.get("best_receipt") or _receipt_missing_marked(match.get("reason")):
@@ -142,7 +142,7 @@ def _suggestion_details(match: dict, options: list[str], rich: bool) -> dict[str
     result = {"source_file": path}
     if (category := details.get("suggested_expense_type")) in options:
         result["suggested_expense_type"] = category
-    if rich and (description := valid_rich_description(details.get("rich_description"))):
+    if description := valid_rich_description(details.get("rich_description")):
         result["rich_description"] = description
     return result
 
@@ -709,7 +709,6 @@ class ExpenseService:
         rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
         options = _clean_expense_type_options(settings.get("portal_expense_types"))
         matches, approved, issues = self._resolved_receipt_links(lines, options, inactive=inactive)
-        rich = settings.get("generate_rich_descriptions") is True
         vendor_types = load_vendor_expense_types_flat(self.app_dir)
         grouped_map = self.get_grouped_line_ids()
         report_groups = {g.id: g.name for g in self.get_expense_report_groups()}
@@ -763,7 +762,7 @@ class ExpenseService:
                 receipt_missing=_receipt_missing_marked(m.get("reason")),
                 expense_type=etype if has_file or not best else _expense_type_override(line, options),
                 rich_description=_transaction_description(
-                    line, m.get("rich_description") if rich and has_file else "",
+                    line, m.get("rich_description") if has_file else "",
                 ),
                 description_overridden=isinstance(line.get("description_override"), str),
                 approved=has_file and approved.get(lid, {}).get("source_file") == best,
@@ -775,7 +774,7 @@ class ExpenseService:
                 if isinstance(suggestions, dict) and not best else {},
                 suggestion_reasons={p: s for p in candidates if isinstance(s := hints.get(p), str)}
                 if isinstance(hints, dict) and not best else {},
-                suggestion_details=_suggestion_details(m, options, rich),
+                suggestion_details=_suggestion_details(m, options),
             ))
         return rows
 
@@ -893,7 +892,7 @@ class ExpenseService:
                     or lid in approved):
                 issues[lid] = "Check the previous receipt decision in Matching."
                 continue
-            details = _suggestion_details(match, options, rich=True)
+            details = _suggestion_details(match, options)
             if details.pop("source_file", None) != path:
                 details = {}
             # Keep the visible type in the report counts even if a payment needs review.
@@ -1202,7 +1201,7 @@ class ExpenseService:
                             payment = receipt_match_evidence(line, receipt).receipt_payment
                             if not payment:
                                 continue
-                        details = _suggestion_details(match, options, rich=True)
+                        details = _suggestion_details(match, options)
                         if details.pop("source_file", None) != shown:
                             details = {}
                         scores = match.get("suggestion_scores")
@@ -1383,7 +1382,7 @@ class ExpenseService:
 
         line, receipt = current_link()
         details = suggest_receipt_details(
-            line, receipt, [], replace(ai, generate_rich_descriptions=True), self.app_dir,
+            line, receipt, [], ai, self.app_dir,
             cancel_check=cancel_check, on_warning=on_warning,
         )
         description = valid_rich_description(details.get("rich_description"))
@@ -1430,11 +1429,7 @@ class ExpenseService:
                 summary = " · ".join(str(other[k]) for k in ("merchant_name", "amount", "currency", "transaction_date")
                                     if other.get(k))
                 raise ReceiptAlreadyLinked(f"This receipt is already linked to {summary or 'another transaction'}.")
-            settings = self._load_settings_raw()
-            details = _suggestion_details(
-                matches.get(line_id, {}), _clean_expense_type_options(settings.get("portal_expense_types")),
-                settings.get("generate_rich_descriptions") is True,
-            )
+            details = _suggestion_details(matches.get(line_id, {}), self.get_portal_expense_types())
             if details.pop("source_file", None) != receipt_path:
                 details = {}
             matches[line_id] = {
@@ -1652,7 +1647,6 @@ class ExpenseService:
         legacy_types = load_vendor_expense_types_flat(self.app_dir) if recovered else {}
         settings = self._load_settings_raw()
         options = _clean_expense_type_options(settings.get("portal_expense_types"))
-        rich = settings.get("generate_rich_descriptions") is True
         state = self._load_submission_state()
         submission_result = (
             state.get("result", {}) if state and state.get("report_id") == report_id
@@ -1677,7 +1671,7 @@ class ExpenseService:
             merchant = str(line.get("merchant_name", "")).strip()
             accepted = _approved_receipt_match(match, approval)
             expense_type = _expense_type_override(line, options) or _line_expense_type(accepted, options)
-            description = _transaction_description(line, accepted.get("rich_description") if rich else "")
+            description = _transaction_description(line, accepted.get("rich_description"))
             details = applied_details.get(lid, {})
             if recovered:
                 merchant_key = re.sub(r"\s+", " ", merchant).lower()
@@ -2061,7 +2055,7 @@ class ExpenseService:
                 path = next((p for p in paths if isinstance(p, str) and p in by_source and _receipt_file_exists(p)), "")
                 if not path:
                     continue
-                preview = _suggestion_details(match, options, ai.generate_rich_descriptions)
+                preview = _suggestion_details(match, options)
                 if preview.get("source_file") != path:
                     preview = {"source_file": path}
             elif path and not _receipt_file_exists(path):
@@ -2075,8 +2069,9 @@ class ExpenseService:
             )):
                 updates[str(line["line_id"]).strip()] = (match, {"suggested_expense_type": guess})
                 continue
-            needs_description = ai.generate_rich_descriptions and bool(path) and not valid_rich_description(
-                details.get("rich_description"),
+            needs_description = (
+                bool(path) and not isinstance(line.get("description_override"), str)
+                and not valid_rich_description(details.get("rich_description"))
             )
             if needs_type or needs_description:
                 # Verified items remain useful even if the selected model is unavailable.
@@ -2090,7 +2085,7 @@ class ExpenseService:
                         not needs_description or "rich_description" in direct
                     ):
                         continue
-                pending.append((line, match, path, preview))
+                pending.append((line, match, path, preview, needs_description))
         if not pending and not updates:
             return
         if not options:
@@ -2100,7 +2095,7 @@ class ExpenseService:
             pending.clear()
 
         resource_failure = ""
-        for i, (line, match, path, preview) in enumerate(pending, start=1):
+        for i, (line, match, path, preview, needs_description) in enumerate(pending, start=1):
             if activity_log.is_cancel_requested():
                 break
             details = preview if preview is not None else match
@@ -2119,7 +2114,7 @@ class ExpenseService:
                     suggestion.pop("suggested_expense_type", None)
                 elif options and "suggested_expense_type" not in suggestion:
                     activity_log.emit("warning", "The model could not identify an expense type from the available details.")
-                if valid_rich_description(details.get("rich_description")):
+                if not needs_description:
                     suggestion.pop("rich_description", None)
                 if suggestion:
                     if lid in updates:
@@ -2618,6 +2613,7 @@ class ExpenseService:
             rank_suggestions(target_lines, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
         checked = det_updated + len(reviewed_ids)
+        activity_log.set_progress(checked / total_to_check, f"{checked}/{total_to_check} transactions checked")
         llm_updated = len(llm_ids)
         provider = "Qwen" if ai.mode == "local" else ai.label
         state = "complete" if checked == total_to_check else "incomplete"
@@ -3398,7 +3394,6 @@ class ExpenseService:
         }
         matches, approved = self._active_receipt_links()
         options = _clean_expense_type_options(raw.get("portal_expense_types"))
-        rich = raw.get("generate_rich_descriptions") is True
         memory = load_vendor_expense_types_flat(self.app_dir)
 
         submission_lines: list[SubmissionLine] = []
@@ -3433,7 +3428,7 @@ class ExpenseService:
                 amount=str(line.get("amount", "") or "").strip(),
                 currency=str(line.get("currency", "") or "").strip(),
                 expense_type=expense_type,
-                description=_transaction_description(line, accepted.get("rich_description") if rich else ""),
+                description=_transaction_description(line, accepted.get("rich_description")),
                 description_overridden=isinstance(line.get("description_override"), str),
                 receipt_path=receipt_path,
                 receipt_missing=is_missing,
@@ -3580,15 +3575,12 @@ class ExpenseService:
         raw = self._load_settings_raw()
         if mode is None:
             mode = self._receipt_ai_preferences(raw).default_mode
-        rich = raw.get("generate_rich_descriptions") is True
         if mode == "local":
             from local_qwen import LOCAL_MODEL_NAME
 
-            return ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local", generate_rich_descriptions=rich)
+            return ReceiptAIConfig(LOCAL_MODEL_NAME, "", mode="local")
         if mode == "openai":
-            return ReceiptAIConfig(
-                self._get_openai_model(raw), self._get_openai_key(), generate_rich_descriptions=rich,
-            )
+            return ReceiptAIConfig(self._get_openai_model(raw), self._get_openai_key())
         raise ValueError("Choose a valid receipt processing mode in Settings.")
 
     def get_settings(self) -> dict[str, Any]:
@@ -3610,7 +3602,6 @@ class ExpenseService:
             "openai_key_hint": f"...{openai_key[-4:]}" if len(openai_key) >= 4 else "",
             "receipt_mode": ai_preferences.default_mode,
             "receipt_ai_ask_every_time": ai_preferences.ask_every_time,
-            "generate_rich_descriptions": raw.get("generate_rich_descriptions") is True,
             "portal_expense_types": _clean_expense_type_options(raw.get("portal_expense_types")),
             "nav_menu_label": raw.get("nav_menu_label", ""),
             "oracle_username": oracle.get("username", ""),
@@ -3646,7 +3637,6 @@ class ExpenseService:
         *,
         receipt_mode: ReceiptMode | None = None,
         receipt_ai_ask_every_time: bool | None = None,
-        generate_rich_descriptions: bool | None = None,
         portal_expense_types: list[str] | None = None,
         share_anonymous_usage: bool | None = None,
     ) -> list[str]:
@@ -3688,8 +3678,6 @@ class ExpenseService:
                 raw.pop("receipt_ai_prompt_skip_mode", None)
             elif receipt_ai_ask_every_time is False:
                 raw["receipt_ai_prompt_skip_mode"] = receipt_mode
-            if generate_rich_descriptions is not None:
-                raw["generate_rich_descriptions"] = generate_rich_descriptions
             if portal_expense_types is not None:
                 raw["portal_expense_types"] = _clean_expense_type_options(portal_expense_types)
             if nav_menu_label is not None:
@@ -3699,6 +3687,7 @@ class ExpenseService:
             raw.pop("expense_username", None)
             raw.pop("expense_portal_password", None)
             raw.pop("receipt_ai_provider", None)
+            raw.pop("generate_rich_descriptions", None)
             atomic_write_json(self._settings_path(), raw)
 
         if openai_key is not None and openai_key.strip():

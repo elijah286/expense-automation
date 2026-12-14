@@ -268,7 +268,7 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_details_editor_starts_with_model_category_and_description(self):
         atomic_write_json(self.service._settings_path(), {
-            "portal_expense_types": ["Employee meals"], "generate_rich_descriptions": True,
+            "portal_expense_types": ["Employee meals"],
         })
         matches = load_receipt_line_matches(self.data_dir)
         matches["one"].update({

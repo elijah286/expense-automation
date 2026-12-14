@@ -608,7 +608,7 @@ class LocalReceiptTests(unittest.TestCase):
             Image.new("RGB", (240, 160), "white").save(source)
             svc = ExpenseService(root / "app")
             atomic_write_json(svc._settings_path(), {
-                "receipt_mode": "local", "generate_rich_descriptions": True,
+                "receipt_mode": "local",
                 "portal_expense_types": ["Employee meals", "Parking"],
             })
             svc.import_receipt_files([str(source)])

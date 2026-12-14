@@ -149,7 +149,7 @@ def suggest_receipt_details(
     place = merchant_place(details.get("merchant_location"))
     goods = _charge_items(line, details)
     options = compatible_expense_types(goods, options)
-    suggested = document_details(line, details, options, ai.generate_rich_descriptions)
+    suggested = document_details(line, details, options, True)
     if "suggested_expense_type" in suggested or (not options and suggested):
         return suggested
     properties: dict = {
@@ -173,11 +173,13 @@ def suggest_receipt_details(
         else:
             on_warning("The matched receipt file is unavailable; using the other available details.")
     has_receipt_evidence = bool(picture or facts or goods or components or place.get("venue") or place.get("city"))
-    rich = ai.generate_rich_descriptions and has_receipt_evidence and "rich_description" not in suggested
+    rich = has_receipt_evidence and "rich_description" not in suggested
     if rich:
         properties["description"] = {"type": ["string", "null"]}
-    elif ai.generate_rich_descriptions and receipt is not None and not has_receipt_evidence:
+    elif receipt is not None and not has_receipt_evidence:
         on_warning("Rescan this receipt to make more purchase details available for its description.")
+    if not has_receipt_evidence and not options:
+        return suggested
     vendor = str(details.get("vendor") or "")[:160]
     inputs: dict[str, object]
     if provisional and has_receipt_evidence:

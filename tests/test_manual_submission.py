@@ -476,7 +476,7 @@ class SubmissionServiceTests(unittest.TestCase):
         self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
         self.assertEqual(ReportSubmitter._step2_line_locator(payload.lines[0]), (2, 4))
 
-    def test_submission_uses_rich_description_only_if_enabled_for_the_approved_receipt(self):
+    def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"
         receipt.write_bytes(b"synthetic receipt")
         save_receipt_line_matches(self.root, {"p0:r1": {
@@ -484,15 +484,13 @@ class SubmissionServiceTests(unittest.TestCase):
             "suggested_expense_type": "Hotel", "rich_description": "Hotel stay in Munich",
         }})
         save_approved_matches(self.root, {"p0:r1": {"source_file": str(receipt), "approved": True}})
+        settings = json.loads(self.service._settings_path().read_text())
+        settings["generate_rich_descriptions"] = False
+        self.service._settings_path().write_text(json.dumps(settings))
         self.service.run_submission(self.group.id)
         line = self.submitter.submit.call_args.args[1].lines[0]
         self.assertEqual(line.expense_type, "Hotel")
-        self.assertEqual(line.description, "")
-        settings = json.loads(self.service._settings_path().read_text())
-        settings["generate_rich_descriptions"] = True
-        self.service._settings_path().write_text(json.dumps(settings))
-        self.service.run_submission(self.group.id)
-        self.assertEqual(self.submitter.submit.call_args.args[1].lines[0].description, "Hotel stay in Munich")
+        self.assertEqual(line.description, "Hotel stay in Munich")
 
     def test_manual_details_survive_receipt_changes_and_flow_to_submission(self):
         settings = json.loads(self.service._settings_path().read_text())

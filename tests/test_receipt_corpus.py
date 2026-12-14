@@ -32,7 +32,6 @@ class ReceiptCorpus(unittest.TestCase):
             service = ExpenseService(root)
             service._settings_path().write_text(json.dumps({
                 "portal_expense_types": ["Meals", "Office Supplies", "Hotel", "Training"],
-                "generate_rich_descriptions": True,
             }))
             lines = [
                 dict(line_id=key, merchant_name=row["merchant"], transaction_date=row["date"],
@@ -69,7 +68,7 @@ class ReceiptCorpus(unittest.TestCase):
                 )
 
             # A blank provider key selects the production rules-only matching path.
-            result = service.run_full_matching_pipeline(ai=ReceiptAIConfig("", "", generate_rich_descriptions=True))
+            result = service.run_full_matching_pipeline(ai=ReceiptAIConfig("", ""))
             self.assertEqual(result.get("total"), len(lines))
             saved = load_receipt_line_matches(root)
             rows = service.get_transactions()

@@ -190,7 +190,7 @@ class DocumentEvidenceTests(TestCase):
             root = Path(tmp)
             service = ExpenseService(root)
             service._settings_path().write_text(json.dumps({
-                "portal_expense_types": ["Training", "Office Supplies"], "generate_rich_descriptions": True,
+                "portal_expense_types": ["Training", "Office Supplies"],
             }))
             scans = []
             for name in ("second.pdf", "first.pdf"):
@@ -201,7 +201,7 @@ class DocumentEvidenceTests(TestCase):
             save_expense_lines_cache(root, [_LINE])
             group = service.create_expense_report_group("Supplies")
             service.assign_transactions_to_report(["card"], group.id)
-            service.rescan_lines_for_match(["card"], ai=ReceiptAIConfig("fixture", "", generate_rich_descriptions=True))
+            service.rescan_lines_for_match(["card"], ai=ReceiptAIConfig("fixture", ""))
             line, = service.get_transactions()
             self.assertEqual(line.matched_receipt, str(root / "first.pdf"))
             self.assertEqual(line.expense_type, "Office Supplies")
@@ -275,7 +275,7 @@ class DocumentEvidenceTests(TestCase):
                     api = cloud.return_value.__enter__.return_value.responses.create
                     api.return_value.output_text = json.dumps(answer)
                     result = suggest_receipt_details(
-                        _LINE, receipt, options, ReceiptAIConfig("fixture", "fake", mode=mode, generate_rich_descriptions=True),
+                        _LINE, receipt, options, ReceiptAIConfig("fixture", "fake", mode=mode),
                         Path("."), cancel_check=lambda: False, on_warning=warnings.append,
                     )
                     schema = (local.call_args.args[3] if mode == "local"

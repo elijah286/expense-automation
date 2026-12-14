@@ -23,7 +23,7 @@ class ReportReceiptTests(unittest.TestCase):
         self.transport = "Transportation (Gas,Parking,Cabs& Other)"
         atomic_write_json(self.service._settings_path(), {
             "legacy_url": "https://oracle.example.test", "approver": "Manager",
-            "generate_rich_descriptions": True, "portal_expense_types": [self.transport, "Meals", "Hotel"],
+            "portal_expense_types": [self.transport, "Meals", "Hotel"],
         })
         self.line = {"line_id": "one", "merchant_name": "Players Restaurant", "transaction_date": "2026-09-10",
                      "currency": "USD", "amount": "5.00 USD"}
@@ -52,6 +52,7 @@ class ReportReceiptTests(unittest.TestCase):
         })
         rows = {row.line_id: row for row in self.service.get_transactions()}
         self.assertEqual((rows["one"].matched_receipt, rows["one"].expense_type), (self.path, "Meals"))
+        self.assertEqual(rows["one"].rich_description, "Coffee and toast at the hotel")
         self.assertEqual(rows["ride"].expense_type, self.transport)
         state = self.service.get_report_readiness(self.rid)
         self.assertTrue(state.ready)
@@ -163,9 +164,9 @@ class ReportReceiptTests(unittest.TestCase):
         self.service.set_manual_match("other", self.path, allow_shared=True)
         self.assertEqual(set(load_approved_matches(self.root)), {"one", "other"})
 
-    def test_description_draft_for_manual_match_ignores_batch_toggle_and_does_not_write(self):
-        self.service.save_settings(generate_rich_descriptions=False)
+    def test_description_draft_for_manual_match_does_not_overwrite_saved_details(self):
         self.service.set_manual_match("one", self.path)
+        self.assertEqual(load_receipt_line_matches(self.root)["one"]["rich_description"], "Coffee and toast at the hotel")
         self.service.update_transaction_details("one", description="My original", expense_type="Meals")
         before = load_receipt_line_matches(self.root), load_approved_matches(self.root)
         ai = ReceiptAIConfig("local", "", mode="local")
@@ -177,7 +178,6 @@ class ReportReceiptTests(unittest.TestCase):
                    return_value=[{"expense_type": None, "description": "Coffee and toast"}]) as reader:
             self.assertEqual(generate(), "Coffee and toast")
             self.assertEqual(reader.call_args.args[0], Path(self.path))
-        self.assertFalse(ai.generate_rich_descriptions)
         self.assertEqual(before, (load_receipt_line_matches(self.root), load_approved_matches(self.root)))
         row, = self.service.get_transactions()
         self.assertEqual((row.expense_type, row.rich_description), ("Meals", "My original"))

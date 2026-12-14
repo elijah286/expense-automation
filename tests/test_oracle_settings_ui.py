@@ -323,8 +323,9 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(page.get_by_text("Classification", exact=True)).to_have_count(0)
                         expect(ai_card.get_by_label("Model", exact=True)).to_have_value("gpt-4.1-mini")
                         expect(ask_every_time).to_be_checked()
-                        rich = ai_card.get_by_role("checkbox", name="Generate rich descriptions", exact=True)
-                        expect(rich).not_to_be_checked()
+                        expect(ai_card.get_by_role(
+                            "checkbox", name="Generate rich descriptions", exact=True,
+                        )).to_have_count(0)
                         expect(ai_card).not_to_contain_text("Gemini")
                         expect(ai_card).not_to_contain_text("Claude")
                         page.set_viewport_size({"width": 1280, "height": 768})
@@ -335,6 +336,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         disclosure = page.get_by_role("dialog", name="Receipt AI data sharing")
                         expect(disclosure.get_by_text("full receipt image or PDF", exact=False)).to_be_visible()
                         expect(disclosure.get_by_text("AI matching sends transaction details", exact=False)).to_be_visible()
+                        expect(disclosure.get_by_text("a category and a short description", exact=False)).to_be_visible()
                         expect(disclosure.get_by_text("details of confidential purchases", exact=False)).to_be_visible()
                         disclosure.get_by_role("button", name="Close", exact=True).click()
                         expect(disclosure).to_have_count(0)
@@ -392,7 +394,6 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         without_ai.close()
 
                         new_key.fill("synthetic-openai-key")
-                        rich.click()
                         save_ai.click()
                         expect(page.get_by_text("Receipt AI settings saved", exact=True)).to_be_visible()
                         expect(ai_card.get_by_text("OpenAI API key saved (...-key)", exact=True)).to_be_visible()
@@ -400,27 +401,22 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         settings_path = Path(temp) / "settings.json"
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["approver"], "Wrong, Manager")
-                        self.assertTrue(settings["generate_rich_descriptions"])
-                        expect(rich).to_be_checked()
+                        self.assertNotIn("generate_rich_descriptions", settings)
                         expect(approver).to_have_value("Oracle draft")
 
                         model.fill(" synthetic-openai-model ")
-                        rich.click()
                         save_oracle.click()
                         expect(page.get_by_text("Oracle settings saved", exact=True)).to_be_visible()
                         expect(model).to_have_value(" synthetic-openai-model ")
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["approver"], "Oracle draft")
                         self.assertNotEqual(settings.get("openai_model"), "synthetic-openai-model")
-                        self.assertTrue(settings["generate_rich_descriptions"])
-                        expect(rich).not_to_be_checked()
 
                         save_ai.click()
                         expect(model).to_have_value("synthetic-openai-model")
                         page.reload()
                         settings = json.loads(settings_path.read_text())
                         self.assertEqual(settings["openai_model"], "synthetic-openai-model")
-                        self.assertFalse(settings["generate_rich_descriptions"])
                         self.assertNotIn("synthetic-openai-key", settings_path.read_text())
                         expect(approver).to_have_value("Oracle draft")
 

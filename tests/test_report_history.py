@@ -98,6 +98,15 @@ class ReportHistoryTests(unittest.TestCase):
         self.assertEqual(files["receipt.png"], b"original receipt bytes")
         self.assertEqual(files["receipt.pdf"], b"original PDF bytes")
 
+    def test_snapshot_uses_the_approved_receipt_description(self):
+        matches = load_receipt_line_matches(self.root)
+        matches["one"]["rich_description"] = "One-night stay at Hotel One"
+        save_receipt_line_matches(self.root, matches)
+
+        result = self.svc.mark_report_submitted(self.report.id)
+        snapshot = self.svc.history.get(result["history_id"])
+        self.assertEqual(snapshot["expenses"][0]["description"], "One-night stay at Hotel One")
+
     def test_restore_and_resubmit_preserve_separate_immutable_snapshots(self):
         first = self.svc.mark_report_submitted(self.report.id)["history_id"]
         before = self.svc.history.get(first)

@@ -213,7 +213,7 @@ def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-a
             )
             ui.label(
                 "For a matched receipt, OpenAI uses extracted purchase details and the available Oracle "
-                "expense types to suggest a category and, if enabled, a short description."
+                "expense types to suggest a category and a short description when supported by the receipt."
             )
         ui.label(
             "Do not send confidential or proprietary company information, details of confidential purchases, "
@@ -8615,13 +8615,6 @@ def page_settings():
             ).classes("text-xs").style("color:var(--text-muted)")
             mode.on_value_change(lambda: ask_every_time.set_value(True))
 
-            rich_descriptions = ui.checkbox(
-                "Generate rich descriptions", value=current["generate_rich_descriptions"],
-            )
-            ui.label(
-                "Suggest a receipt-based description under 300 characters for each matched charge."
-            ).classes("text-xs text-slate-500")
-
             def _save_receipt_ai():
                 selected = mode.value
                 if selected not in _RECEIPT_AI_LABELS:
@@ -8631,7 +8624,6 @@ def page_settings():
                     warnings = svc.save_settings(
                         receipt_mode=selected,
                         receipt_ai_ask_every_time=ask_every_time.value,
-                        generate_rich_descriptions=rich_descriptions.value,
                         openai_key=(key_input.value or None) if not has_key else None,
                         openai_model=openai_model_input.value,
                     )

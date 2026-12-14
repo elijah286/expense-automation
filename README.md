@@ -108,15 +108,14 @@ Enter the exact dropdown labels, one per line, in **Settings > Oracle expense
 types**. Report runs also read the current options from Oracle. No generic
 category list substitutes for your portal's options.
 
-Turn on **Generate rich descriptions** in **Settings > Receipt processing** to
-add a receipt-based phrase under 300 characters to Oracle's Justification,
-such as "Dinner with 3 entrees in Munich". Generated descriptions appear in the
-**Matching** table and the selected transaction's **Match details** panel.
-The model includes a printed city or county and venue (such as an airport or terminal) when useful. When the setting is
-off (the default) or the receipt does not support a richer phrase, the app
-uses the expense type label.
-Both OpenAI and local Qwen support it. If an older OpenAI scan lacks the needed
-detail, rescan that receipt in **Documents** and rerun matching.
+**Matching** automatically suggests a receipt-based description under 300
+characters when the receipt has enough detail, such as "Dinner with 3 entrees
+in Munich". The model can include a printed city or county and venue when
+useful. You can review or edit the description in **Match details**. The app
+uses it for Oracle's Justification and falls back to the expense type label when
+no description is available. Both OpenAI and local Qwen support descriptions.
+If an older OpenAI scan lacks the needed detail, rescan that receipt in
+**Documents** and rerun matching.
 
 ## Submission history
 

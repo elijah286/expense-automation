@@ -142,9 +142,7 @@ if sys.argv[10] == "translated":
     )
 save_analyses_snapshot(root, analyses)
 if sys.argv[6] == "suggested":
-    atomic_write_json(module.svc._settings_path(), {
-        "generate_rich_descriptions": True, "portal_expense_types": ["Meals"],
-    })
+    atomic_write_json(module.svc._settings_path(), {"portal_expense_types": ["Meals"]})
     paths = [a["source_file"] for a in analyses]
     if count := int(sys.argv[12]):
         rows = [
@@ -177,7 +175,7 @@ if sys.argv[6] == "suggested":
                                    "rich_description": "Two cappuccinos at the airport"},
         }})
 if sys.argv[6] == "linked":
-    module.svc.save_settings(generate_rich_descriptions=True)
+    atomic_write_json(module.svc._settings_path(), {"generate_rich_descriptions": False})
     save_expense_lines_cache(root, [
         {"line_id": "matched", "merchant_name": "Cafe card charge"},
         {"line_id": "used", "merchant_name": "Other card charge"},
@@ -220,7 +218,6 @@ else:
 if sys.argv[9] == "hold-matching":
     from matching import pipeline
     real_match = pipeline.match_transactions_to_receipts
-    module.svc.save_settings(generate_rich_descriptions=False)
 
     def slow_match(*args, **kwargs):
         if not steps.acquire(timeout=30):
