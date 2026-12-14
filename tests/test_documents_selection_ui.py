@@ -1304,17 +1304,21 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             count=2, scan_mode="local", include_linked=True, include_unscanned=True, hold_matching=True,
         ) as page:
             page.goto("/matching")
-            page.get_by_role("button", name="Run Auto-Match").click()
+            page.get_by_role("button", name="Run Auto-Match (1)", exact=True).click()
+            count = "Auto-Match will check 1 unmatched transaction for receipt matches."
+            expect(page.get_by_text(count, exact=True)).to_be_visible()
             page.get_by_role("button", name="Scan first, then match").click()
-            page.get_by_role("button", name="Continue with Qwen").click()
+            picker = page.get_by_role("dialog", name="Choose a receipt AI provider")
+            expect(picker.get_by_text(count, exact=True)).to_be_visible()
+            picker.get_by_role("button", name="Continue with Qwen").click()
             table = page.get_by_role("region", name="Matches table")
             waiting = table.get_by_role("img", name="Waiting for receipt scans")
             evaluating = table.get_by_role("img", name="Evaluating match")
-            expect(waiting).to_have_count(2)
+            expect(waiting).to_have_count(1)
             expect(evaluating).to_have_count(0)
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)
-            expect(evaluating).to_have_count(2)
+            expect(evaluating).to_have_count(1)
             expect(waiting).to_have_count(0)
 
             self.assertTrue(page.request.post("/test/advance-scan").ok)

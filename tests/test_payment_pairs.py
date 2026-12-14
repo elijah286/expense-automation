@@ -64,7 +64,7 @@ class PaymentPairs(unittest.TestCase):
         return self.svc.rescan_lines_for_match(list(ids) or ["a", "z"], ai=OFFLINE)
 
     def test_match_two_rows_and_require_explicit_approval_before_handoff(self):
-        summary = self.svc.run_full_matching_pipeline(ai=OFFLINE)
+        summary = self.svc.run_full_matching_pipeline(report_id=self.report, line_ids=["a", "z"], ai=OFFLINE)
         self.assertEqual(summary["deterministic_updated"], 2)
         queue = self.svc.get_match_review_queue()
         self.assertEqual(len(queue), 2)
@@ -75,6 +75,10 @@ class PaymentPairs(unittest.TestCase):
             self.assertIn("120.50", item.transaction.match_reason)
             self.assertIn("2024-09-09", item.transaction.match_reason)
             self.assertFalse(item.transaction.approved)
+            self.assertFalse(item.transaction.auto_match_eligible)
+        self.assertEqual(
+            self.svc.run_full_matching_pipeline(report_id=self.report, line_ids=["a", "z"], ai=OFFLINE)["total"], 0,
+        )
         self.assertCountEqual(self.svc.get_receipts()[0].matched_line_ids, ["a", "z"])
         self.assertEqual(self.svc.approve_all_high_confidence(), 0)
         report = self.svc.get_report_readiness(self.report)

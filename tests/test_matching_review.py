@@ -257,14 +257,15 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_run_auto_match_uses_visible_report_lines(self):
         report = self.service.create_expense_report_group("Meals")
-        self.service.assign_transactions_to_report(["one"], report.id)
+        self.service.assign_transactions_to_report(["one", "two"], report.id)
+        self.service.reject_match("one")
         self.build_page(f"report={report.id}".encode())
         with (
             patch.object(matching.run, "io_bound", return_value=[]),
             patch.object(matching, "_run_receipt_ai_job") as job,
             patch.object(self.service, "run_full_matching_pipeline") as pipeline,
         ):
-            self.click(self.button("Run Auto-Match"))
+            self.click(self.button("Run Auto-Match (1)"))
             await asyncio.sleep(0)
             job.assert_awaited_once()
             worker = job.call_args.args[2]
@@ -273,8 +274,11 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
                 on_status=None, ai="fixture", report_id=report.id, line_ids=["one"],
             )
             self.assertIn(report.id, job.call_args.kwargs["target"])
+            self.assertIn("1 unmatched transaction", job.call_args.kwargs["details"])
 
     async def test_empty_filter_cannot_trigger_global_matching(self):
+        self.search("nothing here")
+        self.assertFalse(self.button("Run Auto-Match (0)").enabled)
         with patch.object(matching, "_run_receipt_ai_job") as job:
             await matching._start_auto_match(report_id="empty", visible_ids=[])
             job.assert_not_awaited()

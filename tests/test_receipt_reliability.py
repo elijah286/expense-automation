@@ -249,10 +249,15 @@ class Receipts(unittest.TestCase):
         from web.activity_log import activity_log
         save_expense_lines_cache(self.root, [dict(LINE, line_id=str(i)) for i in range(49)])
         report = self.service.create_expense_report_group("Two meals")
-        self.service.assign_transactions_to_report(["5", "9"], report.id)
+        self.service.assign_transactions_to_report(["5", "7", "8", "9"], report.id)
         save_analyses_snapshot(self.root, [self.scan])
-        other = {"0": {"best_receipt": str(self.photo), "confidence": .88, "reason": "Another report"}}
-        save_receipt_line_matches(self.root, other)
+        later = self.root / "linked-while-confirming.pdf"
+        later.touch()
+        save_receipt_line_matches(self.root, {
+            "0": {"best_receipt": str(self.photo), "confidence": .45, "reason": "Another report"},
+            "7": {"best_receipt": str(later), "confidence": .74},
+        })
+        self.service.mark_receipt_missing("8")
 
         def check(**kwargs):
             self.assertEqual({line["line_id"] for line in kwargs["transactions"]}, {"5", "9"})
@@ -269,15 +274,19 @@ class Receipts(unittest.TestCase):
             patch.object(activity_log, "set_progress") as progress,
             patch.object(self.service, "get_portal_expense_types", return_value=[]),
         ):
-            result = self.service.run_full_matching_pipeline(report_id=report.id, ai=CLOUD)
+            result = self.service.run_full_matching_pipeline(
+                report_id=report.id, line_ids=["0", "5", "7", "8", "9"], ai=CLOUD,
+            )
         self.assertEqual(result["total"], 2)
         self.assertEqual([line["line_id"] for line in rules.call_args.args[0]], ["5", "9"])
         self.assertEqual([call.kwargs["line"]["line_id"] for call in model.call_args_list], ["5", "9"])
         progress.assert_any_call(1.0, "2/2 checked")
         saved = load_receipt_line_matches(self.root)
-        self.assertEqual(set(saved), {"0", "5", "9"})
+        self.assertEqual(set(saved), {"0", "5", "7", "8", "9"})
         self.assertEqual(saved["0"]["reason"], "Edited while matching")
         self.assertEqual(saved["0"]["best_receipt"], str(self.photo))
+        self.assertEqual(saved["7"]["best_receipt"], str(later))
+        self.assertTrue(next(row.receipt_missing for row in self.service.get_transactions() if row.line_id == "8"))
 
     def test_empty_stale_and_uncategorized_filters_never_expand_to_all_reports(self):
         save_expense_lines_cache(self.root, [LINE, dict(LINE, line_id="b")])

@@ -31,6 +31,7 @@ class _TaskActivity:
     progress_label: str = ""
     phase: str = ""
     processing_items: set[str] = field(default_factory=set)
+    waiting_items: tuple[str, ...] = ()
     receipt_scans: dict[str, ReceiptScanState] = field(default_factory=dict)
     cancel_requested: bool = False
     cancel_event: threading.Event | None = None
@@ -97,6 +98,10 @@ class ActivityLog:
         with self._lock:
             self._calling_task().processing_items.discard(item_id)
 
+    def set_waiting_items(self, item_ids: list[str]) -> None:
+        with self._lock:
+            self._calling_task().waiting_items = tuple(item_ids)
+
     def set_receipt_scan_queue(self, paths: list[str]) -> None:
         with self._lock:
             if task := self._tasks.get(threading.current_thread()):
@@ -147,6 +152,7 @@ class ActivityLog:
                 "phase": task.phase,
                 "total_entries": len(self._entries),
                 "processing_items": processing_items,
+                "waiting_items": task.waiting_items,
             }
 
     def clear(self) -> None:

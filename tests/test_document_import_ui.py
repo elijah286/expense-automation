@@ -19,6 +19,7 @@ from PIL import Image, ImageChops
 from playwright.sync_api import expect, sync_playwright
 
 from expense_lines_cache import (
+    load_receipt_line_matches,
     save_analyses_snapshot,
     save_approved_matches,
     save_expense_lines_cache,
@@ -399,8 +400,9 @@ class DocumentImportBrowserTests(unittest.TestCase):
 
         available = ExpenseService(self.data_dir).get_receipts()
         save_analyses_snapshot(self.data_dir, [{"source_file": receipt.source_file} for receipt in available])
-        self.page.get_by_role("button", name="Run Auto-Match").click()
+        self.page.get_by_role("button", name="Run Auto-Match (1)", exact=True).click()
         picker = self.page.get_by_role("dialog", name="Choose a receipt AI provider")
+        expect(picker.get_by_text("Auto-Match will check 1 unmatched transaction for receipt matches.")).to_be_visible()
         picker.get_by_role("button", name="Local Qwen", exact=True).click()
         picker.get_by_role("button", name="Continue with Qwen").click()
         expect(self.page.get_by_role("heading", name="1 transaction needs a receipt")).to_be_visible(timeout=10000)
@@ -426,6 +428,49 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self._drop_files("dashboard-drop.png", selector=".dashboard-drop")
         expect(self.page).to_have_url(self.base + "/documents")
         self._expect_highlighted("dashboard-drop.png")
+
+    def test_auto_match_discloses_and_checks_only_six_of_54_report_transactions(self):
+        service = ExpenseService(self.data_dir)
+        unmatched = [f"check-{i}" for i in range(6)]
+        linked = [f"linked-{i}" for i in range(47)]
+        in_report = [*unmatched, *linked, "marked"]
+        save_expense_lines_cache(self.data_dir, [
+            {"line_id": lid, "merchant_name": lid, "amount": "20.00", "currency": "USD"}
+            for lid in [*in_report, "outside-report"]
+        ])
+        self.addCleanup(save_expense_lines_cache, self.data_dir, [])
+        service.assign_transactions_to_report(in_report, self.report_id)
+        self.addCleanup(service.assign_transactions_to_report, in_report, None)
+        save_receipt_line_matches(self.data_dir, {
+            lid: {"best_receipt": str(self.data_dir / "fixture.png"), "confidence": 0.70} for lid in linked
+        })
+        self.addCleanup(save_receipt_line_matches, self.data_dir, {})
+        service.mark_receipt_missing("marked")
+        save_analyses_snapshot(self.data_dir, [{"source_file": receipt.source_file} for receipt in service.get_receipts()])
+        self.addCleanup(save_analyses_snapshot, self.data_dir, [])
+
+        self.page.goto(f"{self.base}/matching?report={self.report_id}")
+        expect(self.page.get_by_text("54 transactions", exact=True)).to_be_visible()
+        search = self.page.get_by_placeholder("Search matches…")
+        search.fill("check-0")
+        expect(self.page.get_by_role("button", name="Run Auto-Match (1)", exact=True)).to_be_enabled()
+        search.clear()
+        self.page.get_by_role("button", name="Run Auto-Match (6)", exact=True).click()
+        picker = self.page.get_by_role("dialog", name="Choose a receipt AI provider")
+        count = picker.get_by_text("Auto-Match will check 6 unmatched transactions for receipt matches.", exact=True)
+        expect(count).to_be_visible()
+        picker.get_by_role("button", name="Local Qwen", exact=True).click()
+        expect(count).to_be_visible()
+        picker.get_by_role("button", name="Continue with Qwen", exact=True).click()
+        expect(self.page.locator("#terminal-content")).to_contain_text("Matching complete")
+        saved = load_receipt_line_matches(self.data_dir)
+        self.assertCountEqual([lid for lid, match in saved.items() if match.get("receipt_assessment")], unmatched)
+
+        for line_id in unmatched:
+            service.mark_receipt_missing(line_id)
+        expect(self.page.get_by_role("button", name="Run Auto-Match (0)", exact=True)).to_be_disabled()
+        self.page.goto(self.base + "/matching?report=__uncategorized__")
+        expect(self.page.get_by_role("button", name="Run Auto-Match (1)", exact=True)).to_be_enabled()
 
     def test_dashboard_shows_ready_action_and_local_time_estimate(self):
         service = ExpenseService(self.data_dir)

@@ -382,10 +382,15 @@ They clear from review when they reappear. Failed or cancelled scrapes leave
 the local transaction list alone. Refresh only from the original Oracle account
 and responsibility.
 
-**Run Auto-Match** on Matching checks the transactions in the selected report
-and current view. Search and status filters narrow that set. The dashboard and
-unfiltered Matching view still run across all transactions. Receipt files are
-shared across reports, and matching respects existing payment reservations.
+**Run Auto-Match (N)** and the provider dialog show how many unmatched
+transactions will be checked. Matching uses the selected report and current
+view, including search and status filters. The Dashboard and unfiltered Matching
+draw from all reports. Auto-Match skips existing receipt links and transactions
+marked receipt missing; use **Rescan** to revisit a specific match or **Suggest
+Expense Types** on the Dashboard to fill remaining categories. If you scan
+documents first, the unscanned documents prompt counts receipt files separately.
+Receipt files are shared across reports, and matching respects existing payment
+reservations.
 
 Drop receipt images, PDFs, HTML documents (`.html` or `.htm`), or exported
 email (`.eml`) onto any app tab, or use **Add Files** in

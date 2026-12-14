@@ -104,7 +104,9 @@ def _is_llm_task(task_name: str) -> bool:
     normalized = task_name.lower()
     return any(
         marker in normalized
-        for marker in ("matching", "scan & match", "receipt analysis", "receipt rescan", "generate description")
+        for marker in (
+            "matching", "scan & match", "receipt analysis", "receipt rescan", "generate description", "expense details",
+        )
     )
 
 
@@ -707,28 +709,32 @@ def _notify_receipt_notice(result: dict[str, Any]) -> None:
 async def _start_auto_match(
     *, report_id: str = "", on_started: Callable[[], None] | None = None, line_ids: list[str] | None = None,
     displayed_default: ReceiptMode | None = None, visible_ids: list[str] | None = None,
-):
+) -> None:
     """Keep the clicked scope through provider selection and optional document scanning."""
-    if visible_ids == [] or line_ids == []:
-        ui.notify("No transactions in this view to match.", type="info")
+    target_ids = line_ids if line_ids is not None else visible_ids
+    if not target_ids:
+        ui.notify("No unmatched transactions in this view to check.", type="info")
         return
     target = _activity_target("/matching", report_id, line=line_ids[0] if line_ids and len(line_ids) == 1 else "")
     action = "match receipts"
+    details = ""
     if line_ids:
         action = "match this transaction" if len(line_ids) == 1 else "match the selected transactions"
+    else:
+        count = len(target_ids)
+        noun = "transaction" if count == 1 else "transactions"
+        details = f"Auto-Match will check {count:,} unmatched {noun} for receipt matches."
 
     def _run_match(ai: ReceiptAIConfig, on_status: _ActivityStatus) -> dict[str, Any]:
         if line_ids is not None:
             return svc.rescan_lines_for_match(line_ids, on_status=on_status, ai=ai)
-        if report_id or visible_ids is not None:
-            return svc.run_full_matching_pipeline(
-                on_status=on_status, ai=ai, report_id=report_id, line_ids=visible_ids,
-            )
-        return svc.run_full_matching_pipeline(on_status=on_status, ai=ai)
+        return svc.run_full_matching_pipeline(
+            on_status=on_status, ai=ai, report_id=report_id, line_ids=target_ids,
+        )
 
     async def _match():
         await _run_receipt_ai_job(
-            "Matching", action, _run_match, use="match", target=target,
+            "Matching", action, _run_match, use="match", details=details, target=target,
             on_started=on_started, displayed_default=displayed_default,
         )
 
@@ -745,6 +751,8 @@ async def _start_auto_match(
         "min-width:420px;max-width:520px;border-radius:16px;padding:28px"
     ):
         ui.label("Unscanned documents").classes("text-lg font-bold mb-2")
+        if details:
+            ui.label(details).classes("text-sm").style("color:var(--text-muted)")
         ui.html(
             f"""
             <div style="font-size:0.9rem;line-height:1.55;color:#475569">
@@ -766,6 +774,7 @@ async def _start_auto_match(
             async def _scan_first():
                 dlg.close()
                 def _do_scan(ai: ReceiptAIConfig, on_status: _ActivityStatus) -> dict[str, Any]:
+                    activity_log.set_waiting_items(target_ids)
                     result = svc.analyze_receipts(on_status=on_status, ai=ai, on_receipt_status=on_status)
                     if result.get("error"):
                         return result
@@ -779,6 +788,7 @@ async def _start_auto_match(
                     "scan and match receipts",
                     _do_scan,
                     use="scan-and-match",
+                    details=details,
                     target=target,
                     on_started=on_started,
                     displayed_default=displayed_default,
@@ -1185,13 +1195,13 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
             for path, scan in activity_log.get_receipt_scans().items() if scan == "scanning"
         )
         processing = json.dumps(list(processing_items))
-        waiting_for_scans = json.dumps(active == "Scan & Match" and state.get("phase") == "receipt_scan")
+        waiting = json.dumps(state["waiting_items"] if active == "Scan & Match" and state["phase"] == "receipt_scan" else ())
         js.append(
-            f'{{const items = new Set({processing});'
+            f'{{const items = new Set({processing}), waiting = new Set({waiting});'
             'document.querySelectorAll("[data-processing-item]").forEach(cell => {'
             'const busy = items.has(cell.dataset.processingItem);'
             'cell.toggleAttribute("data-processing", busy);'
-            f'cell.toggleAttribute("data-waiting", !busy && {waiting_for_scans} '
+            'cell.toggleAttribute("data-waiting", !busy && waiting.has(cell.dataset.processingItem) '
             '&& cell.hasAttribute("data-waits-for-receipts"));'
             '});}'
         )
@@ -3778,11 +3788,14 @@ def _notify_launch_warnings() -> None:
 
 def _dashboard_next_step(
     stats: DashboardStats, matching: bool, start_matching: Callable[[ReceiptMode | None], Awaitable[None]],
+    suggest_details: Callable[[ReceiptMode | None], Awaitable[None]],
 ) -> None:
     primary: tuple[str, str, str] | None = None
+    ai_action: tuple[str, Callable[[ReceiptMode | None], Awaitable[None]]] | None = None
     matching_link = False
     if matching:
-        title, detail = "Checking your receipts", "Follow the progress in the activity bar below."
+        title = "Suggesting expense details" if _is_task_running("Expense Details") else "Checking your receipts"
+        detail = "Follow the progress in the activity bar below."
     elif not stats.total_transactions:
         title, detail = "Bring in your card transactions", "Open Transactions to import your card charges from Oracle."
         primary = ("Import from Oracle", "cloud_download", "/transactions")
@@ -3796,13 +3809,15 @@ def _dashboard_next_step(
     elif stats.not_assessed:
         title = "Find matches first"
         detail = "Run Auto-Match to check your receipts. Unmatched transactions are not necessarily missing a receipt."
-        primary = ("Run Auto-Match", "auto_fix_high", "")
+        primary = (f"Run Auto-Match ({len(stats.auto_match_line_ids):,})", "auto_fix_high", "")
+        ai_action = ("Auto-Match", start_matching)
     elif stats.needs_review:
         title, detail = "Review your receipt matches", "Confirm the receipts that go with each card charge."
         primary = ("Review matches", "fact_check", "/matching")
     elif stats.needs_expense_type:
-        title, detail = "Finish expense details", "Run Auto-Match to suggest the remaining Oracle expense types."
-        primary = ("Run Auto-Match", "auto_fix_high", "")
+        title, detail = "Finish expense details", "Suggest the remaining Oracle expense types without rematching receipts."
+        primary = ("Suggest Expense Types", "auto_fix_high", "")
+        ai_action = ("Suggest Expense Types", suggest_details)
     elif stats.needs_report:
         title, detail = "Group your card transactions", "Assign the remaining card charges to an expense report."
         primary = ("Assign to a report", "folder_open", "/transactions?report=__uncategorized__")
@@ -3821,8 +3836,8 @@ def _dashboard_next_step(
                     label, icon=icon, color=None,
                     on_click=(lambda: ui.navigate.to(destination)) if destination else None,
                 ).props("no-caps unelevated").classes("dashboard-action dashboard-primary")
-                if not destination:
-                    _bind_receipt_ai_action(button, label, start_matching)
+                if ai_action:
+                    _bind_receipt_ai_action(button, *ai_action)
             elif matching_link:
                 ui.link("Open Matching", "/matching").classes("dashboard-action dashboard-link")
         with ui.element("div").classes("dashboard-drop").props('role=group aria-label="Import receipts"'):
@@ -3908,7 +3923,7 @@ async def page_dashboard():
     _notify_launch_warnings()
 
     def _matching_active() -> bool:
-        return _is_task_running("Matching") or _is_task_running("Scan & Match")
+        return any(_is_task_running(task) for task in ("Matching", "Scan & Match", "Expense Details"))
 
     matching = _matching_active()
     stats = await run.io_bound(svc.get_dashboard_stats)
@@ -3927,11 +3942,23 @@ async def page_dashboard():
             _render_workspace.refresh()
 
     async def _match(displayed_default: ReceiptMode | None) -> None:
-        await _start_auto_match(on_started=_match_started, displayed_default=displayed_default)
+        await _start_auto_match(
+            visible_ids=stats.auto_match_line_ids, on_started=_match_started, displayed_default=displayed_default,
+        )
+
+    async def _suggest_details(displayed_default: ReceiptMode | None) -> None:
+        line_ids = stats.expense_details_line_ids
+        count = len(line_ids)
+        await _run_receipt_ai_job(
+            "Expense Details", "suggest missing Oracle expense types",
+            lambda ai, _: svc.suggest_expense_details_for_lines(line_ids, ai=ai),
+            use="description", target="/matching", on_started=_match_started, displayed_default=displayed_default,
+            details=f"Expense types will be suggested for {count:,} transaction{'s' if count != 1 else ''}.",
+        )
 
     @ui.refreshable
     def _render_workspace():
-        _dashboard_next_step(stats, matching, _match)
+        _dashboard_next_step(stats, matching, _match, _suggest_details)
         with ui.element("section").classes("dashboard-snapshot").props('aria-label="Workspace snapshot"'):
             for value, label, href in (
                 (stats.total_transactions, "Open card transactions", "/transactions"),
@@ -6860,8 +6887,7 @@ def page_matching(request: Request):
                     auto_match_button, "Auto-Match",
                     lambda mode: _start_auto_match(
                         report_id=report_filter_id, displayed_default=mode,
-                        visible_ids=([q.transaction.line_id for q in _filtered_queue()]
-                                     if report_filter_id or state["filter"] != "all" or state["search"] else None),
+                        visible_ids=_auto_match_ids(_filtered_queue()),
                     ),
                 )
 
@@ -6979,12 +7005,18 @@ def page_matching(request: Request):
                 text += f" ({missing} without USD amounts)"
             return text
 
+        def _auto_match_ids(items: list[MatchReviewItem]) -> list[str]:
+            return [item.transaction.line_id for item in items if item.transaction.auto_match_eligible]
+
         def _update_summary(items: list[MatchReviewItem]):
             high_count = sum(
                 1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved
             )
             approve_all_btn.set_text(f"Accept All High ({high_count})")
             approve_all_btn.set_visibility(high_count > 0)
+            match_count = len(_auto_match_ids(items))
+            auto_match_button.set_text(f"Run Auto-Match ({match_count:,})")
+            auto_match_button.set_enabled(match_count > 0)
             count = len(items)
             shown = str(count) if count == total else f"{count} of {total}"
             total_label.set_text(f"{shown} transaction{'s' if total != 1 else ''}")

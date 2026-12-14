@@ -84,8 +84,8 @@ def analyze(on_status=None, *, ai, on_receipt_status=None):
 def rescan(line_ids, on_status=None, *, ai):
     ai_calls.append(["transactions", ai.label, ai.model, *line_ids])
     return {"llm_updated": 1}
-def auto_match(on_status=None, *, ai):
-    ai_calls.append(["auto-match", ai.label, ai.model])
+def auto_match(on_status=None, *, ai, report_id, line_ids):
+    ai_calls.append(["auto-match", ai.label, ai.model, *line_ids])
     on_status("Synthetic Auto-Match checked a receipt with Qwen")
     if not model_release.wait(10):
         raise TimeoutError("Test did not release Auto-Match")
@@ -607,7 +607,7 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         expect(banner).to_be_hidden()
                         calls.extend([
                             ["documents", "this device", "Qwen3-VL-2B-Instruct"],
-                            ["auto-match", "this device", "Qwen3-VL-2B-Instruct"],
+                            ["auto-match", "this device", "Qwen3-VL-2B-Instruct", "line-1"],
                         ])
                         self.assertEqual(page.request.get(base + "/test/ai-calls").json(), calls)
 

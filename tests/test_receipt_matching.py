@@ -113,10 +113,12 @@ class ReceiptMatchingTests(unittest.TestCase):
             ])
             ai = ReceiptAIConfig("fixture", "")
             cash_id, trip_id = cash.matching_id, mileage.matching_id
-            result = service.run_full_matching_pipeline(report_id=report, ai=ai)
+            visible = [row.line_id for row in service.get_transactions(include_manual=True) if row.auto_match_eligible]
+            self.assertCountEqual(visible, [cash_id, trip_id])
+            result = service.run_full_matching_pipeline(report_id=report, line_ids=visible, ai=ai)
             self.assertEqual((result["total"], result["deterministic_updated"]), (1, 1))
             self.assertNotIn(trip_id, load_receipt_line_matches(root))
-            result = service.run_full_matching_pipeline(report_id="__uncategorized__", ai=ai)
+            result = service.run_full_matching_pipeline(report_id="__uncategorized__", line_ids=visible, ai=ai)
             self.assertEqual((result["total"], result["deterministic_updated"]), (1, 0))
             self.assertEqual(load_receipt_line_matches(root)[trip_id]["review_receipts"], [trip["source_file"]])
 

@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from expense_lines_cache import (
     save_analyses_snapshot,
@@ -73,6 +74,27 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((stats.total_transactions, stats.total_receipts), (7, 1))
         self.assertEqual((stats.ready, stats.needs_review, stats.needs_receipt), (2, 2, 1))
         self.assertEqual((stats.needs_expense_type, stats.needs_report, stats.not_assessed), (1, 1, 0))
+
+    def test_suggest_expense_types_does_not_retry_receipt_matching(self):
+        atomic_write_json(self.service._settings_path(), {"portal_expense_types": ["Hotel"]})
+        save_expense_lines_cache(self.root, [
+            {"line_id": "marked", "merchant_name": "Sample Vendor"},
+            {"line_id": "still-unmatched", "merchant_name": "Sample Vendor"},
+        ])
+        self.service.mark_receipt_missing("marked")
+        stats = self.service.get_dashboard_stats()
+        self.assertEqual(stats.auto_match_line_ids, ["still-unmatched"])
+        self.assertEqual(stats.expense_details_line_ids, ["marked"])
+        with patch("web.service.suggest_receipt_details", return_value={"suggested_expense_type": "Hotel"}) as suggest:
+            self.service.suggest_expense_details_for_lines(
+                stats.expense_details_line_ids, ai=ReceiptAIConfig("fixture", "test-key"),
+            )
+        suggest.assert_called_once()
+        self.assertIsNone(suggest.call_args.args[1])
+        rows = {row.line_id: row for row in self.service.get_transactions()}
+        self.assertTrue(rows["marked"].receipt_missing)
+        self.assertEqual(rows["marked"].expense_type, "Hotel")
+        self.assertTrue(rows["still-unmatched"].auto_match_eligible)
 
 
 if __name__ == "__main__":

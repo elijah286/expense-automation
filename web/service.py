@@ -187,9 +187,14 @@ class DashboardStats:
     not_assessed: int = 0
     needs_receipt: int = 0
     needs_review: int = 0
-    needs_expense_type: int = 0
     needs_report: int = 0
     ready: int = 0
+    auto_match_line_ids: list[str] = field(default_factory=list)
+    expense_details_line_ids: list[str] = field(default_factory=list)
+
+    @property
+    def needs_expense_type(self) -> int:
+        return len(self.expense_details_line_ids)
 
 
 @dataclass(frozen=True)
@@ -228,6 +233,7 @@ class TransactionRow:
     rich_description: str = ""
     description_overridden: bool = False
     approved: bool = False
+    auto_match_eligible: bool = False
     report_id: str = ""
     report_name: str = ""
     review_receipts: tuple[str, ...] = ()
@@ -531,6 +537,10 @@ def _protected_receipt_lines(
     }
 
 
+def _auto_match_eligible(has_receipt: bool, reason: object) -> bool:
+    return not has_receipt and not _receipt_missing_marked(reason)
+
+
 def _record_receipt_review(
     matches: dict[str, dict[str, Any]], line_id: str, row: dict[str, Any], assessment_key: str,
 ) -> None:
@@ -817,6 +827,7 @@ class ExpenseService:
                 rich_description=description,
                 description_overridden=isinstance(line.get("description_override"), str),
                 approved=has_file and approval_matches_receipt(m, approved.get(lid, {})),
+                auto_match_eligible=_auto_match_eligible(has_file, m.get("reason")),
                 report_id=rid,
                 report_name=rname,
                 review_receipts=candidates,
@@ -1120,9 +1131,13 @@ class ExpenseService:
         return None
 
     def get_dashboard_stats(self) -> DashboardStats:
-        txns = self.get_transactions()
+        matching_txns = self.get_transactions(include_manual=True)
+        txns = [txn for txn in matching_txns if not txn.manual_draft]
         receipts = {doc.source_file: doc for doc in self.get_receipts() if doc.available}
-        stats = DashboardStats(total_transactions=len(txns), total_receipts=len(receipts))
+        stats = DashboardStats(
+            total_transactions=len(txns), total_receipts=len(receipts),
+            auto_match_line_ids=[txn.line_id for txn in matching_txns if txn.auto_match_eligible],
+        )
         if not txns:
             return stats
 
@@ -1155,7 +1170,7 @@ class ExpenseService:
                     continue
 
             if not txn.expense_type:
-                stats.needs_expense_type += 1
+                stats.expense_details_line_ids.append(txn.line_id)
             elif not txn.report_id:
                 stats.needs_report += 1
             else:
@@ -2173,6 +2188,12 @@ class ExpenseService:
         ai: ReceiptAIConfig,
     ) -> None:
         self._save_matching_results(matches, analyses, target_ids={line["line_id"] for line in lines})
+        self._suggest_matching_details(lines, analyses, matches, ai)
+
+    def _suggest_matching_details(
+        self, lines: list[dict], analyses: list[dict], matches: dict[str, dict[str, Any]],
+        ai: ReceiptAIConfig,
+    ) -> None:
         from openai import OpenAIError
         from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
@@ -2306,11 +2327,24 @@ class ExpenseService:
         self._save_matches_with_details(candidates, [], matches, ai)
         return True
 
+    def suggest_expense_details_for_lines(self, line_ids: list[str], *, ai: ReceiptAIConfig) -> dict[str, Any]:
+        """Fill expense details without retrying receipt matching."""
+        inactive = inactive_receipt_filter(self.app_dir)
+        matches, approved = self._active_receipt_links(inactive)
+        target_ids = set(line_ids) & _protected_receipt_lines(matches, approved)
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        targets = [line for line in lines if line["line_id"] in target_ids]
+        if not targets:
+            return {"total": 0, "notice": "No eligible transactions need expense details."}
+        analyses, _ = self._matching_receipt_inputs(inactive)
+        self._suggest_matching_details(targets, analyses, matches, ai)
+        return {"total": len(targets)}
+
     def run_full_matching_pipeline(
         self, on_status=None, *, ai: ReceiptAIConfig | None = None,
         report_id: str = "", line_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Match by rule first, then use the selected model for remaining items."""
+        """Match by rule, then by model. Explicit IDs limit work to still-unmatched lines."""
         from local_qwen import LocalScanCancelled
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
@@ -2336,6 +2370,23 @@ class ExpenseService:
             return {"error": "No transactions loaded"}
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
+        visible_matches: dict[str, dict[str, Any]] = {}
+        if line_ids is not None:
+            visible_matches, _, _ = self._resolved_receipt_links(
+                all_lines, self.get_portal_expense_types(), inactive=inactive,
+            )
+
+            def still_unmatched(line_id: str) -> bool:
+                match = visible_matches.get(line_id, {})
+                return _auto_match_eligible(
+                    _receipt_file_exists(str(match.get("best_receipt") or "").strip()), match.get("reason"),
+                )
+
+            lines = [line for line in lines if still_unmatched(line["line_id"])]
+            if not lines:
+                notice = "No unmatched transactions to check."
+                activity_log.emit("info", notice)
+                return {"deterministic_updated": 0, "llm_updated": 0, "total": 0, "notice": notice}
         analyses, missing_paths = self._matching_receipt_inputs(inactive)
         input_warnings: list[str] = []
         if missing_paths:
@@ -2376,11 +2427,17 @@ class ExpenseService:
         activity_log.emit("step", f"Loaded {len(lines)} transactions, {len(analyses)} receipts")
 
         ai = ai or self.get_receipt_ai_config()
-        booked = _existing_split_matches(analyses, existing_matches)
+        booked = _existing_split_matches(analyses, existing_matches) if line_ids is None else {}
         protected = _protected_receipt_lines(existing_matches, approved) | booked.keys()
         # Out-of-scope links still reserve their receipts, even before approval.
         booked.update({lid: m for lid, m in existing_matches.items() if lid not in scope})
-        reservations = receipt_reservations(analyses, approved, booked)
+        # Some verified payment links are resolved for review, not written to disk.
+        retained_proposals = {
+            lid: match for lid, match in visible_matches.items()
+            if lid not in scope and match.get("best_receipt") and not booked.get(lid, {}).get("best_receipt")
+        }
+        booked.update(retained_proposals)
+        reservations = receipt_reservations(analyses, approved, booked, include_low_confidence=line_ids is not None)
         targets = [line for line in lines if str(line.get("line_id") or "").strip() not in protected]
         aliases = approved_merchant_aliases(all_lines, analyses, approved, history=history)
         with activity_log.processing(*(str(line.get("line_id") or "").strip() for line in targets)):
@@ -2497,13 +2554,21 @@ class ExpenseService:
             activity_log.mark_item_processing(lid)
 
             try:
+                reserved_matches = matches
+                if retained_proposals:
+                    reserved_matches = matches | {
+                        key: proposal for key, proposal in retained_proposals.items()
+                        if not matches.get(key, {}).get("best_receipt")
+                    }
                 result = match_one_expense_line_to_receipts(
                     ai=ai,
                     app_dir=self.app_dir,
                     cancel_check=activity_log.is_cancel_requested,
                     line=line,
                     analyses=available_analyses,
-                    reservations=receipt_reservations(analyses, approved, matches, excluding=lid),
+                    reservations=receipt_reservations(
+                        analyses, approved, reserved_matches, excluding=lid, include_low_confidence=line_ids is not None,
+                    ),
                     transactions=lines,
                     merchant_aliases=aliases,
                     on_status=_on_model_request,
