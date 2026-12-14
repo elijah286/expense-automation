@@ -220,6 +220,9 @@ def rank_suggestions(
             # and the confidence of actual links entirely separate.
             unverified = split or billing or scan.get("date_month_day") or scan.get("date_source") == "transcription_unverified"
             limit = 84 if unverified else 100
+            if e.filename_reason:
+                hints = [e.filename_reason]
+                limit = 70 if scan.get("currency") else 66
             scores[path] = min(49 if scan.get("transaction_canceled") else limit, score)
             reasons[path] = " · ".join(hints) or "Check the original"
         order = sorted(scores, key=lambda p: (-scores[p], -model.get(p, 0), p))[:6]

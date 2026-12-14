@@ -4805,6 +4805,8 @@ async def page_documents(request: Request):
 
                     vendor_input.on("blur", _save_vendor)
                     vendor_input.on("keydown.enter", _save_vendor)
+                    if raw.get("vendor_from_filename"):
+                        ui.label("Vendor suggested by the filename").classes("text-xs text-slate-500")
                     if doc.vendor_english:
                         def _toggle_vendor():
                             nonlocal displayed_vendor
@@ -5480,6 +5482,8 @@ def _receipt_cells_html(r: ReceiptDoc, scan_state: ReceiptScanState | None) -> s
     if r.raw_analysis.get("date_month_day"):
         note = "Year estimated" if r.date else "Year unknown"
         date_label += f'<div class="text-xs text-amber-700">{note}</div>'
+    elif r.raw_analysis.get("date_basis") == "filename":
+        date_label += '<div class="text-xs text-amber-700">From filename</div>'
     elif r.raw_analysis.get("date_basis") == "ride":
         date_label += '<div class="text-xs text-amber-700">Ride date</div>'
     elif r.raw_analysis.get("date_basis") == "invoice":

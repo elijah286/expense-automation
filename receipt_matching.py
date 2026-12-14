@@ -177,7 +177,7 @@ class _Candidate:
         e = self.evidence
         return (
             not self.can_link,
-            not e.merchant_matches,
+            not e.merchant_matches or bool(e.filename_reason),
             e.date_gap if e.date_gap is not None else 10**6,
             e.amount_delta if e.amount_delta is not None else float("inf"),
         )
@@ -537,7 +537,9 @@ def _linked_result(
     selected: _Candidate, score: int, translated_merchant_name: object, *, location_tiebreak: bool,
 ) -> dict[str, Any]:
     gap = selected.evidence.date_gap
-    if selected.analysis.get("date_month_day"):
+    if selected.evidence.filename_reason:
+        reason = selected.evidence.filename_reason
+    elif selected.analysis.get("date_month_day"):
         reason = "Confirm the estimated year before accepting."
     elif selected.analysis.get("date_basis") == "photo_order":
         reason = "Confirm the date order suggested by the photo date."

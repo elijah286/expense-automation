@@ -520,6 +520,12 @@ def _readings(rows: list[str], headings: DateHeadings) -> list[tuple[int, str, s
     return readings
 
 
+def conflicting_purchase_labels(text: str) -> bool:
+    """An elapsed-time reading cannot override a separate calendar date on the original."""
+    labels = _readings(_rows(_normalized(text)), PURCHASE)
+    return any(re.search(r"\d+\D+\d+", value) for _, _, _, value in labels)
+
+
 def _agreed_day(
     readings: list[tuple[int, str, str, str]], header: str, seller_territory: str = "", *, review: bool = False,
 ) -> str:

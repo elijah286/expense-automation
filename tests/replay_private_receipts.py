@@ -59,7 +59,8 @@ def replay(manifest, model_dir):
         for key, doc in receipts.items():
             for name in doc["files"]:
                 path = outside_repo(manifest.parent / name)
-                source = service.import_uploaded_content(f"doc-{len(files)}{path.suffix}", path.read_bytes())
+                # Preserve the basename so date and merchant hints are exercised locally.
+                source = service.import_uploaded_content(path.name, path.read_bytes())
                 if not source:
                     raise RuntimeError("Import failed")
                 files[source] = key

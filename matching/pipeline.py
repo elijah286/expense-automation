@@ -15,6 +15,8 @@ from babel.numbers import get_currency_precision
 from expense_match_normalize import parse_to_iso_date
 from matching.assignment import Scores, assign_payments
 from matching.money import parse_amount as _to_amount
+from matching.receipt_filename import filename_fields, missing_seller
+from matching.receipt_place import compatible_symbol, literal_currency
 from matching.payments import payment_is_reserved, separate_card_payments
 
 
@@ -61,6 +63,8 @@ def seller_identity(value: object) -> str:
 
 
 def _merchant_tokens(value: object) -> list[str]:
+    if missing_seller(value):
+        return []
     tokens = _name_words(value)
     while tokens and (tokens[-1].isdigit() or tokens[-1] in _COMPANY_SUFFIXES):
         tokens.pop()
@@ -425,12 +429,70 @@ class ReceiptMatchEvidence:
     receipt_payment: str = ""
     photo_days_after: int | None = None
     needs_confirmation: bool = False
+    filename_reason: str = ""
 
     @property
     def exact_amount(self) -> bool:
         if self.separate_payments:
             return bool(self.receipt_payment)
         return self.amount_delta == 0
+
+
+def _filename_match(
+    txn: dict, receipt: dict, descriptor: list[str], seller_agrees: bool,
+    transaction_day: date, delta: float | None, known_vendor: str | None,
+) -> str:
+    """Only use a filename for a corroborated charge on the same calendar day."""
+    if delta not in (None, 0) or not descriptor or receipt.get("card_payments") or receipt.get("explicit_card_charge"):
+        return ""
+    hints = filename_fields(receipt, receipt.get("source_file"))
+    if not hints or (hints.get("filename_date") or receipt.get("receipt_date")
+                     or receipt.get("transaction_date")) != transaction_day.isoformat():
+        return ""
+    words = _merchant_tokens(hints["filename_vendor"])
+    if not _has_distinctive_word(words):
+        return ""
+    # Card descriptions can compress quantity and product into one word.
+    billed = "".join(re.sub(r"^\d{1,3}x(?=[^\W\d_]|$)", "", word) for word in descriptor)
+    named = "".join(words)
+    scanned = _merchant_tokens(receipt.get("vendor"))
+    seller = "".join(scanned)
+    # A filename may name the seller while the scan names the product.
+    # Require agreement on the full descriptor, including any branch words.
+    if named != billed and not (
+        named == descriptor[0] and (seller_agrees or (named + seller == billed and _has_distinctive_word(scanned)))
+    ):
+        return ""
+
+    def named_component(key: str) -> bool:
+        return any(key == "".join(words[:i]) or key == "".join(words[-i:]) for i in range(1, len(words) + 1))
+
+    if not seller_agrees:
+        if known_vendor and not named_component(known_vendor):
+            return ""
+        if not missing_seller(receipt.get("vendor")) and (
+            receipt.get("vendor_edited") or not _has_distinctive_word(scanned)
+            or (named == billed and not named_component(seller))
+        ):
+            return ""
+    unit = _txn_currency(txn)
+    amount = _to_amount(txn.get("amount"), unit)
+    if (not literal_currency(unit) or amount is None or amount <= 0
+            or _to_amount(receipt.get("total_amount"), unit) != amount
+            or (receipt.get("currency") and _currency(receipt["currency"]) != unit)):
+        return ""
+    if delta is None:
+        # A compatible symbol can support this pair. It does not establish
+        # the receipt's ISO currency for any other transaction.
+        if (receipt.get("currency") or receipt.get("card_charged_amount") is not None
+                or not receipt.get("currency_symbol") or not compatible_symbol(receipt["currency_symbol"], unit)
+                or _best_amount_delta(txn, {**receipt, "currency": unit}) != 0):
+            return ""
+    detail = "seller and date" if hints.get("filename_date") else "seller"
+    reason = f"The printed total agrees. The filename supports the {detail}."
+    if delta is None:
+        reason += f" Check that the printed symbol means {unit}."
+    return reason
 
 
 def receipt_match_evidence(
@@ -487,6 +549,12 @@ def receipt_match_evidence(
             payment_key = closest
     else:
         delta = _best_amount_delta(txn, receipt)
+    if (t_date and (not r_date or not (same or variant) or delta is None)
+            and (reason := _filename_match(txn, receipt, descriptor, same or variant, t_date, delta, known_vendor))):
+        return ReceiptMatchEvidence(
+            amount_delta=0, date_gap=0, merchant_matches=True, merchant_variant=True,
+            needs_confirmation=True, filename_reason=reason,
+        )
     return ReceiptMatchEvidence(
         amount_delta=delta,
         date_gap=abs((t_date - r_date).days) if t_date and r_date else None,
@@ -640,7 +708,7 @@ def match_transactions_to_receipts(
     # Phase 1: build scored candidates for every (txn, receipt) pair.
     receipts = [_payment_view(r, transactions, reservations, date_window_days, merchant_aliases) for r in receipts]
     candidates: Scores = {}
-    confirmation: dict[str, str] = {}
+    confirmation: dict[tuple[int, str], str] = {}
     txn_ids: list[str] = []
     review_paths: dict[int, list[str]] = {}
 
@@ -648,6 +716,7 @@ def match_transactions_to_receipts(
         txn_id = str(txn.get("line_id") or txn.get("transaction_id") or "").strip()
         txn_ids.append(txn_id)
         line_candidates: dict[tuple[str, str], tuple[float, bool]] = {}
+        filename_paths = set()
         sellers = {}
         review_candidates: dict[str, tuple[bool, bool, int, int]] = {}
         amount_only: set[str] = set()
@@ -686,8 +755,12 @@ def match_transactions_to_receipts(
                 score = 0.66 + 0.18 * date_score
                 if evidence.merchant_variant and evidence.needs_confirmation:
                     score -= 0.02
-            if evidence.needs_confirmation:
-                confirmation[r_key] = (
+            if evidence.filename_reason:
+                filename_paths.add(r_key)
+                score = 0.70 if receipt.get("currency") else 0.66
+                confirmation[ti, r_key] = evidence.filename_reason
+            elif evidence.needs_confirmation:
+                confirmation[ti, r_key] = (
                     "Check the estimated year against the original." if receipt.get("date_month_day") else
                     "Confirm the date order suggested by the photo date." if receipt.get("date_basis") == "photo_order" else
                     "Check the currency inferred from printed locations." if receipt.get("currency_inferred") else
@@ -703,6 +776,9 @@ def match_transactions_to_receipts(
         if not review_paths[ti] and len(amount_only) == 1:
             review_paths[ti] = list(amount_only)
         if line_candidates:
+            # Keep the filename fallback out of competition with eligible document evidence.
+            printed = {key: value for key, value in line_candidates.items() if key[0] not in filename_paths}
+            line_candidates = printed or line_candidates
             # Ambiguous abbreviations for different sellers are not duplicate photos.
             best = max(line_candidates.values())
             if not best[1] and len({sellers[k] for k, v in line_candidates.items() if best[0] - v[0] < .05}) > 1:
@@ -762,7 +838,7 @@ def match_transactions_to_receipts(
                 "confidence_level": _confidence_level(conf),
                 **({"receipt_payment": payment} if payment else {}),
                 "reasoning": (
-                    confirmation[r_key] if r_key in confirmation else
+                    confirmation[ti, r_key] if (ti, r_key) in confirmation else
                     "Other card lines helped resolve competing receipts. Check the assignment before accepting." if joint else
                     "Matched a separately stated card payment by amount, date proximity, and merchant." if payment else
                     "Matched by amount, currency, date proximity, and merchant." if exact_merchant else

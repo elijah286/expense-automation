@@ -27,12 +27,14 @@ from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
 from matching.receipt_dates import (
-    agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, contextual_date_fields, date_from_literal,
+    agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, conflicting_purchase_labels,
+    contextual_date_fields, date_from_literal,
     has_explicit_locale, has_possible_printed_date, is_lodging_bill, lodging_bill_date,
     payment_stamp_day, printed_purchase_date, printed_seller_territory, read_printed_date,
     seller_header_rows, shows_cancellation, suggested_document_date,
 )
 from matching.receipt_details import purchase_facts
+from matching.receipt_filename import filename_fields
 from matching.structured_receipts import labeled_sellers, structured_receipt
 from matching.pipeline import seller_identity
 from matching.receipt_place import (
@@ -688,6 +690,8 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
         day = printed_purchase_date(text, allow_timestamp=path.suffix.lower() not in RECEIPT_DOCUMENT_EXTENSIONS)
         if day:
             update = with_recovered_purchase_date(update, day)
+        elif day == "" and filename_fields(receipt, path).get("filename_date") and conflicting_purchase_labels(text):
+            update = {**update, "date_conflict": True}
         elif bill := _lodging_date(path, text, printed_seller_territory(text)):
             update = with_recovered_purchase_date(update, bill[0])
             _suggest_date(update, *bill)
@@ -1057,6 +1061,11 @@ def _with_printed_facts(
         _record_original_total(result, totals)
     result.update(_settled_pdf_total(path, result, text))
     _equal_payment_hint(result, text)
+    hints = filename_fields(result, path)
+    if day == "" and hints.get("filename_date") and conflicting_purchase_labels(text):
+        result["date_conflict"] = True
+    else:
+        result.update(hints)
     return result
 
 

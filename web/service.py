@@ -63,6 +63,7 @@ from matching.pipeline import (
     should_recheck_split,
 )
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
+from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
 from matching.recommendations import rank_suggestions, review_payment
 from persistence.atomic_json import atomic_write_json
@@ -359,6 +360,8 @@ def _partial_date_label(scan: dict) -> str:
 
 
 def purchase_date_review_message(scan: dict) -> str:
+    if scan.get("date_basis") == "filename":
+        return "Date suggested by the filename. Check the original before accepting."
     if scan.get("date_basis") == "screenshot_year":
         return "The year was estimated from the screenshot filename. Confirm the date."
     if scan.get("date_basis") == "photo_year":
@@ -406,6 +409,8 @@ def _receipt_scan_outcome(parsed: dict[str, Any]) -> tuple[str, bool]:
     elif fields["total"] and dollar_unconfirmed:
         fields["total"] = f"${fields['total']}"
     details = [f"{label.capitalize()}: {value}" for label, value in fields.items() if value]
+    if not fields["purchase date"] and parsed.get("filename_date"):
+        details.append(f"Date suggested by filename: {parsed['filename_date']}")
     if not fields["purchase date"] and (capture_day := parsed.get("photo_taken_date")):
         details.append(f"Photo taken: {capture_day} (not purchase date)")
     if missing:
@@ -996,6 +1001,13 @@ class ExpenseService:
             path = Path(sf).expanduser()
             taken = photo_taken_date(path) if available else ""
             a = _saved_date_evidence(a, sf, taken)
+            # Display secondary clues without saving them as a verified date or seller.
+            hints = filename_fields(a, sf)
+            if hints.get("filename_date"):
+                a = {**a, "receipt_date": hints["filename_date"], "date_basis": "filename",
+                     "date_source": "transcription_unverified"}
+            if hints and missing_seller(a.get("vendor")):
+                a = {**a, "vendor": hints["filename_vendor"], "vendor_from_filename": True}
             used_by = usage_map.get(receipt_path_key(sf), []) if usage_map else []
             matched_lines = match_map.get(sf, [])
             total = a.get("total_amount")
@@ -3011,6 +3023,7 @@ class ExpenseService:
             for a in analyses:
                 if str(a.get("source_file", "")).strip() == source_file:
                     if "vendor" in updates:
+                        a["vendor_edited"] = True
                         a.pop("vendor_from_header", None)
                         a.pop("vendor_conflict", None)
                     if "vendor" in updates and updates["vendor"] != a.get("vendor"):
@@ -3018,6 +3031,8 @@ class ExpenseService:
                     if "receipt_date" in updates:
                         a.pop("date_from_enhanced_ocr", None)
                         a.pop("date_basis", None)
+                        a.pop("filename_date", None)
+                        a.pop("date_conflict", None)
                         a.pop("date_month_day", None)
                         day = str(updates["receipt_date"] or "").strip()
                         if day and not _valid_manual_day(day):
