@@ -6,7 +6,6 @@ Deployed on Railway.
 """
 
 import os
-import re
 import time
 from pathlib import Path
 from flask import Flask, render_template
@@ -16,7 +15,6 @@ import json
 app = Flask(__name__)
 
 _GITHUB_REPO = "elijah286/expense-automation"
-_TUTORIAL_ID = "_NBP7tqnZRw"
 _release_cache: dict[str, object] = {"version": None, "macos_url": None, "windows_url": None, "ts": 0}
 _CACHE_TTL = 300  # 5 minutes
 
@@ -84,11 +82,8 @@ def _read_version_file() -> str:
 @app.route("/")
 def index():
     info = _fetch_latest_release()
-    video_id = os.environ.get("YOUTUBE_TUTORIAL_ID", _TUTORIAL_ID).strip()
     return render_template(
         "index.html",
-        tutorial_id=video_id if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else None,
-        tutorial_duration="13:27" if video_id == _TUTORIAL_ID else None,
         app_version=_read_version(),
         macos_url=info.get("macos_url") or "",
         windows_url=info.get("windows_url") or "",

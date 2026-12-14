@@ -333,9 +333,8 @@ a:hover {
   font-size: 1.75rem;
 }
 
-#demo iframe {
+#demo video {
   display: block;
-  border: 0;
   width: 100%;
   aspect-ratio: 16 / 9;
   min-height: 200px;

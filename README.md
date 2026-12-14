@@ -9,6 +9,8 @@ Automates expense-report entry by driving a real browser against the legacy expe
 | **macOS** | [Expense Automator.dmg](https://github.com/elijah286/expense-automation/releases/latest/download/Expense.Automator.dmg) |
 | **Windows** | [ExpenseAutomator_Setup.exe](https://github.com/elijah286/expense-automation/releases/latest/download/ExpenseAutomator_Setup.exe) |
 
+Watch the Expense Automator walkthrough on the [download page](https://expense-automation-production-d3f7.up.railway.app/).
+
 ---
 
 ### How it works & what it does with your data
