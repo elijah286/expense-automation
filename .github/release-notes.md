@@ -1,7 +1,6 @@
-# v1.17.6
+# v1.17.7
 
-- Match receipts and get suggested descriptions for Cash and Mileage drafts.
-- Review mileage suggestions based on the printed trip date and distance, not the reimbursement amount.
-- Review verified pairs of equal card charges that share a receipt before approving either match.
-- Rescan stale receipt approvals while keeping valid approvals and explicit manual choices.
-- Verify each shared receipt attachment separately during Oracle submission.
+- See how many transactions Auto-Match will check before you start. Already matched and explicitly missing receipts are skipped.
+- Suggest missing Oracle expense types without rematching receipts.
+- Approve expenses marked Receipt Missing, individually or in bulk, without attaching a file.
+- Submit eligible expenses from All or Uncategorized without assigning them to a local report.
