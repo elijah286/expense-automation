@@ -1165,10 +1165,10 @@ class ReceiptMatchingTests(unittest.TestCase):
                 )
 
             self.responses.create.assert_called_once()
-            self.assertEqual(events.get_state()["progress_label"], "3/3 transactions checked")
+            self.assertEqual(events.get_state()["progress_label"], "4/4 selected · 3 checked · 1 marked missing")
             self.assertIn(
-                "Rescan complete: 3/3 transactions checked. 1 linked by rules; OpenAI scored 1 (0 linked); "
-                "1 had no qualifying receipt candidates. Kept 1 approved or marked receipt missing.",
+                "Rescan complete: 4 selected. Checked 3. Kept 1 marked missing. 1 linked by rules; OpenAI scored 1 (0 linked); "
+                "1 had no qualifying receipt candidates.",
                 messages,
             )
             self.assertEqual(load_receipt_line_matches(root)["no-candidate"]["decision"], "no_match")

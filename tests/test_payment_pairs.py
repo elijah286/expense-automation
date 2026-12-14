@@ -8,13 +8,14 @@ from PIL import Image
 
 from expense_lines_cache import (
     load_analyses_snapshot, load_approved_matches, save_analyses_snapshot,
-    save_approved_matches, save_expense_lines_cache,
+    save_approved_matches, save_expense_lines_cache, save_receipt_line_matches,
 )
 from local_receipts import _equal_payment_hint
 from matching.payments import receipt_reservations
 from matching.pipeline import approved_merchant_aliases
 from receipt_ai import ReceiptAIConfig
 from web.service import ExpenseService, ReceiptAlreadyLinked
+from web.activity_log import ActivityLog
 
 FOLIO = """Oak River Lodge
 Information Folio
@@ -256,3 +257,46 @@ Balance (EUR) 0.00"""
         self.assertTrue(rows["a"].approved)
         self.assertEqual(rows["a"].matched_receipt, str(other))
         self.assertNotEqual(rows["z"].matched_receipt, self.path)
+
+    def test_rescan_with_orphan_approval_and_unrelated_seller_suggestions(self):
+        other = self.root / "bakery.jpg"
+        other.touch()
+        alternate = dict(source_file=str(other), vendor="Lakeshore Bakery", total_amount=14.20,
+                         currency="", currency_symbol="$", receipt_date="2024-09-10")
+        saved = dict(self.doc, equal_payment_hint={"currency": "CAD", "amount": 120.5})
+        save_analyses_snapshot(self.root, [saved, alternate])
+        result = dict(decision="review", best_receipt=None, confidence=0, review_receipts=[str(other)],
+                      review_receipt_scores={str(other): 38})
+        prior = {
+            "a": {"best_receipt": None, "confidence": .34, "reason": "Approved from the displayed receipt suggestion."},
+            "z": {"decision": "review", "best_receipt": None, "review_receipts": [self.path],
+                  "suggestion_scores": {self.path: 77}, "suggestion_details": {
+                      "source_file": self.path, "suggested_expense_type": "Hotel", "rich_description": "Room and tax",
+                  }},
+        }
+        for selected in (["a", "z"], ["a"]):
+            with self.subTest(selected=selected):
+                save_receipt_line_matches(self.root, prior)
+                save_approved_matches(self.root, {"a": {"source_file": str(other), "approved": True}})
+                events = ActivityLog()
+                with (patch("web.activity_log.activity_log", events),
+                      patch.object(events, "set_progress", wraps=events.set_progress) as progress,
+                      patch("receipt_matching.match_one_expense_line_to_receipts", return_value=result) as scorer,
+                      patch("web.service.suggest_receipt_details", return_value={
+                          "suggested_expense_type": "Hotel", "rich_description": "Room and tax",
+                      })):
+                    summary = self.svc.rescan_lines_for_match(selected, ai=ReceiptAIConfig("", "", mode="local"))
+                self.assertCountEqual([c.kwargs["line"]["line_id"] for c in scorer.call_args_list], selected)
+                self.assertEqual(summary["deterministic_updated"], len(selected))
+                labels = [c.args[1] for c in progress.call_args_list if "transactions checked" in c.args[1]]
+                self.assertIn(f"0/{len(selected)} transactions checked", labels)
+                self.assertEqual(labels[-1], f"{len(selected)}/{len(selected)} transactions checked")
+                self.assertFalse(load_approved_matches(self.root))
+                for row in self.svc.get_transactions():
+                    self.assertEqual((row.matched_receipt, row.approved, row.match_status), (self.path, False, "low"))
+                    self.assertEqual(row.rich_description, "Room and tax")
+                # A real competing payment must continue to block shared links.
+                for change in (dict(total_amount=120.5), dict(total_amount=None), dict(card_charged_amount=120.5)):
+                    save_analyses_snapshot(self.root, [load_analyses_snapshot(self.root)[0], dict(alternate, **change)])
+                    self.assertFalse(any(t.matched_receipt for t in self.svc.get_transactions()))
+                save_analyses_snapshot(self.root, [saved, alternate])

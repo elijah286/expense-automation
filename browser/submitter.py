@@ -2619,23 +2619,20 @@ class ReportSubmitter(TransactionScraper):
                 row_amount = self._normalize_amount(str(row.get("receiptAmount", "")))
                 if entry.amount and row_amount and entry.amount != row_amount:
                     continue
-                count += max(1, int(row.get("attachmentCount") or 0))
+                # A second file on the first charge cannot confirm a second charge.
+                count += 1
             return count
 
-        def _target_row_is_attached(rows: list[dict], target_row: dict, entry: _ReceiptEntry) -> bool:
-            for row in rows:
-                if not row.get("hasExistingAttachment"):
-                    continue
-                if row.get("tableIndex") == target_row.get("tableIndex") and row.get("bodyRowIndex") == target_row.get("bodyRowIndex"):
-                    return True
-                row_merchant = _norm_text(row.get("merchant", ""))
-                if row_merchant != entry.merchant and not self._fuzzy_merchant_match(entry.merchant, row_merchant):
-                    continue
-                row_amount = self._normalize_amount(str(row.get("receiptAmount", "")))
-                if entry.amount and row_amount and entry.amount != row_amount:
-                    continue
+        def _attachment_confirmed(rows: list[dict], target: dict, entry: _ReceiptEntry, before: int) -> bool:
+            # Oracle can redraw or reorder the table. Count distinct attached
+            # rows, never a previously attached row with the same merchant and amount.
+            if _count_attached_matches(rows, entry) > before:
                 return True
-            return False
+            # When the first row loses its text on refresh, its attachment
+            # indicator can still verify the upload at the original position.
+            return before == 0 and any(
+                row.get("hasExistingAttachment") and _row_key(row) == _row_key(target) for row in rows
+            )
 
         attached = 0
 
@@ -2685,8 +2682,7 @@ class ReportSubmitter(TransactionScraper):
                     if self._complete_attachment_upload(staged):
                         self._wait_for_oracle_page_stable(settle_ms=600)
                         _, post_rows = _extract_step6_rows_with_frame(wait_timeout_s=2.0)
-                        post_attach_count = _count_attached_matches(post_rows, entry)
-                        if post_attach_count > pre_attach_count or _target_row_is_attached(post_rows, row, entry):
+                        if _attachment_confirmed(post_rows, row, entry, pre_attach_count):
                             attached += 1
                             entry.used = True
                             self.set_status(
@@ -2701,10 +2697,7 @@ class ReportSubmitter(TransactionScraper):
                     if self._on_recovery:
                         def verify_manual_attachment() -> None:
                             _, visible = _extract_step6_rows_with_frame(wait_timeout_s=2.0)
-                            if not (
-                                _count_attached_matches(visible, entry) > pre_attach_count
-                                or _target_row_is_attached(visible, row, entry)
-                            ):
+                            if not _attachment_confirmed(visible, row, entry, pre_attach_count):
                                 raise RuntimeError(
                                     "Finish attaching the receipt in Chromium and return to the expense row "
                                     "before retrying. The app will not upload a possible duplicate."

@@ -283,6 +283,14 @@ def save_receipt_line_matches(
     return path
 
 
+def approval_matches_receipt(match: dict, approval: dict) -> bool:
+    """An approval belongs to a particular file and payment, never just a line ID."""
+    source = approval.get("source_file")
+    return bool(source and approval.get("approved", True) is True
+                and source == match.get("best_receipt")
+                and (approval.get("receipt_payment") or "") == (match.get("receipt_payment") or ""))
+
+
 def load_receipt_line_matches(
     app_dir: Path, *, inactive_receipt: Callable[[str], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -310,7 +318,8 @@ def load_receipt_line_matches(
     from receipt_matching import normalize_best_receipt_path
 
     changed = False
-    for blk in out.values():
+    approvals = None
+    for lid, blk in out.items():
         if not isinstance(blk, dict):
             continue
         cur_best = str(blk.get("best_receipt") or "").strip()
@@ -322,10 +331,14 @@ def load_receipt_line_matches(
             conf_f = float(conf_raw) if conf_raw is not None and str(conf_raw).strip() != "" else 0.0
         except (TypeError, ValueError):
             conf_f = 0.0
-        # Hard safety: do not keep a linked document when confidence is no-match/low.
+        # Scores limit automatic links. A deliberate choice can have a low
+        # suggestion score. Preserve it only with its exact saved approval.
         if cur_best and conf_f < MIN_ACCEPTED_MATCH_CONFIDENCE:
-            blk["best_receipt"] = None
-            changed = True
+            if blk.get("user_selected") is True and approvals is None:
+                approvals = load_approved_matches(app_dir)
+            if not (blk.get("user_selected") is True and approval_matches_receipt(blk, (approvals or {}).get(lid, {}))):
+                blk["best_receipt"] = None
+                changed = True
         if not str(blk.get("reason") or "").strip() and not str(blk.get("best_receipt") or "").strip():
             blk["reason"] = "Receipt missing."
             changed = True

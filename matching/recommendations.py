@@ -61,6 +61,22 @@ def review_payment(line: dict, scan: dict, match: dict, *, alternatives: tuple[d
     return evidence.receipt_payment, ""
 
 
+def competing_payment(line: dict, other: dict) -> bool:
+    """A seller-only suggestion with an incompatible total cannot settle either side of a pair."""
+    unit = _txn_currency(line)
+    charge = parse_amount(line.get("amount"), unit)
+    total = parse_amount(other.get("total_amount"), unit)
+    if not charge or not total or any(other.get(field) for field in (
+        "card_payments", "explicit_card_charge", "card_charged_amount", "equal_payment_hint",
+        "card_charge_conflict", "total_amount_conflict", "currency_conflict", "incomplete_pages",
+        "tip_amount", "pre_tip_amount",
+    )):
+        return True
+    if (other.get("currency") and literal_currency(other["currency"]) != unit) or line.get("billed_amount"):
+        return True
+    return abs(total - charge) <= 0.50 or abs(total - 2 * charge) <= 0.50
+
+
 def verified_pair_proposals(
     lines: list[dict], scans: list[dict], matches: dict[str, dict], approved: dict[str, dict],
     reserved: dict[str, set[str]], owners: dict[str, str], options: list[str],
@@ -119,7 +135,7 @@ def verified_pair_proposals(
                     continue
                 break
             if (key in used or match.get("best_receipt") or match.get("decision") != "review"
-                    or match.get("review_receipts") != [path] or path not in (match.get("suggestion_scores") or {})):
+                    or (match.get("review_receipts") or [])[:1] != [path] or path not in (match.get("suggestion_scores") or {})):
                 break
             label = match.get("suggested_expense_type")
             if label in options and expense_family(label) not in ("", category):

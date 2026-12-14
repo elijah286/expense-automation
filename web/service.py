@@ -25,6 +25,7 @@ from typing import Any
 
 from expense_lines_cache import (
     KEPT_HISTORY_DOCUMENTS,
+    approval_matches_receipt,
     credit_transaction_key,
     delete_report_with_data,
     get_report_submission_status,
@@ -69,7 +70,7 @@ from matching.pipeline import (
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
-from matching.recommendations import rank_suggestions, review_payment, verified_pair_proposals
+from matching.recommendations import competing_payment, rank_suggestions, review_payment, verified_pair_proposals
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from local_qwen import LocalResourceError, local_resource_message
@@ -152,8 +153,7 @@ def _suggestion_details(match: dict, options: list[str]) -> dict[str, str]:
 
 
 def _approved_receipt_match(match: dict, approval: dict) -> dict:
-    source = approval.get("source_file")
-    if _receipt_missing_marked(match.get("reason")) or (source and source == match.get("best_receipt")):
+    if _receipt_missing_marked(match.get("reason")) or approval_matches_receipt(match, approval):
         return match
     return {}
 
@@ -502,7 +502,8 @@ def _receipt_analysis_with_taken_date(analysis: dict[str, Any], path: str) -> di
 def _protected_receipt_lines(
     matches: dict[str, dict[str, Any]], approved: dict[str, dict[str, Any]],
 ) -> set[str]:
-    return {lid for lid, match in approved.items() if _receipt_file_exists(match.get("source_file"))} | {
+    return {lid for lid, approval in approved.items()
+            if approval_matches_receipt(matches.get(lid, {}), approval) and _receipt_file_exists(approval.get("source_file"))} | {
         lid for lid, match in matches.items() if _receipt_missing_marked(match.get("reason"))
     }
 
@@ -770,7 +771,7 @@ class ExpenseService:
                     line, m.get("rich_description") if has_file else "",
                 ),
                 description_overridden=isinstance(line.get("description_override"), str),
-                approved=has_file and approved.get(lid, {}).get("source_file") == best,
+                approved=has_file and approval_matches_receipt(m, approved.get(lid, {})),
                 report_id=rid,
                 report_name=rname,
                 review_receipts=candidates,
@@ -845,18 +846,22 @@ class ExpenseService:
         return match_map
 
     def _active_receipt_links(
-        self, inactive: Callable[[str], bool] | None = None,
+        self, inactive: Callable[[str], bool] | None = None, *, checking: set[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         inactive = inactive or inactive_receipt_filter(self.app_dir)
         matches = load_receipt_line_matches(self.app_dir, inactive_receipt=inactive)
         _exclude_archived_matches(matches, inactive)
+        # Prior approvals still reserve their files for other transactions.
+        # When checking a row itself, protect only the link visible in Matching.
         approved = {
-            lid: match for lid, match in load_approved_matches(self.app_dir).items()
-            if not inactive(str(match.get("source_file") or ""))
+            lid: approval for lid, approval in load_approved_matches(self.app_dir).items()
+            if not inactive(str(approval.get("source_file") or ""))
+            and (not checking or lid not in checking or approval_matches_receipt(matches.get(lid, {}), approval))
         }
         # An unapproved pair must compete for its slots again on every read.
         for lid, match in matches.items():
-            if lid not in approved and match.get("auto_matched") and is_paired_payment(match):
+            if (match.get("auto_matched") and is_paired_payment(match)
+                    and not approval_matches_receipt(match, approved.get(lid, {}))):
                 match.pop("receipt_payment")
                 match.update(best_receipt=None, confidence=0.0)
         return matches, approved
@@ -907,7 +912,7 @@ class ExpenseService:
                 and (other := library.get(p)) and _receipt_file_exists(p)
                 and _pair_identity(line, other) not in rejected.get(lid, ())
             )
-            if scan.get("verified_pair") and not alternatives:
+            if scan.get("verified_pair") and not any(competing_payment(line, other) for other in alternatives):
                 pair_candidates[lid] = {**match, **details}
             payment, issue = review_payment(line, scan, match, alternatives=alternatives)
             if issue:
@@ -1075,7 +1080,7 @@ class ExpenseService:
             checked = bool(assessment_key and match.get("receipt_assessment") == assessment_key)
             if not _receipt_missing_marked(txn.match_reason):
                 if receipt and (receipt in receipts or Path(receipt).expanduser().is_file()):
-                    if approved.get(txn.line_id, {}).get("source_file") != receipt:
+                    if not txn.approved:
                         stats.needs_review += 1
                         continue
                 elif any(path in eligible for path in txn.review_receipts) or (
@@ -1225,10 +1230,11 @@ class ExpenseService:
                             "best_receipt": shown,
                             "confidence": score / 100 if type(score) is int and 0 <= score <= 100 else 0.0,
                             "reason": "Approved from the displayed receipt suggestion.",
+                            "user_selected": True,
                             **details,
                             **({"receipt_payment": payment} if payment else {}),
                         }
-                if not lid or not _receipt_file_exists(best) or approved.get(lid, {}).get("source_file") == best:
+                if not lid or not _receipt_file_exists(best) or approval_matches_receipt(match, approved.get(lid, {})):
                     continue
                 if line_ids is None or displayed_receipts is not None:
                     reserved = receipt_reservations(
@@ -1596,7 +1602,7 @@ class ExpenseService:
                 report.approved += 1
             elif _receipt_file_exists(best):
                 report.with_receipt += 1
-                confirmed = approved.get(lid, {}).get("source_file") == best
+                confirmed = approval_matches_receipt(match, approved.get(lid, {}))
                 report.approved += confirmed
                 if is_paired_payment(match) and not confirmed:
                     report.matched += 1
@@ -1986,7 +1992,8 @@ class ExpenseService:
         if not analyses:
             return {"error": "No receipts analyzed"}
 
-        existing_matches, approved = self._active_receipt_links(inactive)
+        scope = {line["line_id"] for line in lines}
+        existing_matches, approved = self._active_receipt_links(inactive, checking=scope)
         booked = _existing_split_matches(analyses, existing_matches)
         protected = _protected_receipt_lines(existing_matches, approved) | booked.keys()
         reservations = receipt_reservations(analyses, approved, booked)
@@ -2028,7 +2035,7 @@ class ExpenseService:
         with self._state_lock:
             # Matching can span several minutes. Recheck the evidence before publishing links.
             inactive = inactive_receipt_filter(self.app_dir)
-            previous, approved = self._active_receipt_links(inactive)
+            previous, approved = self._active_receipt_links(inactive, checking=target_ids)
             current = {r.get("source_file"): _scan_identity(r) for r in load_analyses_snapshot(self.app_dir)}
             original = {r.get("source_file"): _scan_identity(r) for r in analyses}
             rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
@@ -2065,6 +2072,16 @@ class ExpenseService:
             # Other reports can change while this job is running. Publish only
             # the requested lines against the latest saved links.
             saved = load_receipt_line_matches(self.app_dir)
+            # Retire mismatched approvals before writing a replacement. Even
+            # a new result pointing to the old file must start unapproved.
+            stored = load_approved_matches(self.app_dir)
+            stale_ids = {lid for lid in target_ids & stored.keys() & matches.keys()
+                         if lid not in protected and not inactive(str(stored[lid].get("source_file") or ""))
+                         and not approval_matches_receipt(saved.get(lid, {}), stored[lid])}
+            if stale_ids:
+                for lid in stale_ids:
+                    stored.pop(lid)
+                save_approved_matches(self.app_dir, stored)
             for lid in target_ids:
                 if lid in matches:
                     saved[lid] = matches[lid]
@@ -2244,7 +2261,8 @@ class ExpenseService:
         input_notice = _missing_receipt_result(len(missing_paths))
         if input_warnings:
             input_notice["notice"] = " ".join(input_warnings)
-        existing_matches, approved = self._active_receipt_links(inactive)
+        scope = {line["line_id"] for line in lines}
+        existing_matches, approved = self._active_receipt_links(inactive, checking=scope)
         for warning in input_warnings:
             if on_status:
                 on_status(f"REVIEW REQUIRED: {warning}")
@@ -2262,7 +2280,6 @@ class ExpenseService:
         ai = ai or self.get_receipt_ai_config()
         booked = _existing_split_matches(analyses, existing_matches)
         protected = _protected_receipt_lines(existing_matches, approved) | booked.keys()
-        scope = {line["line_id"] for line in lines}
         # Out-of-scope links still reserve their receipts, even before approval.
         booked.update({lid: m for lid, m in existing_matches.items() if lid not in scope})
         reservations = receipt_reservations(analyses, approved, booked)
@@ -2535,13 +2552,30 @@ class ExpenseService:
         input_notice = _missing_receipt_result(len(missing_paths))
         if notice := input_notice.get("notice"):
             log(f"REVIEW REQUIRED: {notice}")
-        matches, approved = self._active_receipt_links(inactive)
-        lid_set.difference_update(_protected_receipt_lines(matches, approved))
-        target_lines = [line for line in selected_lines if str(line.get("line_id", "")).strip() in lid_set]
+        lid_set = {str(line["line_id"]).strip() for line in selected_lines}
+        matches, approved = self._active_receipt_links(inactive, checking=lid_set)
+        kept = lid_set & _protected_receipt_lines(matches, approved)
+        lid_set -= kept
+        target_lines = [line for line in selected_lines if str(line["line_id"]).strip() in lid_set]
+        total_selected = len(selected_lines)
+        missing = sum(_receipt_missing_marked(matches[lid].get("reason")) for lid in kept)
+        kept_summary = ", ".join(filter(None, (
+            f"{len(kept) - missing} approved" if len(kept) > missing else "",
+            f"{missing} marked missing" if missing else "",
+        )))
+
+        def progress(checked: int) -> None:
+            done = checked + len(kept)
+            label = (f"{done}/{total_selected} selected · {checked} checked · {kept_summary}" if kept else
+                     f"{checked}/{total_selected} transactions checked")
+            activity_log.set_progress(done / total_selected, label)
+
+        progress(0)
         ai = ai or self.get_receipt_ai_config()
         if not target_lines:
             self._save_matches_with_details(selected_lines, analyses, matches, ai)
-            log(f"No transactions needed rescanning; kept {len(selected_lines)} approved or marked receipt missing.")
+            progress(0)
+            log(f"{total_selected} selected. Kept {kept_summary}. No rows needed rescanning.")
             return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
         if not analyses:
             if self._classify_without_receipts(selected_lines, matches, ai):
@@ -2551,7 +2585,8 @@ class ExpenseService:
 
         reservations = receipt_reservations(analyses, approved, matches)
         total_to_check = len(target_lines)
-        activity_log.emit("step", f"Rescanning {total_to_check} transaction(s)")
+        activity_log.emit("step", f"{total_selected} selected. Rescanning {total_to_check} transaction(s)."
+                          + (f" Keeping {kept_summary}." if kept else ""))
 
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
         with activity_log.processing(*lid_set):
@@ -2587,7 +2622,7 @@ class ExpenseService:
         local_rereads: dict[tuple[str, str], dict[str, Any]] = {}
         printed_headers: dict[str, str] = {}
         det_updated = len(deterministic_ids)
-        activity_log.set_progress(det_updated / total_to_check, f"{det_updated}/{total_to_check} transactions checked")
+        progress(det_updated)
         if ai.mode == "local" or ai.api_key:
             still_unmatched = [
                 l for l in target_lines
@@ -2646,8 +2681,7 @@ class ExpenseService:
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
-                    checked = det_updated + len(reviewed_ids)
-                    activity_log.set_progress(checked / total_to_check, f"{checked}/{total_to_check} transactions checked")
+                    progress(det_updated + len(reviewed_ids))
         else:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
@@ -2663,13 +2697,14 @@ class ExpenseService:
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
         paired = self._pending_pair_count(target_lines, analyses) if not cancelled else 0
         checked = det_updated + len(reviewed_ids)
-        if paired and not reviewed_ids and not failed:
+        if not cancelled and ai.mode == "openai" and not ai.api_key:
             checked = total_to_check
-        activity_log.set_progress(checked / total_to_check, f"{checked}/{total_to_check} transactions checked")
+        progress(checked)
         llm_updated = len(llm_ids)
         provider = "Qwen" if ai.mode == "local" else ai.label
         state = "complete" if checked == total_to_check else "incomplete"
-        report = f"Rescan {state}: {checked}/{total_to_check} transactions checked. "
+        report = (f"Rescan {state}: {total_selected} selected. Checked {checked}. Kept {kept_summary}. "
+                  if kept else f"Rescan {state}: {checked}/{total_selected} transactions checked. ")
         if paired:
             det_updated += paired
             noun = "payment" if paired == 1 else "payments"
@@ -2679,8 +2714,6 @@ class ExpenseService:
                 f"{det_updated} linked by rules; {provider} scored {model_scored} ({llm_updated} linked); "
                 f"{len(reviewed_ids) - model_scored} had no qualifying receipt candidates."
             )
-        if kept := len(selected_lines) - total_to_check:
-            report += f" Kept {kept} approved or marked receipt missing."
         if failed:
             report += f" {failed} could not be checked."
         if on_status:
@@ -2706,7 +2739,7 @@ class ExpenseService:
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
         analyses, _ = self._matching_receipt_inputs(inactive)
-        matches, approved = self._active_receipt_links(inactive)
+        matches, approved = self._active_receipt_links(inactive, checking={line["line_id"] for line in lines})
         aliases = approved_merchant_aliases(lines, analyses, approved, history=history)
         reservations = receipt_reservations(analyses, approved, matches)
         protected = _protected_receipt_lines(matches, approved)
