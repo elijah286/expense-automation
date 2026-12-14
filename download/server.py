@@ -6,15 +6,19 @@ Deployed on Railway.
 """
 
 import os
-import sqlite3
 import time
-from contextlib import closing
 from pathlib import Path
-from flask import Flask, render_template, request
+from flask import Flask, render_template
 import urllib.request
 import json
 
+if __package__:
+    from .impact import landing_impact, routes as impact_routes
+else:
+    from impact import landing_impact, routes as impact_routes
+
 app = Flask(__name__)
+app.register_blueprint(impact_routes)
 
 _GITHUB_REPO = "elijah286/expense-automation"
 _release_cache: dict[str, object] = {"version": None, "macos_url": None, "windows_url": None, "ts": 0}
@@ -89,6 +93,7 @@ def index():
         app_version=_read_version(),
         macos_url=info.get("macos_url") or "",
         windows_url=info.get("windows_url") or "",
+        impact=landing_impact(),
     )
 
 
@@ -106,53 +111,6 @@ def macos_setup():
 @app.route("/health")
 def health():
     return {"status": "ok"}
-
-
-@app.post("/api/impact/v1")
-def record_impact():
-    storage = os.environ.get("IMPACT_STORAGE_DIR", "").strip()
-    if not storage or os.environ.get("RAILWAY_PUBLIC_DOMAIN") or os.environ.get("RAILWAY_TCP_PROXY_DOMAIN"):
-        return "", 503
-    directory = Path(storage)
-    if not directory.is_absolute() or not directory.is_dir():
-        app.logger.error("The usage collector needs an existing absolute storage directory.")
-        return "", 503
-
-    if not request.is_json:
-        return "", 415
-    if request.content_length is None:
-        return "", 411
-    if request.content_length > 256:
-        return "", 413
-    event = request.get_json(silent=True)
-    if not isinstance(event, dict) or event.keys() != {"first_use", "estimated_minutes"}:
-        return "", 400
-    first_use, minutes = event["first_use"], event["estimated_minutes"]
-    if type(first_use) is not bool or type(minutes) is not int or not 0 <= minutes <= 10_000:
-        return "", 400
-
-    try:
-        with closing(sqlite3.connect(directory / "impact.sqlite3", timeout=1.0)) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS impact_totals (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    installations INTEGER NOT NULL,
-                    reports_started INTEGER NOT NULL,
-                    estimated_minutes INTEGER NOT NULL
-                )
-            """)
-            db.execute("""
-                INSERT INTO impact_totals (id, installations, reports_started, estimated_minutes)
-                VALUES (1, ?, 1, ?)
-                ON CONFLICT (id) DO UPDATE SET
-                    installations = installations + excluded.installations,
-                    reports_started = reports_started + excluded.reports_started,
-                    estimated_minutes = estimated_minutes + excluded.estimated_minutes
-            """, (int(first_use), minutes))
-    except sqlite3.Error as exc:
-        app.logger.error("Could not persist usage totals (%s).", type(exc).__name__)
-        return "", 503
-    return "", 204, {"Cache-Control": "no-store"}
 
 
 if __name__ == "__main__":

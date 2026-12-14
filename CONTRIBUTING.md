@@ -49,27 +49,60 @@ When bumping `VERSION`, update [the upgrade notes](.github/release-notes.md) in 
 
 From the repository root, run `python3 .github/scripts/validate_release_notes.py` to check the format and print the exact release body.
 
-## Usage collector
+## Usage collector and landing-page totals
 
-The website has no public stats display or read API. To test the write endpoint
-with a temporary database, install [the download service dependencies](download/requirements.txt)
-and run `python -m unittest discover -s download/tests`.
+To test the collector and landing page using temporary storage, install
+[the download service dependencies](download/requirements.txt) and run
+`python -m unittest discover -s download/tests`.
 
-Collection is disabled unless explicitly configured. Run the collector behind
-HTTPS ingress verified not to retain source IPs, request bodies, or per-request
-metadata. Do not point the desktop app at the public Railway website, including
-any custom domain on that service: [Railway's edge logs source IPs](https://docs.railway.com/observability/railql/data-sources).
-The collector rejects writes when Railway public networking is configured.
-Keep application access logs, request tracing, and log forwarding off for the
-collector. Ordinary network hops can still see source IPs in transit.
+The existing landing site needs just one additional service: a trusted HTTPS
+collector with persistent disk storage for its SQLite file. No database
+server, GitHub token, or website migration is needed.
 
-Set `IMPACT_STORAGE_DIR` to an existing, absolute directory on persistent
-storage for the collector. For a private Railway deployment, use a mounted
-volume and a separately verified no-logging ingress. The collector updates one
-row in `impact.sqlite3` (`impact_totals`: installations, reports started,
-estimated minutes). Read it privately for future display; the unauthenticated
-counts are estimates and should not be treated as an audited user count.
+### Run the collector on one host
 
-Only after verifying the ingress, set `EXPENSE_AUTOMATOR_IMPACT_URL` in the
-desktop app's environment or [.env file](.env.example) to the approved HTTPS
-URL ending in `/api/impact/v1`. Users must still opt in from Settings.
+1. Use a host you control with Docker Compose and persistent storage. Point a
+   dedicated DNS hostname directly at it and allow inbound TCP ports 80 and
+   443 for Caddy's automatic TLS. The public Railway website, including its
+   custom domains, must never receive desktop usage requests:
+   [Railway's edge logs source IPs](https://docs.railway.com/observability/railql/data-sources).
+2. Create `/etc/expense-impact.env` outside the checkout with mode `0600`.
+   Set `IMPACT_COLLECTOR_HOST` to the hostname (no scheme or path),
+   `IMPACT_SUMMARY_TOKEN` to a new value from `openssl rand -hex 32`, and
+   `IMPACT_PRIVATE_INGRESS_VERIFIED=0`. From the repository root, run:
+
+   ```sh
+   docker compose --env-file /etc/expense-impact.env -f download/collector/compose.yml up -d --build
+   ```
+
+3. Verify that HTTPS reaches the proxy (a GET to `/` returns 404) and that the
+   host and any intermediaries do not retain source IPs, request bodies, or
+   per-request metadata. The [Compose setup](download/collector/compose.yml)
+   publishes only Caddy's ports, discards proxy logs, strips client headers
+   and queries, and mounts a named SQLite volume. Leave access logs, flow logs,
+   request tracing, and log forwarding off; network hops can still see IPs in
+   transit. Only after verifying this, set `IMPACT_PRIVATE_INGRESS_VERIFIED=1`
+   and rerun the same Compose command. Keep the volumes when updating.
+
+### Connect the site and the desktop app
+
+1. Deploy the site update to the existing public web service. Set the same
+   `IMPACT_SUMMARY_TOKEN` there and set `IMPACT_SUMMARY_URL` to
+   `https://<collector-host>/internal/impact/v1/summary`. This authenticated
+   request runs server-to-server; neither the token nor the URL goes to the
+   visitor's browser.
+2. Pilot on v1.17.4 or newer. Set `EXPENSE_AUTOMATOR_IMPACT_URL` to
+   `https://<collector-host>/api/impact/v1` in the desktop app's environment
+   or `.env` (`~/.expense-automator/.env` for installed apps), then restart.
+   Users still must opt in under **Settings > Usage reporting** before they
+   start a report.
+
+The collector stores cumulative counts and a publication snapshot in
+`impact.sqlite3`, with no per-installation or per-report records. The website
+shows no numbers until at least 10 installations have reported. It publishes
+another snapshot only after at least 10 more reports start, rounds installation
+counts down to tens and time down to whole hours, and caches the result for at
+most five minutes. These figures are estimates from opt-in installations,
+not an audited user count, and anonymous writes are unauthenticated. If the
+summary is unavailable or unconfigured, the downloads still work and the
+impact section stays hidden.

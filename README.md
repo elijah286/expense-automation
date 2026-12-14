@@ -30,7 +30,9 @@ whether this is the first report shared from this installation. It does not send
 account, device, report, or transaction identifiers, receipts, amounts, or Oracle
 details. The collector stores only running totals, not individual requests.
 The public Railway website is not used for these requests because its edge logs
-source IPs.
+source IPs. The website can display rounded totals once at least ten opted-in
+installations have reported, then updates them in batches. It does not publish
+individual reports or count unique people.
 
 Click **Expense Automator** in the top-left corner of the app to open About for privacy and scan-cost details, feedback and contribution links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. Its **Download Expense Automator** link opens the [download site](https://expense-automation-production-d3f7.up.railway.app/), which has its own About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
 

@@ -1,0 +1,40 @@
+{
+	admin off
+	persist_config off
+	log {
+		output discard
+	}
+}
+
+https://{$IMPACT_COLLECTOR_HOST} {
+	@report {
+		method POST
+		path /api/impact/v1
+	}
+	handle @report {
+		request_body {
+			max_size 256
+		}
+		reverse_proxy collector:8080 {
+			rewrite /api/impact/v1?
+			header_up -*
+			header_up Content-Type {http.request.header.Content-Type}
+		}
+	}
+
+	@summary {
+		method GET
+		path /internal/impact/v1/summary
+	}
+	handle @summary {
+		reverse_proxy collector:8080 {
+			rewrite /internal/impact/v1/summary?
+			header_up -*
+			header_up Authorization {http.request.header.Authorization}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

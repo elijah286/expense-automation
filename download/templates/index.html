@@ -99,6 +99,7 @@
 
 <nav class="page-nav" aria-label="On this page">
   <div class="container">
+    {% if impact %}<a href="#impact">Community impact</a>{% endif %}
     <a href="#workflow">How it works</a>
     <a href="#privacy">Privacy &amp; data</a>
     <a href="#requirements">Requirements &amp; setup</a>
@@ -108,6 +109,21 @@
 </nav>
 
 <main class="landing">
+  {% if impact %}
+  <section class="page-section section-tint" id="impact" aria-labelledby="impact-title">
+    <div class="container">
+      <header class="section-heading">
+        <h2 id="impact-title">Community impact</h2>
+        <p>These totals come from installations that opted in. They count installations, not people. Time saved is estimated when a report starts, not measured after submission.</p>
+      </header>
+      <dl class="summary-stats two-up">
+        <div><dt>Reporting installations</dt><dd>{{ "{:,}".format(impact.installations) }}+</dd></div>
+        <div><dt>Estimated hours saved</dt><dd>{% if impact.estimated_hours %}{{ "{:,}".format(impact.estimated_hours) }}+{% else %}Less than 1{% endif %}</dd></div>
+      </dl>
+      <p class="section-note">Rounded down and updated in batches. No individual report or installation records are published.</p>
+    </div>
+  </section>
+  {% endif %}
   <section class="page-section" id="workflow" aria-labelledby="workflow-title">
     <div class="container">
       <header class="section-heading">
@@ -201,7 +217,7 @@
         <h2 id="requirements-title">Make room for the local model</h2>
         <p>These are the minimums for running Expense Automator, its browser, and Local Qwen together. Leave extra space for receipts and future updates.</p>
       </header>
-      <dl class="requirements-summary three-up">
+      <dl class="summary-stats three-up">
         <div><dt>RAM minimum</dt><dd>16 GB</dd></div>
         <div><dt>Free disk space minimum</dt><dd>5 GB</dd></div>
         <div><dt>Initial model download</dt><dd>About 1.6 GB</dd></div>
@@ -258,7 +274,7 @@
         </details>
         <details>
           <summary>Does the app send usage statistics?</summary>
-          <p>The download site does not collect usage statistics about expense reports. In app versions that support optional usage reporting, it is off by default. If a separate private collector is configured and you opt in, it receives only an estimated time saved and whether this is the installation's first reported use. It stores running totals, not receipts, transaction details, or report identifiers.</p>
+          <p>Optional usage reporting is off by default. If a separate private collector is configured and you opt in, it receives only an estimated time saved and whether this is the installation's first reported use. It stores running totals, not receipts, transaction details, or report identifiers. This site displays only rounded aggregate totals when enough installations have reported.</p>
         </details>
         <details>
           <summary>Is this an official Oracle or employer tool?</summary>

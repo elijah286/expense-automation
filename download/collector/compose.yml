@@ -1,0 +1,37 @@
+name: expense-impact
+
+services:
+  collector:
+    build:
+      context: ../..
+    command: ["gunicorn", "download.server:app", "--bind", "0.0.0.0:8080"]
+    environment:
+      IMPACT_STORAGE_DIR: /var/lib/expense-impact
+      IMPACT_PRIVATE_INGRESS_VERIFIED: "${IMPACT_PRIVATE_INGRESS_VERIFIED:-0}"
+      IMPACT_SUMMARY_TOKEN: "${IMPACT_SUMMARY_TOKEN:?Set the collector summary token}"
+    volumes:
+      - impact_data:/var/lib/expense-impact
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=2).close()"]
+    restart: unless-stopped
+
+  https:
+    image: caddy:2.11.9-alpine
+    depends_on:
+      collector:
+        condition: service_healthy
+    environment:
+      IMPACT_COLLECTOR_HOST: "${IMPACT_COLLECTOR_HOST:?Set the HTTPS collector hostname}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    logging:
+      driver: "none"
+    restart: unless-stopped
+
+volumes:
+  impact_data:
+  caddy_data:

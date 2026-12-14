@@ -529,23 +529,23 @@ footer a:focus-visible {
   font-size: 0.9rem;
 }
 
-.requirements-summary {
+.summary-stats {
   margin-bottom: 1rem;
 }
 
-.requirements-summary > div {
+.summary-stats > div {
   padding: 1rem 1.25rem;
   border-radius: 14px;
   background: #eeebfc;
 }
 
-.requirements-summary dt {
+.summary-stats dt {
   font-size: 0.875rem;
   font-weight: 600;
   color: #4f4b65;
 }
 
-.requirements-summary dd {
+.summary-stats dd {
   font-size: clamp(1.45rem, 3vw, 1.85rem);
   font-weight: 800;
   color: #302166;
