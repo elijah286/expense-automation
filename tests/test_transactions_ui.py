@@ -96,6 +96,27 @@ def submission_fixture():
     svc.run_submission = lambda *args, **kwargs: {"submitted": False}
     return group.id
 
+@module.app.post("/test/unassigned-submission")
+def unassigned_submission_fixture():
+    from browser.submitter import ReportSubmitter
+    from persistence.atomic_json import atomic_write_json
+
+    svc = module.svc
+    atomic_write_json(svc._settings_path(), {
+        "legacy_url": "https://oracle.example.test", "approver": "Manager",
+        "portal_expense_types": ["Meals"],
+    })
+    for lid in ("0", "3"):
+        svc.update_transaction_details(lid, expense_type="Meals")
+        svc.mark_receipt_missing(lid)
+    svc.get_settings = lambda: {"oracle_login_saved": True}
+
+    def submit(self, url, payload, **kwargs):
+        self.set_status("Oracle received: " + ", ".join(line.merchant_name for line in payload.lines))
+        return {"submitted": False}
+
+    ReportSubmitter.submit = submit
+
 @module.app.get("/test/approved")
 def confirmed():
     from expense_lines_cache import load_approved_matches
@@ -365,9 +386,39 @@ class TransactionsBrowserTests(unittest.TestCase):
             expect(page.get_by_role("option", name="Uncategorized (4 items)", exact=True)).to_be_visible()
 
             page.goto("/submit")
+            expect(page.get_by_text("6 lines", exact=True)).to_be_visible()
+            header.get_by_role("combobox").click()
+            page.get_by_role("option", name="Uncategorized (4 items)", exact=True).click()
+            expect(page.get_by_text("4 lines", exact=True)).to_be_visible()
+            expect(page.get_by_role("cell", name="Bravo Trip", exact=True)).to_have_count(0)
+            header.get_by_role("combobox").click()
+            page.get_by_role("option", name="All (no filter)", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/submit$"))
+            expect(page.get_by_text("6 lines", exact=True)).to_be_visible()
+            header.get_by_role("combobox").click()
+            page.get_by_role("option", name="Q4 (2 items)", exact=True).click()
+            expect(page.get_by_text("2 lines", exact=True)).to_be_visible()
             page.get_by_role("button", name="Columns for Items needing attention").click()
             page.get_by_role("checkbox", name="Issue", exact=True).uncheck()
             expect(page.get_by_role("cell", name="No receipt matched")).to_have_count(0)
             page.keyboard.press("Escape")
             page.get_by_role("cell", name="Bravo Trip", exact=True).click()
             expect(page).to_have_url(re.compile(r"/matching\?.*line=1"))
+
+    def test_submit_without_saved_reports(self):
+        with self._transactions_page() as page:
+            self.assertTrue(page.request.post("/test/unassigned-submission").ok)
+            page.goto("/submit")
+            submit = page.get_by_role("button", name="Submit 2 Ready", exact=True)
+            expect(submit).to_be_enabled()
+
+            header = page.locator(".report-header-bar")
+            header.get_by_role("combobox").click()
+            page.get_by_role("option", name="Uncategorized (6 items)", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/submit\?report=__uncategorized__$"))
+            submit.click()
+            dialog = page.get_by_role("dialog", name="Turn VPN on")
+            dialog.get_by_role("button", name="VPN is on", exact=True).click()
+            expect(page.locator("#terminal-content").get_by_text(
+                "Oracle received: Delta Trip, Alpha Cafe", exact=True,
+            )).to_have_count(1)

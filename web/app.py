@@ -73,6 +73,7 @@ if sys.platform == "darwin" or not _prefs.get("keychain_consented"):
 from web.service import (
     ESTIMATED_MINUTES_PER_ASSISTED_LINE,
     ESTIMATED_MINUTES_PER_ASSISTED_REPORT,
+    UNCATEGORIZED_REPORT_ID,
     DashboardImpact,
     DashboardStats,
     ExpenseReportGroup,
@@ -2921,7 +2922,7 @@ def _report_header_options(
     groups: list[ExpenseReportGroup], rows: list[TransactionRow],
 ) -> dict[str, str]:
     counts = Counter(row.report_id for row in rows)
-    options = {"": "All (no filter)", "__uncategorized__": f"Uncategorized ({counts['']} items)"}
+    options = {"": "All (no filter)", UNCATEGORIZED_REPORT_ID: f"Uncategorized ({counts['']} items)"}
     for g in sorted(groups, key=lambda g: g.name):
         options[g.id] = f"{g.name} ({counts[g.id]} items)"
     return options
@@ -3818,11 +3819,8 @@ def _dashboard_next_step(
         title, detail = "Finish expense details", "Suggest the remaining Oracle expense types without rematching receipts."
         primary = ("Suggest Expense Types", "auto_fix_high", "")
         ai_action = ("Suggest Expense Types", suggest_details)
-    elif stats.needs_report:
-        title, detail = "Group your card transactions", "Assign the remaining card charges to an expense report."
-        primary = ("Assign to a report", "folder_open", "/transactions?report=__uncategorized__")
     else:
-        title, detail = "Ready for Oracle", "Open Submit to prepare or review your expense reports."
+        title, detail = "Ready for Oracle", "Open Submit to prepare your transactions in Oracle. Local reports are optional."
         primary = ("Open Submit", "send", "/submit")
 
     with ui.element("section").classes("dashboard-hero").props('aria-label="Next up"'):
@@ -3872,7 +3870,6 @@ def _dashboard_progress(stats: DashboardStats) -> None:
                 (stats.needs_review, "to review"),
                 (stats.not_assessed, "not yet assessed"),
                 (stats.needs_expense_type, "without an expense type"),
-                (stats.needs_report, "unassigned"),
             ) if count
         )
         ui.label(progress or "All card transactions are ready.").classes("dashboard-muted text-sm")
@@ -8117,13 +8114,6 @@ def _submit_mini_stat(label: str, current: int, total: int, color: str):
         )
 
 
-def _matching_missing_url(report_id: str, line_id: str = "") -> str:
-    url = f"/matching?report={report_id}&filter=missing" if report_id else "/matching?filter=missing"
-    if line_id:
-        url += f"&line={line_id}"
-    return url
-
-
 @ui.page("/history")
 def page_history(request: Request):
     page_frame("History")
@@ -8156,44 +8146,37 @@ def page_mileage(request: Request):
 def page_submit(request: Request):
     svc.purge_expired()
 
-    selected_report_id: str = ""
-    try:
-        selected_report_id = (request.query_params.get("report") or "").strip()
-    except Exception:
-        pass
-
-    groups = svc.get_expense_report_groups()
-    if not selected_report_id or not any(g.id == selected_report_id for g in groups):
-        selected_report_id = groups[0].id if groups else ""
+    selected_report_id = (request.query_params.get("report") or "").strip()
+    named_report = selected_report_id not in ("", UNCATEGORIZED_REPORT_ID)
+    report = None
+    if named_report:
+        report = next((g for g in svc.get_expense_report_groups() if g.id == selected_report_id), None)
+    report_name = report.name if report else (
+        "Uncategorized" if selected_report_id == UNCATEGORIZED_REPORT_ID else "All Transactions"
+    )
 
     page_frame("Submit", selected_report_id)
 
     with ui.element("div").classes("page-container").style("max-width:860px"):
 
         ui.html('<div class="section-title">Submit</div>')
-        ui.html('<div class="section-subtitle">Select a report to submit via Oracle automation</div>')
+        ui.label("Prepare transactions in Oracle. You do not need to create a local report.").classes("section-subtitle")
 
-        if not groups:
-            _empty_state(
-                "send",
-                "No reports created",
-                "Go to Transactions to create expense reports and assign transactions.",
-            )
+        if named_report and report is None:
+            _empty_state("send", "Report not found", "This local report may have been deleted or marked as submitted.")
+            ui.link("Show All Transactions", "/submit").classes("block text-center mt-4")
             return
 
-        # Find the selected report and show its details
-        g = None
-        for grp in groups:
-            if grp.id == selected_report_id:
-                g = grp
-                break
-        if not g:
+        r = svc.get_report_readiness(selected_report_id)
+        created = report.created_at[:10] if report else ""
+        pending_sub = svc.get_pending_submission(selected_report_id)
+        if report is None and not r.total_lines and not pending_sub:
+            if selected_report_id == UNCATEGORIZED_REPORT_ID:
+                _empty_state("send", "No uncategorized transactions", "Choose All (no filter) to see assigned transactions.")
+            else:
+                _empty_state("send", "No card transactions to submit", "Open Transactions to import card charges from Oracle.")
             return
-
-        r = svc.get_report_readiness(g.id)
-        created = g.created_at[:10] if len(g.created_at) >= 10 else g.created_at
-        pending_sub = svc.get_pending_submission(g.id)
-        report_manual_drafts(manual_expenses, g.id)
+        report_manual_drafts(svc, selected_report_id)
 
         # ---- Incomplete submission banner ----
         if pending_sub:
@@ -8210,10 +8193,10 @@ def page_submit(request: Request):
                             "Previous submission did not complete"
                         ).classes("text-sm font-semibold text-amber-900")
                         ui.label(
-                            "The browser may still be open. Click Submit "
-                            "to resume the automation from where it stopped. "
-                            "If the browser window was closed, the automation "
-                            "will restart from the beginning."
+                            "Click Resume Submission to continue. If the browser window was closed, "
+                            "the automation will restart from the beginning."
+                            if r.total_lines else
+                            "This selection no longer contains any transactions. Discard the incomplete submission."
                         ).classes("text-xs text-amber-700")
 
         with ui.card().classes("w-full mb-5").style(
@@ -8234,7 +8217,7 @@ def page_submit(request: Request):
                         ui.icon("error_outline").classes("text-2xl text-amber-500")
 
                     with ui.column().classes("gap-0"):
-                        ui.label(g.name).classes("font-semibold text-slate-800 text-base")
+                        ui.label(report_name).classes("font-semibold text-slate-800 text-base")
                         with ui.row().classes("items-center gap-3"):
                             ui.label(f"{r.total_lines} line{'s' if r.total_lines != 1 else ''}").classes(
                                 "text-xs text-slate-500"
@@ -8343,10 +8326,13 @@ def page_submit(request: Request):
                         with ui.element("tbody"):
                             for item in r.attention_items:
                                 _curr = item.currency if item.currency and item.currency != "USD" else ""
-                                review_url = (
-                                    f"/matching?report={g.id}&line={item.line_id}"
-                                    if item.line_id in r.missing_justification_line_ids or item.line_id in r.pending_payment_line_ids
-                                    else _matching_missing_url(g.id, item.line_id)
+                                needs_review = (
+                                    item.line_id in r.missing_justification_line_ids
+                                    or item.line_id in r.pending_payment_line_ids
+                                )
+                                review_url = _activity_target(
+                                    "/matching", selected_report_id, line=item.line_id,
+                                    filter="" if needs_review else "missing",
                                 )
                                 row = ui.element("tr").style("cursor:pointer")
                                 row.on("click", lambda _, url=review_url: ui.navigate.to(url))
@@ -8365,33 +8351,35 @@ def page_submit(request: Request):
 
             # ---- Action buttons ----
             with ui.row().classes("items-center gap-2 mt-4"):
-                if pending_sub and r.total_lines > 0:
-                    ui.button(
-                        "Resume Submission",
-                        icon="replay",
-                        on_click=lambda _, gid=g.id, gname=g.name: _do_submit(gid, gname),
-                    ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
+                if pending_sub:
+                    if r.total_lines > 0:
+                        ui.button(
+                            "Resume Submission",
+                            icon="replay",
+                            on_click=lambda: _do_submit(selected_report_id, report_name),
+                        ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
 
-                    def _do_discard_submission(report_id=g.id):
-                        svc.discard_pending_submission(report_id)
-                        ui.navigate.to(f"/submit?report={report_id}")
+                    def _do_discard_submission():
+                        svc.discard_pending_submission(selected_report_id)
+                        ui.navigate.to(_activity_target("/submit", selected_report_id))
 
                     ui.button(
                         "Discard & Start Fresh",
                         icon="delete_outline",
-                        on_click=lambda _: _do_discard_submission(),
+                        on_click=_do_discard_submission,
                     ).props("color=negative flat no-caps size=sm").classes("text-xs")
                 elif r.submittable and r.total_lines > 0:
                     ui.button(
                         "Submit Report" if r.ready else f"Submit {r.submittable_lines} Ready",
                         icon="send",
-                        on_click=lambda _, gid=g.id, gname=g.name: _do_submit(gid, gname),
+                        on_click=lambda: _do_submit(selected_report_id, report_name),
                     ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
                 if r.needs_fix and not pending_sub:
-                    def _mark_all_receipt_missing(report_id=g.id, lids=r.no_receipt_line_ids):
-                        still_missing = svc.get_report_readiness(report_id).no_receipt_line_ids
+                    def _mark_all_receipt_missing():
+                        lids = r.no_receipt_line_ids
+                        still_missing = svc.get_report_readiness(selected_report_id).no_receipt_line_ids
                         if lids != still_missing:
-                            ui.navigate.to(f"/submit?report={report_id}")
+                            ui.navigate.to(_activity_target("/submit", selected_report_id))
                             return
                         for lid in lids:
                             svc.mark_receipt_missing(lid)
@@ -8399,17 +8387,17 @@ def page_submit(request: Request):
                             f"Marked {len(lids)} item{'s' if len(lids) != 1 else ''} as receipt missing",
                             type="positive",
                         )
-                        ui.navigate.to(f"/submit?report={report_id}")
+                        ui.navigate.to(_activity_target("/submit", selected_report_id))
 
                     if r.no_receipt_line_ids:
                         ui.button(
                             f"Mark {len(r.no_receipt_line_ids)} without receipts as missing",
                             icon="do_not_disturb",
-                            on_click=lambda _, mark=_mark_all_receipt_missing: mark(),
+                            on_click=_mark_all_receipt_missing,
                         ).props("no-caps outline size=sm color=amber").classes("action-btn")
                     review_url = (
-                        f"/matching?report={g.id}&line={r.pending_payment_line_ids[0]}"
-                        if r.pending_payment_line_ids else _matching_missing_url(g.id)
+                        _activity_target("/matching", selected_report_id, line=r.pending_payment_line_ids[0])
+                        if r.pending_payment_line_ids else _activity_target("/matching", selected_report_id, filter="missing")
                     )
                     ui.button(
                         "Fix Matches",
@@ -8419,20 +8407,26 @@ def page_submit(request: Request):
                 elif r.missing_justification and not pending_sub:
                     ui.button(
                         "Review Matching", icon="build",
-                        on_click=lambda _, gid=g.id, lid=r.missing_justification_line_ids[0]: ui.navigate.to(
-                            f"/matching?report={gid}&line={lid}"
-                        ),
+                        on_click=lambda: ui.navigate.to(_activity_target(
+                            "/matching", selected_report_id, line=r.missing_justification_line_ids[0],
+                        )),
                     ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
 
-                ui.button(
-                    "Mark Report as Submitted",
-                    icon="check_circle_outline",
-                    on_click=lambda _, gid=g.id, gname=g.name, n=r.total_lines: _open_mark_submitted_dialog(gid, gname, n),
-                ).props("color=negative no-caps flat size=sm")
-                ui.label(
-                    "Transactions and attached documents will be removed from this view "
-                    "and permanently deleted after 5 days."
-                ).classes("text-xs text-slate-400").style("max-width:340px")
+                if report:
+                    ui.button(
+                        "Mark Report as Submitted",
+                        icon="check_circle_outline",
+                        on_click=lambda: _open_mark_submitted_dialog(selected_report_id, report_name, r.total_lines),
+                    ).props("color=negative no-caps flat size=sm")
+                    ui.label(
+                        "Transactions and attached documents will be removed from this view "
+                        "and permanently deleted after 5 days."
+                    ).classes("text-xs text-slate-400").style("max-width:340px")
+                else:
+                    ui.label(
+                        "Prepare one Oracle draft without changing local report assignments. "
+                        "Review and submit it in Oracle."
+                    ).classes("text-xs text-slate-500")
 
         async def _do_submit(
             report_id: str, report_name: str, *, manual_acknowledged: bool = False,
@@ -8440,7 +8434,7 @@ def page_submit(request: Request):
         ):
             if not manual_acknowledged:
                 try:
-                    has_manual = any(row.report_id == report_id for row in manual_expenses.list())
+                    has_manual = bool(svc.list_submission_manual_drafts(report_id))
                 except (ValueError, OSError) as exc:
                     ui.notify(f"Manual drafts could not be checked: {exc}", type="negative")
                     has_manual = True
@@ -8448,7 +8442,7 @@ def page_submit(request: Request):
                     with ui.dialog() as dlg, ui.card().style("max-width:500px"):
                         ui.label("Include cash or mileage?").classes("text-lg font-semibold")
                         ui.label(
-                            "Optional: add this report's assigned drafts at Oracle Step 4. "
+                            "Optional: add cash or mileage drafts from this selection at Oracle Step 4. "
                             "Unchecked types are not added. Oracle calculates mileage reimbursement. "
                             "Failed optional entries are removed where cleanup can be verified; "
                             "credit-card processing continues. Always review the open Oracle report."
@@ -8495,7 +8489,7 @@ def page_submit(request: Request):
             if skipped_n:
                 detail_bits.append(f"{skipped_n} left out")
             ui.notify(
-                f"Report '{report_name}' prepared — {ready_n}/{total_n} ready "
+                f"{report_name}: {ready_n}/{total_n} transactions ready "
                 f"({', '.join(detail_bits)}). "
                 "Launching browser automation\u2026",
                 type="positive",
@@ -8509,7 +8503,7 @@ def page_submit(request: Request):
             report_id: str, report_name: str, *, include_cash: bool = False,
             include_mileage: bool = False,
         ):
-            activity_log.emit("step", f"Submitting report: {report_name}")
+            activity_log.emit("step", f"Preparing Oracle report: {report_name}")
             ui.notify(
                 "Browser automation triggered. The Chromium browser will open and "
                 "navigate through the Oracle wizard. Check Activity for progress.",
@@ -8539,7 +8533,7 @@ def page_submit(request: Request):
             _run_background(
                 "Report Submission",
                 _do_submission,
-                f"Report '{report_name}' prepared in Oracle. Review and submit it there.",
+                "Report prepared in Oracle. Review and submit it there.",
                 on_done=_submission_done,
                 oracle=True,
                 target=_activity_target("/submit", report_id),

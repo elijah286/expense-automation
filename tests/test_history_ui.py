@@ -115,6 +115,8 @@ class HistoryBrowserTests(unittest.TestCase):
                             "No submissions yet. Mark a report as submitted to save it here.", exact=True,
                         )).to_be_visible()
                         page.goto(base + "/submit")
+                        page.locator(".report-header-bar").get_by_role("combobox").click()
+                        page.get_by_role("option", name="Conference (3 items)", exact=True).click()
                         page.get_by_role("button", name="Mark Report as Submitted", exact=True).click()
                         dialog = page.get_by_role("dialog")
                         expect(dialog.get_by_text(

@@ -9,7 +9,7 @@ from portal_expense_types import get_expense_type_options
 from web.manual_expenses import (
     ExpenseKind, ManualExpense, ManualExpenseStore, MILEAGE_RATE_SOURCE, mileage_estimate,
 )
-from web.service import ExpenseService
+from web.service import UNCATEGORIZED_REPORT_ID, ExpenseService
 
 
 def manual_expense_screen(
@@ -202,11 +202,11 @@ def manual_expense_screen(
 
 
 def report_manual_drafts(
-    store: ManualExpenseStore, report_id: str,
+    svc: ExpenseService, report_id: str,
 ) -> list[ManualExpense] | None:
     """Render a pending-only summary without changing credit-card readiness."""
     try:
-        entries = [row for row in store.list() if row.report_id == report_id]
+        entries = svc.list_submission_manual_drafts(report_id)
     except (ValueError, OSError) as exc:
         ui.label(f"Manual drafts unavailable: {exc}").classes("text-red-600 mb-4")
         return None
@@ -226,6 +226,7 @@ def report_manual_drafts(
                     f"{entry.currency} {entry.amount}"
                 ).classes("text-sm")
             with ui.row():
-                ui.link("Review cash", f"/cash?report={report_id}")
-                ui.link("Review mileage", f"/mileage?report={report_id}")
+                query = f"?report={report_id}" if report_id and report_id != UNCATEGORIZED_REPORT_ID else ""
+                ui.link("Review cash", f"/cash{query}")
+                ui.link("Review mileage", f"/mileage{query}")
     return entries

@@ -13,7 +13,8 @@ from playwright.sync_api import sync_playwright
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
 from expense_lines_cache import (
-    load_receipt_line_matches, save_approved_matches, save_expense_lines_cache, save_receipt_line_matches,
+    load_expense_lines_cache, load_receipt_line_matches,
+    save_approved_matches, save_expense_lines_cache, save_receipt_line_matches,
 )
 from web.manual_expenses import ManualExpenseStore
 from web.service import ExpenseService
@@ -486,6 +487,70 @@ class SubmissionServiceTests(unittest.TestCase):
         [line] = self.submitter.submit.call_args.args[1].lines
         self.assertTrue(line.receipt_missing)
         self.assertIsNone(line.receipt_path)
+
+    def test_all_and_uncategorized_submit_only_ready_lines_without_reassigning(self):
+        lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [
+            *lines,
+            {"line_id": "unassigned", "merchant_name": "Inn", "expense_type_override": "Hotel"},
+            {"line_id": "not-ready", "merchant_name": "Parking", "expense_type_override": "Hotel"},
+        ])
+        receipt = self.root / "inn.png"
+        receipt.touch()
+        save_receipt_line_matches(self.root, {
+            **load_receipt_line_matches(self.root),
+            "unassigned": {"best_receipt": str(receipt), "confidence": 0.99},
+        })
+        save_approved_matches(self.root, {"not-ready": {"source_file": str(receipt), "approved": True}})
+        unassigned_cash = self.store.save(
+            kind="cash", transaction_date=CASH.date, description="Airport parking",
+            merchant=CASH.merchant, expense_type=CASH.expense_type, amount=CASH.amount,
+        )
+
+        for scope, total, card_ids, cash_ids in (
+            ("__uncategorized__", 2, ["unassigned"], [unassigned_cash.id]),
+            ("", 3, ["p0:r1", "unassigned"], [self.cash.id, unassigned_cash.id]),
+        ):
+            with self.subTest(scope=scope):
+                readiness = self.service.get_report_readiness(scope)
+                self.assertEqual((readiness.total_lines, readiness.submittable_lines), (total, len(card_ids)))
+                self.assertEqual(readiness.needs_fix_line_ids, ["not-ready"])
+                prepared = self.service.prepare_report_for_submission(scope)
+                self.assertEqual((prepared["ready_total"], prepared["skipped_missing_receipt"]), (len(card_ids), 1))
+                self.service.run_submission(scope)
+                self.assertEqual(self.submitter.submit.call_args.args[1].manual_lines, [])
+                self.service.run_submission(scope, include_cash=True)
+                payload = self.submitter.submit.call_args.args[1]
+                self.assertEqual([line.line_id for line in payload.lines], card_ids)
+                self.assertCountEqual([row.id for row in payload.manual_lines], cash_ids)
+                self.assertEqual(payload.lines[-1].receipt_path, str(receipt))
+
+        self.assertEqual(self.service.get_expense_report_groups(), [replace(self.group, line_ids=["p0:r1"])])
+
+    def test_resuming_all_reuses_the_oracle_draft_only_for_the_same_lines(self):
+        self.submitter.submit.side_effect = RuntimeError("Oracle paused")
+        with self.assertRaisesRegex(RuntimeError, "Oracle paused"):
+            self.service.run_submission("")
+        draft_name = self.submitter.submit.call_args.args[1].report_name
+        self.assertIsNone(self.service.get_pending_submission("__uncategorized__"))
+
+        lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [
+            *lines, {"line_id": "new", "merchant_name": "Inn", "expense_type_override": "Hotel"},
+        ])
+        self.service.mark_receipt_missing("new")
+        self.submitter.submit.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(RuntimeError, "Discard & Start Fresh"):
+            self.service.run_submission("")
+        self.submitter.submit.assert_not_called()
+
+        save_expense_lines_cache(self.root, lines)
+        self.submitter.submit.return_value = {"submitted": False}
+        self.service.run_submission("")
+        self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
+        self.assertEqual(self.submitter.submit.call_args.kwargs["resume_cdp_url"], self.submitter._cdp_http_url)
+        self.service.run_submission("")
+        self.assertNotEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
 
     def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"

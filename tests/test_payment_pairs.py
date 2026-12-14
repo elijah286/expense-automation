@@ -86,20 +86,22 @@ class PaymentPairs(unittest.TestCase):
         self.assertFalse(report.no_receipt_line_ids)
         self.assertIn("Approve", report.attention_items[0].issue)
         self.assertIn("error", self.svc.prepare_report_for_submission(self.report))
+        self.assertIn("error", self.svc.prepare_report_for_submission(""))
         self.assertFalse(load_approved_matches(self.root))
         shown = dict.fromkeys(("z", "a"), self.path)
         self.assertEqual(self.svc.approve_matches(list(shown), displayed_receipts=shown), 2)
         self.assertTrue(self.svc.get_report_readiness(self.report).ready)
-        self.assertEqual(self.svc.prepare_report_for_submission(self.report)["ready_total"], 2)
-        with patch("browser.submitter.ReportSubmitter") as factory:
-            submitter = factory.return_value
-            submitter._cdp_http_url = "http://127.0.0.1:12345"
-            submitter.scraped_expense_type_options = []
-            submitter.submit.return_value = {"submitted": False}
-            self.svc.run_submission(self.report)
-            payload = submitter.submit.call_args.args[1].lines
-        self.assertCountEqual([row.line_id for row in payload], ["a", "z"])
-        self.assertTrue(all(row.amount == "120.50 CAD" and row.receipt_path == self.path for row in payload))
+        for scope in (self.report, ""):
+            with self.subTest(scope=scope), patch("browser.submitter.ReportSubmitter") as factory:
+                self.assertEqual(self.svc.prepare_report_for_submission(scope)["ready_total"], 2)
+                submitter = factory.return_value
+                submitter._cdp_http_url = "http://127.0.0.1:12345"
+                submitter.scraped_expense_type_options = []
+                submitter.submit.return_value = {"submitted": False}
+                self.svc.run_submission(scope)
+                payload = submitter.submit.call_args.args[1].lines
+                self.assertCountEqual([row.line_id for row in payload], ["a", "z"])
+                self.assertTrue(all(row.amount == "120.50 CAD" and row.receipt_path == self.path for row in payload))
         approvals = load_approved_matches(self.root)
         self.assertEqual(len({a["receipt_payment"] for a in approvals.values()}), 2)
         scans = load_analyses_snapshot(self.root)

@@ -86,6 +86,7 @@ from web.usage_reporting import report_submission_start
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
 ESTIMATED_MINUTES_PER_ASSISTED_REPORT = 20
+UNCATEGORIZED_REPORT_ID = "__uncategorized__"
 
 
 class ReceiptAlreadyLinked(ValueError):
@@ -187,7 +188,6 @@ class DashboardStats:
     not_assessed: int = 0
     needs_receipt: int = 0
     needs_review: int = 0
-    needs_report: int = 0
     ready: int = 0
     auto_match_line_ids: list[str] = field(default_factory=list)
     expense_details_line_ids: list[str] = field(default_factory=list)
@@ -1180,8 +1180,6 @@ class ExpenseService:
 
             if not txn.expense_type:
                 stats.expense_details_line_ids.append(txn.line_id)
-            elif not txn.report_id:
-                stats.needs_report += 1
             else:
                 stats.ready += 1
         return stats
@@ -1695,19 +1693,43 @@ class ExpenseService:
                 mapping[str(lid)] = rid
         return mapping
 
+    def _submission_scope(self, report_id: str, lines: list[dict[str, Any]]) -> tuple[str, set[str]] | None:
+        if report_id not in ("", UNCATEGORIZED_REPORT_ID):
+            group = load_expense_report_groups(self.app_dir).get(report_id)
+            if not group:
+                return None
+            name = str(group.get("name", "")).strip() or "Expense Report"
+            return name, {str(lid).strip() for lid in group.get("line_ids", []) if str(lid).strip()}
+
+        ids = {lid for line in lines if (lid := str(line.get("line_id") or "").strip())}
+        if report_id == UNCATEGORIZED_REPORT_ID:
+            ids.difference_update(lid.strip() for lid in self.get_grouped_line_ids())
+        return "Expense Report", ids
+
+    def list_submission_manual_drafts(self, report_id: str) -> list[ManualExpense]:
+        if report_id == UNCATEGORIZED_REPORT_ID:
+            ids = {""}
+        elif report_id:
+            ids = {report_id}
+        else:
+            ids = {"", *load_expense_report_groups(self.app_dir)}
+        return [row for row in self.manual_expenses.list() if row.report_id in ids]
+
     def get_report_readiness(self, report_id: str) -> ReportReadiness:
         """Preview the same card lines that submission will prepare, without approving them."""
         return self._report_plan(report_id)[0]
 
     def _report_plan(self, report_id: str) -> tuple[ReportReadiness, dict[str, dict]]:
-        group = load_expense_report_groups(self.app_dir).get(report_id)
-        if not group:
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        scope = self._submission_scope(report_id, lines)
+        if scope is None:
             return ReportReadiness(), {}
-        ids = {str(x).strip() for x in group.get("line_ids", []) if str(x).strip()}
-        report = ReportReadiness(total_lines=len(ids), submission_status=get_report_submission_status(self.app_dir, report_id))
+        _, ids = scope
+        report = ReportReadiness(total_lines=len(ids))
+        if report_id not in ("", UNCATEGORIZED_REPORT_ID):
+            report.submission_status = get_report_submission_status(self.app_dir, report_id)
         if not ids:
             return report, {}
-        lines, _ = load_expense_lines_cache(self.app_dir)
         by_id = {str(line.get("line_id") or "").strip(): line for line in lines}
         options = self.get_portal_expense_types()
         memory = load_vendor_expense_types_flat(self.app_dir)
@@ -1934,7 +1956,7 @@ class ExpenseService:
     def prepare_report_for_submission(self, report_id: str) -> dict[str, Any]:
         """Persist the reviewed receipt, payment and type together before building the Oracle payload."""
         with self._state_lock:
-            if report_id not in load_expense_report_groups(self.app_dir):
+            if report_id not in ("", UNCATEGORIZED_REPORT_ID) and report_id not in load_expense_report_groups(self.app_dir):
                 return {"error": "Report not found"}
             report, staged = self._report_plan(report_id)
             if not report.total_lines:
@@ -3652,7 +3674,7 @@ class ExpenseService:
         include_cash: bool = False,
         include_mileage: bool = False,
     ) -> dict[str, Any]:
-        """Launch Chromium, navigate the Oracle wizard, and submit the report.
+        """Prepare the selected transactions in Oracle for the user to submit.
 
         If a previous submission attempt for the same report left a browser
         window open, this method will attempt to reconnect and resume the
@@ -3674,20 +3696,17 @@ class ExpenseService:
                 "Oracle approver not configured. Set the approver display name in Settings."
             )
 
-        groups = load_expense_report_groups(self.app_dir)
-        group = groups.get(report_id)
-        if not group:
+        lines_cache, _ = load_expense_lines_cache(self.app_dir)
+        scope = self._submission_scope(report_id, lines_cache)
+        if scope is None:
             raise RuntimeError("Report not found.")
 
-        report_name = str(group.get("name", "")).strip() or "Expense Report"
-        line_ids = {str(x).strip() for x in group.get("line_ids", []) if str(x).strip()}
+        report_name, line_ids = scope
         if not line_ids:
             raise RuntimeError("Report has no transactions to submit.")
 
-        lines_cache, _ = load_expense_lines_cache(self.app_dir)
         lines_by_id = {
-            str(l.get("line_id", "")).strip(): l
-            for l in lines_cache if isinstance(l, dict)
+            str(line.get("line_id") or "").strip(): line for line in lines_cache
         }
         matches, approved = self._active_receipt_links(include_manual=False)
         options = _clean_expense_type_options(raw.get("portal_expense_types"))
@@ -3739,42 +3758,60 @@ class ExpenseService:
         if not submission_lines:
             raise RuntimeError("Report has no transactions ready to submit.")
 
-        payload = SubmissionPayload(
-            report_name=report_name,
-            approver=approver,
-            lines=submission_lines,
-        )
+        manual_lines: list[ManualSubmissionLine] = []
         manual_warnings: list[str] = []
         if include_cash or include_mileage:
             try:
-                entries = self.manual_expenses.list()
+                entries = self.list_submission_manual_drafts(report_id)
             except (ValueError, OSError) as exc:
                 warning = f"Optional cash/mileage drafts could not be loaded and were omitted: {exc}"
                 manual_warnings.append(warning)
                 if on_status:
                     on_status(warning)
             else:
-                payload.manual_lines = [
+                manual_lines = [
                     ManualSubmissionLine(
                         id=row.id, kind=row.kind, date=row.date,
                         description=row.description, amount=row.amount, currency=row.currency,
                         merchant=row.merchant, expense_type=row.expense_type, miles=row.miles,
                         exchange_rate=row.exchange_rate,
                     )
-                    for row in entries if row.report_id == report_id
-                    and ((include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage"))
+                    for row in entries
+                    if (include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage")
                 ]
 
         pending = self.get_pending_submission(report_id)
         resume_cdp_url = pending.get("cdp_url") if pending else None
+        named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
+        state: dict[str, Any] = {"report_id": report_id}
+        if not named_report:
+            line_selection = {
+                "card_line_ids": [line.line_id for line in submission_lines],
+                "manual_line_ids": sorted(line.id for line in manual_lines),
+            }
+            if pending:
+                previous_name = pending.get("report_name")
+                if not isinstance(previous_name, str) or not previous_name or pending.get("line_selection") != line_selection:
+                    raise RuntimeError(
+                        "The previous Oracle draft or its selected items could not be verified. "
+                        "Use Discard & Start Fresh to prepare a new Oracle draft."
+                    )
+                report_name = previous_name
+            else:
+                # Oracle reopens drafts by purpose; don't reuse an unrelated draft.
+                report_name = f"Expense Report {date.today().isoformat()}-{_uuid.uuid4().hex[:12]}"
+            state.update(report_name=report_name, line_selection=line_selection)
 
+        payload = SubmissionPayload(
+            report_name=report_name, approver=approver, lines=submission_lines, manual_lines=manual_lines,
+        )
         submitter = ReportSubmitter(
             on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
             on_recovery=on_recovery, get_approver=self._get_oracle_approver,
         )
         if pending is None and self.shares_anonymous_usage():
             report_submission_start(
-                self.app_dir, report_id,
+                self.app_dir, report_id if named_report else report_name,
                 estimated_minutes=_estimate_impact_minutes(len(assisted_receipts), int(bool(assisted_receipts))),
             )
         try:
@@ -3786,16 +3823,17 @@ class ExpenseService:
             result.setdefault("manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}})
             result["manual_expenses"]["warnings"].extend(manual_warnings)
             self._save_submission_state({
-                "report_id": report_id,
+                **state,
                 "cdp_url": submitter._cdp_http_url,
                 "completed": True,
                 "result": result,
             })
-            try:
-                self._record_report_autofill(report_id, assisted_receipts, set(result.get("card_expense_details", {})))
-            except OSError as exc:
-                from web.activity_log import activity_log
-                activity_log.emit("warning", f"Could not record the local time estimate for this report: {exc}")
+            if named_report:
+                try:
+                    self._record_report_autofill(report_id, assisted_receipts, set(result.get("card_expense_details", {})))
+                except OSError as exc:
+                    from web.activity_log import activity_log
+                    activity_log.emit("warning", f"Could not record the local time estimate for this report: {exc}")
             return result
         except OracleOperationCancelled:
             self.discard_pending_submission(report_id)
@@ -3804,7 +3842,7 @@ class ExpenseService:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
             if cdp_url:
                 self._save_submission_state({
-                    "report_id": report_id,
+                    **state,
                     "cdp_url": cdp_url,
                     "completed": False,
                     "error": str(exc),

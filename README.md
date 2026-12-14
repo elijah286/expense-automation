@@ -121,7 +121,8 @@ If an older OpenAI scan lacks the needed detail, rescan that receipt in
 
 ## Submission history
 
-After submitting a report in Oracle, choose **Mark as Submitted** in the app.
+After submitting a named local report in Oracle, select it on **Submit** and
+choose **Mark Report as Submitted**.
 This saves a permanent, read-only snapshot in **History**, including the report's
 expenses, classifications, matching data, automation results, and independent
 copies of attached receipts. Cash and mileage entries confirmed by automation
@@ -363,7 +364,8 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
    If a total is marked only with `$`, the local scan keeps that symbol. A printed seller address or country can confirm a single local currency that uses `$`, such as USD, CAD, or AUD. A stated currency code takes precedence. If the symbol cannot be resolved, **Documents** shows the amount with `$` but leaves its currency unconfirmed for matching.
    Local matching can break an otherwise equal tie using a printed seller city plus region or country when Oracle includes those merchant fields. It can also corroborate explicitly supplied Oracle merchant coordinates with a photo taken near the merchant on the printed purchase day. Location never replaces merchant, date, or charge evidence. GPS is read only for local ties and is not saved to receipt scans or passed to a model. Review location-assisted matches before accepting them.
    If Auto-Match reports an overlap with **History**, check Oracle before matching or submitting those charges again. The notice compares merchant, date, currency and amount; it does not reuse archived receipts or mark charges submitted.
-4. **Create & submit the report** — Submit uses the receipts, types and descriptions shown in Matching. Previously scanned suggestions with a medium or high score, exact charge, compatible currency and purchase date within three days count as matches when the payment is available and uncontested. You can change the receipt in Matching before submitting. The attention list distinguishes conflicting amounts and shared payments from missing receipts. A partial submission includes only the ready lines.
+4. **Prepare the report in Oracle** — choose **All (no filter)** for all card transactions, **Uncategorized** for unassigned ones, or a named report to limit the selection. You don't need a local report. The app prepares one Oracle draft without changing local assignments; review and submit it in Oracle.
+   Submit uses the receipts, types and descriptions shown in Matching. Previously scanned suggestions with a medium or high score, exact charge, compatible currency and purchase date within three days count as matches when the payment is available and uncontested. You can change the receipt in Matching before submitting. The attention list distinguishes conflicting amounts and shared payments from missing receipts. A partial submission includes only the ready lines.
    In Oracle's Business Expenses step, the app verifies the original transaction on each page before entering its expense type and justification. If the description is blank, the expense type supplies the justification.
 
 **Scrape Transactions** opens a temporary wizard with the purpose **Scrape**.
@@ -530,9 +532,11 @@ inaccurate, its indicator clears; click a column heading to sort again.
   available, the linked receipt. Review and save a suggestion to update the
   draft's business purpose; matching never replaces it automatically. Draft
   receipt links are local and are not uploaded by the Oracle cash/mileage workflow.
-- The Submit screen lets you independently opt into **cash** and **mileage** for
-  the report. Both default to off; **Submit credit-card items only** preserves the
-  existing workflow without reading or entering manual drafts.
+- The Submit screen lets you independently opt into **cash** and **mileage** drafts
+  in the selected scope alongside ready card transactions. **Uncategorized** includes
+  only unassigned drafts; **All (no filter)** includes those and drafts assigned to
+  active reports. Both expense kinds default to off; **Submit credit-card items only**
+  does not add manual drafts.
   Selected drafts are added to Step 4's Receipt-Based Expenses / Mileage Expenses
   tables, saved, and read back for verification. Cash uses an exact Oracle expense
   type and receipt currency; merchant/payee is saved in Details' Merchant Name

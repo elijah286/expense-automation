@@ -95,6 +95,11 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         errors = []
                         page.on("pageerror", lambda exc: errors.append(str(exc)))
                         page.goto(base + "/submit")
+                        header = page.locator(".report-header-bar")
+                        header.get_by_role("combobox").click()
+                        page.get_by_role("option", name="Travel (0 items)", exact=True).click()
+                        expect(page.get_by_text("Travel", exact=True)).to_be_visible()
+                        named_submit_url = page.url
                         banner = page.get_by_role("region", name="Background activity")
                         terminal = page.locator("#terminal-content")
                         credit_only = terminal.get_by_text("Submission options: cash=False, mileage=False", exact=True)
@@ -167,7 +172,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                             "Suggested description: Client visit (10 miles)", exact=True,
                         )).to_be_visible()
 
-                        page.goto(base + "/submit")
+                        page.goto(named_submit_url)
                         expect(page.get_by_text("1 manual draft(s) - optional Oracle entry", exact=True)).to_be_visible()
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         expect(dialog.get_by_text("Include cash or mileage?", exact=True)).to_be_visible()
@@ -180,7 +185,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         expect(credit_only).to_have_count(2)
 
                         for cash, mileage in ((True, False), (False, True), (True, True)):
-                            page.goto(base + "/submit")
+                            page.goto(named_submit_url)
                             page.get_by_role("button", name="Submit Report", exact=True).click()
                             for name, enabled in (("Include cash expenses", cash), ("Include mileage expenses", mileage)):
                                 checkbox = dialog.get_by_role("checkbox", name=name, exact=True)

@@ -72,8 +72,8 @@ class DashboardTests(unittest.TestCase):
 
         stats = self.service.get_dashboard_stats()
         self.assertEqual((stats.total_transactions, stats.total_receipts), (7, 1))
-        self.assertEqual((stats.ready, stats.needs_review, stats.needs_receipt), (2, 2, 1))
-        self.assertEqual((stats.needs_expense_type, stats.needs_report, stats.not_assessed), (1, 1, 0))
+        self.assertEqual((stats.ready, stats.needs_review, stats.needs_receipt), (3, 2, 1))
+        self.assertEqual((stats.needs_expense_type, stats.not_assessed), (1, 0))
 
     def test_suggest_expense_types_does_not_retry_receipt_matching(self):
         atomic_write_json(self.service._settings_path(), {"portal_expense_types": ["Hotel"]})
