@@ -21,7 +21,16 @@ This app does **exactly what you would do by hand** — it opens a real browser 
 
 - **Passwords are stored in your system keychain** (macOS Keychain / Windows Credential Manager) — the same secure vault your OS uses for Wi-Fi passwords and website logins. They are **never** written to plain-text files, logs, or sent anywhere other than the Oracle login page itself.
 - **The app keeps its own data on your machine.** Expense Automator has no central service that collects or stores your organization's private data. It connects to your organization's Oracle portal to work with expense reports. Oracle import and on-device receipt processing do not send data to a cloud AI. In OpenAI mode, scans send full images and PDFs, or a PDF made from readable HTML receipt text. Matching and categorization send extracted receipt and transaction fields and, for categorization, Oracle's available expense types. The app also checks GitHub for software updates.
-- **The code is open-source** — you (or anyone you trust) can read every line to verify there is no data collection, telemetry, or hidden network calls.
+- **The code is open-source** — you (or anyone you trust) can audit what leaves your device.
+
+**Optional usage reporting** is off by default. If a private collector is configured,
+**Settings > Usage reporting** lets you opt in. Just before starting a new Oracle
+report, the app sends only the estimated minutes that report could save and
+whether this is the first report shared from this installation. It does not send
+account, device, report, or transaction identifiers, receipts, amounts, or Oracle
+details. The collector stores only running totals, not individual requests.
+The public Railway website is not used for these requests because its edge logs
+source IPs.
 
 Click **Expense Automator** in the top-left corner of the app to open About for privacy and scan-cost details, feedback and contribution links, and access to **Software Update**. On macOS, **Expense Automator > About Expense Automator** opens the same dialog. Its **Download Expense Automator** link opens the [download site](https://expense-automation-production-d3f7.up.railway.app/), which has its own About dialog. This independent project is not officially supported or maintained by your organization and is provided as is, without warranty. Use it at your own risk and follow your organization's policies.
 
@@ -51,8 +60,12 @@ one assisted transaction. A transaction counts once when you mark its report
 as submitted, if the app matched the receipt and confirmed that it filled the
 expense details in Oracle. Uploads and manually matched lines do not earn
 credit, and resubmitting a report does not count it twice. The estimate uses
-recorded automation and local History, not measured time. It does not send
-usage or savings metrics anywhere.
+recorded automation and local History, not measured time. The optional shared
+estimate is separate: it uses the same rates for eligible lines about to be
+filled and is counted at report start, not after a successful submission. It
+counts reporting installations (local app data directories), not unique people.
+To avoid sending identifiers, the app does not retry a report's usage update;
+an offline or unconfirmed request can be missed without interrupting submission.
 
 ## Expense types and descriptions
 

@@ -38,3 +38,28 @@ In the app, open **About > Want to contribute code?** and choose **Copy IDE prom
 
 2. Follow the [Quick Start](README.md#quick-start--get-the-app-running-in-5-minutes) to install dependencies and run the app from source. Make a focused change, then run the relevant tests with fictional data. For example, `python -m unittest discover -s tests -p test_receipt_ai.py` runs the receipt AI unit tests without a live API key.
 3. Review the diff, commit your change, and push the branch to your fork (`git push -u origin fix/describe-your-change`). Open a pull request from that branch into `elijah286/expense-automation:main`. Describe what changed, why it helps, and how you tested it. Link a related issue or discussion if there is one.
+
+## Usage collector
+
+The website has no public stats display or read API. To test the write endpoint
+with a temporary database, install [the download service dependencies](download/requirements.txt)
+and run `python -m unittest discover -s download/tests`.
+
+Collection is disabled unless explicitly configured. Run the collector behind
+HTTPS ingress verified not to retain source IPs, request bodies, or per-request
+metadata. Do not point the desktop app at the public Railway website, including
+any custom domain on that service: [Railway's edge logs source IPs](https://docs.railway.com/observability/railql/data-sources).
+The collector rejects writes when Railway public networking is configured.
+Keep application access logs, request tracing, and log forwarding off for the
+collector. Ordinary network hops can still see source IPs in transit.
+
+Set `IMPACT_STORAGE_DIR` to an existing, absolute directory on persistent
+storage for the collector. For a private Railway deployment, use a mounted
+volume and a separately verified no-logging ingress. The collector updates one
+row in `impact.sqlite3` (`impact_totals`: installations, reports started,
+estimated minutes). Read it privately for future display; the unauthenticated
+counts are estimates and should not be treated as an audited user count.
+
+Only after verifying the ingress, set `EXPENSE_AUTOMATOR_IMPACT_URL` in the
+desktop app's environment or [.env file](.env.example) to the approved HTTPS
+URL ending in `/api/impact/v1`. Users must still opt in from Settings.

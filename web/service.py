@@ -72,6 +72,7 @@ from receipt_ai import (
     DEFAULT_OPENAI_MODEL, DEFAULT_RECEIPT_MODE, ReceiptAIConfig, ReceiptAIPreferences, ReceiptMode,
     english_translation, receipt_scan_conflicts,
 )
+from web.usage_reporting import report_submission_start
 
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
@@ -80,6 +81,10 @@ ESTIMATED_MINUTES_PER_ASSISTED_REPORT = 20
 
 class ReceiptAlreadyLinked(ValueError):
     """A manual choice would reuse a receipt with no verified separate payment."""
+
+
+def _estimate_impact_minutes(lines: int, reports: int) -> int:
+    return lines * ESTIMATED_MINUTES_PER_ASSISTED_LINE + reports * ESTIMATED_MINUTES_PER_ASSISTED_REPORT
 
 
 def _clean_expense_type_options(options: object) -> list[str]:
@@ -169,15 +174,11 @@ class DashboardImpact:
 
     @property
     def minutes_this_month(self) -> int:
-        return self._estimate_minutes(self.lines_this_month, self.reports_this_month)
+        return _estimate_impact_minutes(self.lines_this_month, self.reports_this_month)
 
     @property
     def minutes_all_time(self) -> int:
-        return self._estimate_minutes(self.lines_all_time, self.reports_all_time)
-
-    @staticmethod
-    def _estimate_minutes(lines: int, reports: int) -> int:
-        return lines * ESTIMATED_MINUTES_PER_ASSISTED_LINE + reports * ESTIMATED_MINUTES_PER_ASSISTED_REPORT
+        return _estimate_impact_minutes(self.lines_all_time, self.reports_all_time)
 
 
 @dataclass
@@ -3464,6 +3465,11 @@ class ExpenseService:
             on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
             on_recovery=on_recovery, get_approver=self._get_oracle_approver,
         )
+        if pending is None and self.shares_anonymous_usage():
+            report_submission_start(
+                self.app_dir, report_id,
+                estimated_minutes=_estimate_impact_minutes(len(assisted_receipts), int(bool(assisted_receipts))),
+            )
         try:
             result = submitter.submit(
                 portal_url,
@@ -3535,6 +3541,9 @@ class ExpenseService:
 
     def _settings_path(self) -> Path:
         return self.app_dir / "settings.json"
+
+    def shares_anonymous_usage(self) -> bool:
+        return self._load_settings_raw().get("share_anonymous_usage") is True
 
     def _get_oracle_approver(self) -> str:
         return str(self._load_settings_raw().get("approver") or "").strip()
@@ -3624,6 +3633,7 @@ class ExpenseService:
         receipt_ai_ask_every_time: bool | None = None,
         generate_rich_descriptions: bool | None = None,
         portal_expense_types: list[str] | None = None,
+        share_anonymous_usage: bool | None = None,
     ) -> list[str]:
         """Persist settings. Returns list of warnings (empty = all good)."""
         if receipt_mode is not None and receipt_mode not in ("openai", "local"):
@@ -3669,6 +3679,8 @@ class ExpenseService:
                 raw["portal_expense_types"] = _clean_expense_type_options(portal_expense_types)
             if nav_menu_label is not None:
                 raw["nav_menu_label"] = nav_menu_label.strip()
+            if share_anonymous_usage is not None:
+                raw["share_anonymous_usage"] = share_anonymous_usage
             raw.pop("expense_username", None)
             raw.pop("expense_portal_password", None)
             raw.pop("receipt_ai_provider", None)

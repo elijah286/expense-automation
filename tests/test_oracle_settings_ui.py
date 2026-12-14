@@ -195,7 +195,10 @@ class OracleSettingsBrowserTests(unittest.TestCase):
             with open(Path(temp) / "server.log", "w+") as log:
                 server = subprocess.Popen(
                     [sys.executable, "-c", _SERVER, temp, str(port)], cwd=root,
-                    env={**os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key"},
+                    env={
+                        **os.environ, "PYTHONPATH": str(root), "OPENAI_API_KEY": "synthetic-api-key",
+                        "EXPENSE_AUTOMATOR_IMPACT_URL": "https://impact.example.test/api/impact/v1",
+                    },
                     stdout=log, stderr=log,
                 )
                 try:
@@ -221,6 +224,19 @@ class OracleSettingsBrowserTests(unittest.TestCase):
                         errors = []
                         page.on("pageerror", lambda exc: errors.append(str(exc)))
                         page.goto(base + "/settings")
+                        usage_card = page.get_by_role("region", name="Usage reporting settings", exact=True)
+                        share_usage = usage_card.get_by_role("checkbox", name="Share anonymous usage", exact=True)
+                        portal = page.get_by_label("Portal URL", exact=True)
+                        expect(share_usage).not_to_be_checked()
+                        portal.fill("https://unsaved.example.test/login")
+                        share_usage.click()
+                        usage_card.get_by_role("button", name="Save Usage Reporting Settings").click()
+                        expect(page.get_by_text("Usage reporting settings saved", exact=True)).to_be_visible()
+                        expect(portal).to_have_value("https://unsaved.example.test/login")
+                        page.reload()
+                        expect(share_usage).to_be_checked()
+                        expect(portal).to_have_value("https://oracle.example.test/login")
+
                         ai_card = page.get_by_role("region", name="Receipt AI settings", exact=True)
                         oracle_card = page.get_by_role("region", name="Oracle settings", exact=True)
                         banner = page.get_by_role("region", name="Background activity")

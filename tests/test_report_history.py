@@ -1,9 +1,12 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import httpx
 
 from expense_lines_cache import (
     load_analyses_snapshot,
@@ -362,6 +365,83 @@ class ReportHistoryTests(unittest.TestCase):
             })
         impact = self.svc.get_dashboard_impact()
         self.assertEqual((impact.minutes_this_month, impact.minutes_all_time), (0, 0))
+
+    def test_opted_in_usage_sends_only_the_projection_before_each_new_report(self):
+        self.svc.save_settings(oracle_url="https://oracle.example.test", approver="Manager")
+        self.svc.save_settings(portal_expense_types=["Hotel"])
+        card_lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [*card_lines, {"line_id": "two", "merchant_name": "Cafe"}])
+        second = self.svc.create_expense_report_group("Second")
+        self.svc.assign_transactions_to_report(["two"], second.id)
+        matches = load_receipt_line_matches(self.root)
+        matches["one"]["auto_matched"] = True
+        matches["two"] = {"reason": "Marked as receipt missing by user.", "suggested_expense_type": "Hotel"}
+        save_receipt_line_matches(self.root, matches)
+
+        events = []
+
+        def report_usage(url, *, json, **kwargs):
+            events.append(json)
+            return httpx.Response(204)
+
+        def submit(*args, **kwargs):
+            events.append("Oracle")
+            return {}
+
+        submitter = Mock(_cdp_http_url=None, scraped_expense_type_options=[])
+        submitter.submit.side_effect = submit
+        with (
+            patch.dict(os.environ, EXPENSE_AUTOMATOR_IMPACT_URL="https://impact.example.test/api/impact/v1"),
+            patch("web.usage_reporting.httpx.post", side_effect=report_usage),
+            patch("browser.submitter.ReportSubmitter", return_value=submitter),
+        ):
+            self.svc.run_submission(self.report.id)
+            self.svc.save_settings(share_anonymous_usage=True)
+            self.svc.run_submission(self.report.id)
+            restarted = ExpenseService(self.root)
+            restarted.run_submission(self.report.id)
+            restarted.save_settings(share_anonymous_usage=False)
+            restarted.run_submission(second.id)
+            restarted.save_settings(share_anonymous_usage=True)
+            restarted.run_submission(second.id)
+
+        self.assertEqual(events, [
+            "Oracle",
+            {"first_use": True, "estimated_minutes": 25}, "Oracle",
+            "Oracle",
+            "Oracle",
+            {"first_use": False, "estimated_minutes": 0}, "Oracle",
+        ])
+
+    def test_usage_failures_and_unsafe_destinations_do_not_interrupt_oracle(self):
+        self.svc.save_settings(oracle_url="https://oracle.example.test", approver="Manager")
+        self.svc.save_settings(portal_expense_types=["Hotel"], share_anonymous_usage=True)
+        submitter = Mock(_cdp_http_url=None, scraped_expense_type_options=[])
+        submitter.submit.side_effect = lambda *args, **kwargs: {}
+        with (
+            patch("web.usage_reporting.httpx.post", side_effect=httpx.ReadTimeout("no response")) as post,
+            patch("web.usage_reporting.activity_log.emit") as log,
+            patch("browser.submitter.ReportSubmitter", return_value=submitter),
+        ):
+            for url in (
+                "", "https://public.up.railway.app/api/impact/v1",
+                "http://impact.example.test/api/impact/v1",
+                "https://impact.example.test/api/impact/v1?report=ignored",
+            ):
+                with patch.dict(os.environ, EXPENSE_AUTOMATOR_IMPACT_URL=url):
+                    self.svc.run_submission(self.report.id)
+            post.assert_not_called()
+
+            with patch.dict(os.environ, EXPENSE_AUTOMATOR_IMPACT_URL="https://impact.example.test/api/impact/v1"):
+                with self.assertRaisesRegex(RuntimeError, "Report not found"):
+                    self.svc.run_submission("missing-report")
+                post.assert_not_called()
+                self.svc.run_submission(self.report.id)
+                self.svc.run_submission(self.report.id)
+
+            post.assert_called_once()
+            self.assertEqual(submitter.submit.call_count, 6)
+            self.assertIn("Oracle submission will continue", log.call_args.args[1])
 
     def test_invalid_ids_and_corrupt_history_fail_explicitly_without_overwrite(self):
         for invalid in ("../outside", "", "not-an-id"):

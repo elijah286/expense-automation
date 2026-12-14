@@ -43,6 +43,7 @@ from web import startup
 from web.env_paths import user_data_dir
 from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
 from web.table_columns import TABLE_COLUMNS_HEAD, Column, column_grid_style, table_columns
+from web.usage_reporting import usage_endpoint
 
 
 def _prefs_path() -> Path:
@@ -2634,6 +2635,11 @@ def _open_about_dialog():
                     "This independent project is not supported or maintained by your organization. "
                     "It is provided as is, without warranty. Use it at your own risk and follow "
                     "your organization's policies."
+                )
+                ui.label(
+                    "Optional usage reporting is off by default. If enabled in Settings, only estimated "
+                    "minutes and a first-use flag go to the usage collector. No identifiers or expense "
+                    "details are sent."
                 )
                 ui.link("Visit the Expense Automator website", _DOWNLOAD_SITE, new_tab=True)
             with ui.expansion(
@@ -8759,6 +8765,44 @@ def page_settings():
             "border-radius:16px;padding:clamp(16px,4vw,32px);max-width:800px"
         ).props('role=region aria-label="Receipt AI settings"'):
             _receipt_ai_settings()
+
+        with ui.card().classes("w-full mb-6").style(
+            "border-radius:16px;padding:32px;max-width:640px"
+        ).props('role=region aria-label="Usage reporting settings"'):
+            ui.label("Usage reporting (optional)").classes("text-base font-bold")
+            ui.label(
+                "Off by default. Before starting a report, share only the estimated minutes saved "
+                "and whether this is the first report shared by this installation. No identifiers "
+                "or expense details are sent, and only totals are stored."
+            ).classes("text-sm").style("color:var(--text-muted)")
+            try:
+                collector_configured = usage_endpoint() is not None
+            except ValueError as exc:
+                collector_configured = False
+                ui.label(str(exc)).classes("text-sm text-red-600")
+            if not collector_configured:
+                ui.label("No private collector is configured. Nothing will be sent.").classes("text-sm")
+            opted_in = svc.shares_anonymous_usage()
+            share_usage = ui.checkbox("Share anonymous usage", value=opted_in)
+
+            def _save_usage():
+                if share_usage.value and not collector_configured:
+                    ui.notify("No private collector is configured.", type="warning")
+                    return
+                try:
+                    warnings = svc.save_settings(share_anonymous_usage=share_usage.value)
+                except OSError as exc:
+                    activity_log.emit("warning", f"Could not save usage reporting settings: {exc}")
+                    ui.notify("Could not save usage reporting settings. Try again.", type="negative")
+                    return
+                _notify_save("Usage reporting", warnings)
+
+            save_usage = ui.button("Save Usage Reporting Settings", icon="save", on_click=_save_usage).props(
+                "no-caps unelevated color=primary"
+            ).classes("action-btn self-end")
+            if not collector_configured and not opted_in:
+                share_usage.disable()
+                save_usage.disable()
 
         # ---- Factory reset ----
         with ui.card().classes("w-full mt-8").style(
