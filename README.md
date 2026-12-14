@@ -434,7 +434,14 @@ or show only unavailable receipts. Use the toolbar above the list to
 the side panel is reserved for an individual preview. Selecting or clearing
 rows keeps the table in place. Switching previews does not scroll the list.
 
-Open **Columns** above any app table to show or hide data columns. Selection
+Use **Choose receipt** in **Matching** to open a full-window receipt picker
+with the same thumbnails and receipt details as **Documents**. Search by
+vendor (original or English), filename, date, or amount. Suggested receipts
+appear first with their scores and reasons when available. Click a row or
+its **Assign** button to attach it. Submitted receipts and unavailable
+originals aren't offered.
+
+Open **Columns** above a workspace table to show or hide data columns. Selection
 checkboxes and row action buttons stay available. Drag a header's right edge
 to resize its column, or focus the edge and use the Left and Right arrow keys.
 On narrow windows, scroll the table sideways. Layouts are saved separately for

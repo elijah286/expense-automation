@@ -42,7 +42,7 @@ from receipt_previews import IMAGE_THUMBNAIL_RENDERER, PDF_RENDERER, converted_p
 from web import startup
 from web.env_paths import user_data_dir
 from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
-from web.table_columns import TABLE_COLUMNS_HEAD, Column, table_columns
+from web.table_columns import TABLE_COLUMNS_HEAD, Column, column_grid_style, table_columns
 
 
 def _prefs_path() -> Path:
@@ -1759,6 +1759,8 @@ html.ea-dark .dashboard { --dashboard-accent: #a8c1ff; }
 }
 .receipt-grid > .q-checkbox { margin: 0 0 0 4px; padding: 0; min-height: 0; }
 .receipt-list-header > .sortable-header { padding-block: 4px; border-radius: 4px; }
+.receipt-picker-scroll { flex: 1 1 0; min-height: 0; overflow: auto; }
+.receipt-picker-scroll .receipt-list-header { position: sticky; top: 0; z-index: 1; }
 
 .receipt-card {
     background: var(--bg-card);
@@ -4169,24 +4171,42 @@ _RECEIPT_LIST_PREVIEWS_JS = """
         if (target.matches(selector)) target.parentElement.classList.add("preview-ready");
     }, true);
     eachImage(list, watch);
-    new MutationObserver(changes => {
+    const mutations = new MutationObserver(changes => {
         for (const {addedNodes, removedNodes} of changes) {
             for (const node of removedNodes) eachImage(node, image => {
                 if (!list.contains(image)) previews.unobserve(image);
             });
             for (const node of addedNodes) eachImage(node, watch);
         }
-    }).observe(list, {childList: true, subtree: true});
+    });
+    mutations.observe(list, {childList: true, subtree: true});
+    list.stopReceiptPreviews = () => {
+        mutations.disconnect();
+        previews.disconnect();
+    };
 })();
 """
 
 
-_DOCUMENT_COLUMNS = (
-    Column("select", width=28), Column("preview", "Preview", 64), Column("scanned", "Scanned", 70),
+_RECEIPT_COLUMNS = (
+    Column("preview", "Preview", 64), Column("scanned", "Scanned", 70),
     Column("vendor", "Vendor / File", 128, 4), Column("amount", "Amount", 96, 1),
     Column("date", "Date", 100, 1), Column("added", "Added", 100, 1), Column("taken", "Taken", 100, 1),
-    Column("parse", "Parse", 66, .65), Column("status", "Status", 110, 1), Column("remove", width=36),
+    Column("parse", "Parse", 66, .65), Column("status", "Status", 110, 1),
 )
+_DOCUMENT_COLUMNS = (Column("select", width=28), *_RECEIPT_COLUMNS, Column("remove", width=36))
+_RECEIPT_PICKER_COLUMNS = (*_RECEIPT_COLUMNS, Column("assign", "Assign", 128))
+
+
+def _receipt_matches_search(r: ReceiptDoc, query: str, scan_state: ReceiptScanState | None) -> bool:
+    haystack = " ".join([
+        r.vendor, r.vendor_english, r.filename, r.display_total,
+        r.display_date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
+        "unavailable" if not r.available else "used" if r.used else "",
+        scan_state or "",
+        *merchant_place(r.raw_analysis.get("merchant_location")).values(),
+    ]).lower()
+    return query in haystack
 
 
 @ui.page("/documents")
@@ -4662,17 +4682,7 @@ async def page_documents(request: Request):
 
             query = state["search"].strip().lower()
             if query:
-                def _matches(r: ReceiptDoc) -> bool:
-                    haystack = " ".join([
-                        r.vendor, r.vendor_english, r.filename, r.display_total,
-                        r.display_date, r.date_added, r.photo_taken_date, "not reviewed" if r.scannable and not r.analyzed else "",
-                        "unavailable" if not r.available else "used" if r.used else "",
-                        receipt_scans.get(r.source_file, ""),
-                        *merchant_place(r.raw_analysis.get("merchant_location")).values(),
-                    ]).lower()
-                    return query in haystack
-
-                receipts = [r for r in receipts if _matches(r)]
+                receipts = [r for r in receipts if _receipt_matches_search(r, query, receipt_scans.get(r.source_file))]
             pending_rescan_count = sum(r.rescan_pending and r.source_file not in receipt_scans for r in receipts)
             resume_rescan_button.set_text(f"Resume Rescan ({pending_rescan_count})")
             resume_rescan_button.set_visibility(bool(pending_rescan_count))
@@ -6811,8 +6821,10 @@ def page_matching(request: Request):
             "search": "",
         }
 
-        # --- Header row ---
         detail_drafts: dict[str, dict[str, str]] = {}
+        receipt_picker: ui.dialog | None = None
+
+        # --- Header row ---
         with ui.element("div").classes("page-hero-row"):
             with ui.element("div").classes("page-hero-title"):
                 with ui.column().classes("gap-0"):
@@ -7624,11 +7636,16 @@ def page_matching(request: Request):
                 with ui.element("div").classes("detail-panel-actions"):
                     lid = t.line_id
 
-                    def _manual_pick(lid=lid):
-                        _open_manual_pick_dialog(
-                            lid, svc.get_receipts(), _refresh_matches,
-                            alternatives=item.alternatives, scores=t.suggestion_scores, reasons=t.suggestion_reasons,
-                        )
+                    def _manual_pick():
+                        nonlocal receipt_picker
+                        if receipt_picker is not None and receipt_picker.value:
+                            return
+
+                        with page:
+                            receipt_picker = _open_manual_pick_dialog(
+                                lid, svc.get_receipts(), _refresh_matches,
+                                alternatives=item.alternatives, scores=t.suggestion_scores, reasons=t.suggestion_reasons,
+                            )
 
                     async def _rescan_single(displayed_default: ReceiptMode | None):
                         await _start_auto_match(
@@ -7742,7 +7759,7 @@ def page_matching(request: Request):
 
         # Keyboard shortcuts
         def _on_key(e):
-            if not e.action.keydown:
+            if not e.action.keydown or (receipt_picker is not None and receipt_picker.value):
                 return
             key = e.key.name
             selected_lid = state.get("selected_lid")
@@ -7771,14 +7788,16 @@ def page_matching(request: Request):
 
 
 def _open_manual_pick_dialog(
-    line_id: str, receipts: list[ReceiptDoc], on_done, *, alternatives: list[ReceiptDoc] | None = None,
+    line_id: str, receipts: list[ReceiptDoc], on_done: Callable[[], None], *,
+    alternatives: list[ReceiptDoc] | None = None,
     scores: dict[str, int] | None = None, reasons: dict[str, str] | None = None,
-):
-    suggested = [receipt for receipt in alternatives or [] if receipt.scannable]
-    suggested_paths = {receipt.source_file for receipt in suggested}
-    ordered = suggested + [
-        receipt for receipt in receipts if receipt.scannable and receipt.source_file not in suggested_paths
-    ]
+) -> ui.dialog:
+    eligible = {r.source_file: r for r in receipts if r.scannable}
+    suggested = {r.source_file: eligible[r.source_file] for r in alternatives or () if r.source_file in eligible}
+    ordered = (suggested | eligible).values()
+    scores = scores or {}
+    reasons = reasons or {}
+    receipt_scans = activity_log.get_receipt_scans()
 
     async def _assign_receipt(receipt_path: str) -> None:
         try:
@@ -7804,56 +7823,81 @@ def _open_manual_pick_dialog(
         dlg.close()
         on_done()
 
-    with ui.dialog().props("maximized") as dlg, ui.card().classes("w-full h-full"):
-        with ui.row().classes("items-center justify-between w-full px-6 py-4 bg-slate-50 border-b"):
-            ui.label("Select a Receipt").classes("text-lg font-semibold text-slate-800")
-            ui.button(icon="close", on_click=dlg.close).props("flat round")
+    def _on_search(e: events.ValueChangeEventArguments) -> None:
+        query = (e.value or "").strip().lower()
+        has_matches = False
+        for r, row in receipt_rows:
+            matches = not query or _receipt_matches_search(r, query, receipt_scans.get(r.source_file))
+            row.set_visibility(matches)
+            has_matches = has_matches or matches
+        heading.set_visibility(has_matches)
+        rows.set_visibility(has_matches)
+        empty_results.set_visibility(not has_matches)
+        ui.run_javascript(f"{{ const list = getHtmlElement({scroll.id}); if (list) list.scrollTop = 0; }}")
 
-        with ui.scroll_area().classes("w-full flex-grow p-6"):
-            if not ordered:
-                ui.label("No available receipts to assign.").classes("text-sm text-slate-500")
-                ui.link("Open Documents", "/documents").classes("text-sm")
-            with ui.element("div").style(
-                "display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;"
-            ):
-                for r in ordered:
-                    with ui.card().classes("cursor-pointer hover:shadow-lg transition-shadow").on(
-                        "click",
-                        lambda _, path=r.source_file: _assign_receipt(path),
-                    ):
-                        if any(other != line_id for other in r.matched_line_ids):
-                            ui.label("Linked to another transaction").classes("text-xs text-amber-700")
-                        if r.source_file in suggested_paths:
-                            score = (scores or {}).get(r.source_file)
-                            with ui.row().classes("items-center gap-2"):
-                                if score is not None:
-                                    ui.html(_suggestion_badge_html(score))
-                                ui.label("Suggested").classes("text-sm font-semibold text-blue-600")
-                            if hint := (reasons or {}).get(r.source_file):
-                                ui.label(hint).classes("text-xs text-slate-500")
-                        if r.is_image and Path(r.source_file).is_file():
-                            with ui.element("div").classes("receipt-preview-frame").style("height:160px"):
-                                _render_card_preview(_img_url(r.source_file), r.rotation * 90)
-                        elif Path(r.source_file).is_file() and Path(r.source_file).suffix.lower() in RECEIPT_DOCUMENT_EXTENSIONS:
-                            ui.image(_pdf_thumb_url(r.source_file)).style(
-                                "width:100%;height:160px;object-fit:cover;border-radius:8px"
-                            )
-                        else:
-                            with ui.element("div").style(
-                                "width:100%;height:160px;background:#f1f5f9;border-radius:8px;"
-                                "display:flex;align-items:center;justify-content:center;"
-                            ):
-                                ui.icon("picture_as_pdf").classes("text-3xl text-slate-400")
-                        with ui.row().classes("items-center gap-2 mt-2"):
-                            _scanned_text(r.vendor or r.filename, r.vendor_english, "text-sm font-semibold text-slate-700")
-                            if r.analyzed:
-                                ui.html(_receipt_scan_status_html(True))
-                        with ui.row().classes("items-center gap-2"):
-                            if r.total:
-                                ui.label(r.display_total).classes("text-xs text-slate-500")
-                            if r.date:
-                                ui.label(r.date).classes("text-xs text-slate-400")
+    def _render_choice(r: ReceiptDoc) -> ui.element:
+        async def _choose() -> None:
+            await _assign_receipt(r.source_file)
+
+        with ui.element("div").classes("receipt-grid receipt-card").on(
+            "click", _choose, args=[], js_handler=_SCANNED_TEXT_CLICK if r.vendor_english else None,
+        ) as row:
+            _receipt_thumbnail(r)
+            ui.html(_receipt_cells_html(r, receipt_scans.get(r.source_file))).classes("receipt-cells")
+            with ui.column().classes("gap-0 px-2 py-1"):
+                if any(other != line_id for other in r.matched_line_ids):
+                    ui.label("Linked to another transaction").classes("text-xs text-amber-700")
+                if r.source_file in suggested:
+                    ui.label("Suggested").classes("text-xs font-semibold").style("color:var(--badge-medium-color)")
+                    if (score := scores.get(r.source_file)) is not None:
+                        ui.html(_suggestion_badge_html(score))
+                    if hint := reasons.get(r.source_file):
+                        ui.label(hint).classes("text-xs text-slate-500 break-words max-w-full")
+                ui.button("Assign").props("flat dense no-caps size=sm").on("click.stop", _choose, args=[])
+        return row
+
+    with ui.dialog().props('maximized aria-label="Select a Receipt"') as dlg, ui.card().classes("w-full h-full").style(
+        "padding:0;gap:0;flex-wrap:nowrap;overflow:hidden"
+    ):
+        with ui.column().classes("w-full shrink-0 gap-2 px-4 py-3"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("Select a Receipt").classes("text-lg font-semibold text-slate-800")
+                ui.button(icon="close", on_click=dlg.close).props('flat round dense aria-label="Close receipt picker"')
+            ui.input(placeholder="Search receipts…", on_change=_on_search).props(
+                'dense outlined clearable debounce=120 autofocus aria-label="Search receipts"'
+            ).classes("w-full max-w-lg")
+            if suggested:
+                ui.label("Suggested receipts are shown first. Nothing is attached until you choose a receipt.").classes(
+                    "text-sm text-slate-600"
+                )
+
+        with ui.element("div").classes("receipt-picker-scroll w-full px-4 pb-4").style(
+            column_grid_style(_RECEIPT_PICKER_COLUMNS, 3)
+        ).props('tabindex=0 role=region aria-label="Available receipts"') as scroll:
+            with ui.element("div").classes("receipt-grid receipt-list-header") as heading:
+                for column in _RECEIPT_PICKER_COLUMNS:
+                    ui.label(column.label).classes(f"receipt-{column.key} px-2")
+            with ui.element("div").classes("receipt-list-rows") as rows:
+                receipt_rows = [(r, _render_choice(r)) for r in ordered]
+            with ui.element("div") as empty_results:
+                if receipt_rows:
+                    _empty_state(
+                        "search_off", "No receipts match your search", "Try a different vendor, filename, date, or amount.",
+                    )
+                else:
+                    with ui.column().classes("w-full items-center gap-2 py-10"):
+                        ui.label("No available receipts to assign.").classes("text-sm text-slate-500")
+                        ui.link("Open Documents", "/documents").classes("text-sm")
+            heading.set_visibility(bool(receipt_rows))
+            rows.set_visibility(bool(receipt_rows))
+            empty_results.set_visibility(not receipt_rows)
+
+    previews_js = _RECEIPT_LIST_PREVIEWS_JS.replace("__LIST_ID__", str(rows.id))
+    dlg.on("show", js_handler=f"() => {{ {previews_js} }}")
+    dlg.on("before-hide", js_handler=f"() => getHtmlElement({rows.id})?.stopReceiptPreviews?.()")
+    dlg.on("hide", dlg.delete, args=[])
     dlg.open()
+    return dlg
 
 
 @ui.page("/classification")

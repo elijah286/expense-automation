@@ -159,6 +159,7 @@ if sys.argv[6] == "suggested":
             **{
                 f"charge-{i}": {
                     "decision": "review", "review_receipts": [pdf], "suggestion_scores": {pdf: score},
+                    "suggestion_reasons": {pdf: "Similar vendor"},
                     "suggestion_details": {"source_file": pdf, "suggested_expense_type": "Meals",
                                            "rich_description": "Meal while traveling"},
                 }
@@ -1304,6 +1305,77 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             rail.get_by_role("button", name="Save details", exact=True).click()
             page.reload()
             expect(page.get_by_text("Coffee and toast at the airport", exact=True)).to_be_visible()
+
+    def test_receipt_picker_uses_the_full_window_and_searches_documents(self):
+        viewport = {"width": 1100, "height": 680}
+        with self._documents_page(
+            count=24, include_suggestions=True, include_translations=True, extra_transactions=10,
+        ) as page:
+            page.set_viewport_size(viewport)
+            page.goto("/matching?line=charge-4")
+            open_picker = page.get_by_role("button", name="Choose receipt")
+            open_picker.click()
+            picker = page.get_by_role("dialog", name="Select a Receipt")
+            search = picker.get_by_role("textbox", name="Search receipts")
+            rows = picker.locator(".receipt-card:visible")
+            expect(search).to_be_focused()
+            expect(rows).to_have_count(24)
+            self.assertGreater(rows.first.bounding_box()["width"], viewport["width"] * 0.9)
+            expect(rows.first).to_contain_text("receipt-001.pdf")
+            expect(rows.first.get_by_text("Suggested", exact=True)).to_be_visible()
+            expect(rows.first.get_by_text("44% Low", exact=True)).to_be_visible()
+            expect(rows.first.get_by_text("Similar vendor", exact=True)).to_be_visible()
+            expect(rows.first.get_by_role("img", name="Scanned", exact=True)).to_be_visible()
+            expect(rows.first.locator(".receipt-thumbnail img")).to_have_attribute("src", re.compile(r"&thumbnail=true$"))
+
+            rows.last.scroll_into_view_if_needed()
+            expect(rows.last).to_be_in_viewport(ratio=0.9)
+            expect(search).to_be_in_viewport(ratio=1)
+            expect(picker.get_by_text("Vendor / File", exact=True)).to_be_in_viewport(ratio=1)
+
+            for query in ("  WEST EXIT BRANCH  ", "東京茶館", "2026-03-20", "receipt-000.png"):
+                search.clear()
+                expect(rows).to_have_count(24)
+                search.fill(query)
+                expect(rows).to_have_count(1)
+                expect(rows.first).to_contain_text("receipt-000.png")
+            rows.first.get_by_role("button", name="Show original").press("Enter")
+            expect(rows.first.get_by_text('東京茶館 "本店" <西口>', exact=True)).to_be_visible()
+            expect(picker).to_be_visible()
+
+            search.fill("no receipt with this name")
+            expect(rows).to_have_count(0)
+            expect(picker.get_by_text("No receipts match your search", exact=True)).to_be_visible()
+            search.fill("USD 12.50")
+            expect(rows).to_have_count(24)
+            search.press("Escape")
+            expect(picker).to_be_hidden()
+            expect(open_picker).to_be_visible()
+
+            page.set_viewport_size({"width": 375, "height": 640})
+            open_picker.click()
+            expect(search).to_have_value("")
+            expect(search).to_be_in_viewport(ratio=1)
+            search.fill("receipt-003.png")
+            expect(rows).to_have_count(1)
+            rows.first.get_by_role("button", name="Assign", exact=True).press("Enter")
+            expect(picker).to_be_hidden()
+
+            page.reload()
+            row = page.get_by_role("region", name="Matches table").locator(".match-grid").filter(
+                has_text="Travel charge 04",
+            )
+            expect(row.get_by_text("Hotel 003", exact=True)).to_be_visible()
+            expect(row.get_by_role("img", name="Approved receipt match", exact=True)).to_be_visible()
+
+    def test_receipt_picker_excludes_unavailable_and_submitted_receipts(self):
+        with self._documents_page(count=2, include_linked=True, missing_originals=True) as page:
+            page.goto("/matching?line=matched")
+            page.get_by_role("button", name="Choose receipt").click()
+            picker = page.get_by_role("dialog", name="Select a Receipt")
+            expect(picker.get_by_text("No available receipts to assign.", exact=True)).to_be_visible()
+            expect(picker.get_by_role("link", name="Open Documents")).to_have_attribute("href", "/documents")
+            expect(picker.get_by_role("button", name="Assign", exact=True)).to_have_count(0)
 
     def test_matching_shows_rich_description_in_table_and_detail(self):
         with self._documents_page(count=3, include_linked=True) as page:

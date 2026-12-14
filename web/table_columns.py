@@ -18,15 +18,19 @@ class Column(NamedTuple):
         return f"minmax({self.width}px, {self.grow}fr)" if self.grow else f"{self.width}px"
 
 
+def column_grid_style(columns: tuple[Column, ...], inset: int) -> str:
+    return (
+        f"--ea-default-column-tracks:{' '.join(col.track for col in columns)};"
+        f"--ea-default-column-min-width:{sum(col.width for col in columns) + inset}px"
+    )
+
+
 def table_columns(
     key: str, title: str, columns: tuple[Column, ...], *, grid_inset: int | None = None,
 ) -> ui.element:
     with ui.element("div").classes("ea-column-layout") as layout:
         if grid_inset is not None:
-            layout.style(
-                f"--ea-default-column-tracks:{' '.join(col.track for col in columns)};"
-                f"--ea-default-column-min-width:{sum(col.width for col in columns) + grid_inset}px"
-            )
+            layout.style(column_grid_style(columns, grid_inset))
         checks = "".join(
             f'<label><input type="checkbox" value="{escape(col.key)}" checked>{escape(col.label)}</label>'
             for col in columns if col.label
