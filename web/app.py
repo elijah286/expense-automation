@@ -2605,9 +2605,7 @@ def _open_about_dialog():
             ui.label("Written by Elijah Kerry.").classes("text-sm")
             with ui.row().classes("gap-x-4 gap-y-1 text-sm"):
                 ui.link("Source code on GitHub", _PROJECT_URL, new_tab=True)
-                ui.link(
-                    "Download Expense Automator", f"{_PROJECT_URL}/releases/latest", new_tab=True
-                )
+                ui.link("Download Expense Automator", _DOWNLOAD_SITE, new_tab=True)
         ui.separator()
         with ui.column().classes("w-full min-h-0 gap-0 overflow-y-auto px-2"):
             with ui.expansion(

@@ -143,6 +143,9 @@ class OracleSettingsBrowserTests(unittest.TestCase):
         page.set_viewport_size({"width": 390, "height": 640})
         page.get_by_role("button", name="Expense Automator", exact=True).click()
         about = page.get_by_role("dialog", name="About Expense Automator")
+        expect(about.get_by_role("link", name="Download Expense Automator", exact=True)).to_have_attribute(
+            "href", "https://expense-automation-production-d3f7.up.railway.app/"
+        )
         expect(about.get_by_text("OpenAI receives full receipt images or PDFs", exact=False)).to_be_visible()
         expect(about.get_by_text("without warranty", exact=False)).to_be_visible()
         expect(about.get_by_role("link", name="Visit the Expense Automator website")).to_be_visible()
