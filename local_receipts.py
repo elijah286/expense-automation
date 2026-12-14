@@ -535,8 +535,10 @@ def _recognize_photo(photo: Image.Image) -> str:
         return _photo_text_on_macos(picture)
 
 
-def read_receipt_text(path: Path) -> str:
+def read_receipt_text(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> str:
     """Read receipt text on-device; HTML and searchable PDFs do not require OCR."""
+    if cancel_check is not None and cancel_check():
+        raise LocalScanCancelled()
     if not supports_purchase_date_recovery(path):
         return ""
     suffix = path.suffix.lower()
@@ -552,6 +554,8 @@ def read_receipt_text(path: Path) -> str:
     text = []
     incomplete = False
     for page in _on_pdf_worker(_pdf_pages(path, _pdf_page_text_or_image)):
+        if cancel_check is not None and cancel_check():
+            raise LocalScanCancelled()
         if isinstance(page, str):
             text.append(page)
             continue

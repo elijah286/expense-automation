@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pymupdf
+
 from expense_lines_cache import (
     load_approved_matches, load_receipt_line_matches, save_analyses_snapshot,
     save_approved_matches, save_expense_lines_cache, save_receipt_line_matches,
@@ -174,10 +176,13 @@ class ReportReceiptTests(unittest.TestCase):
             return self.service.generate_match_description(
                 "one", self.path, ai, cancel_check=lambda: False, on_warning=self.fail,
             )
-        with patch("local_receipts.read_receipt_details_locally",
-                   return_value=[{"expense_type": None, "description": "Coffee and toast"}]) as reader:
+        with (patch("local_receipts.read_receipt_text", return_value="Payment receipt"),
+              patch("local_receipts.read_receipt_details_locally", side_effect=[
+                  [{"expense_type": None, "description": None}],
+                  [{"expense_type": None, "description": "Coffee and toast"}],
+              ]) as reader):
             self.assertEqual(generate(), "Coffee and toast")
-            self.assertEqual(reader.call_args.args[0], Path(self.path))
+            self.assertEqual([call.args[0] for call in reader.call_args_list], [None, Path(self.path)])
         self.assertEqual(before, (load_receipt_line_matches(self.root), load_approved_matches(self.root)))
         row, = self.service.get_transactions()
         self.assertEqual((row.expense_type, row.rich_description), ("Meals", "My original"))
@@ -189,6 +194,40 @@ class ReportReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "linked receipt changed"):
                 generate()
             stale.assert_not_called()
+
+    def test_description_draft_uses_all_pages_of_a_manually_linked_ride_receipt(self):
+        save_expense_lines_cache(self.root, [dict(self.line, merchant_name="Sample Transfers")])
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((72, 72), "Airport transfer\nPickup: Northport Airport")
+            pdf.new_page().insert_text((72, 72), "Drop-off: Seaview Hotel\nPaid: USD 5.00")
+            path = self.service.import_uploaded_content("airport-transfer.pdf", pdf.tobytes())
+        self.assertIsNotNone(path)
+        self.service.set_manual_match("one", path)
+        before = load_receipt_line_matches(self.root), load_approved_matches(self.root)
+        draft = "Ride from Northport Airport to Seaview Hotel"
+
+        def local_reader(_app_dir, *, prompt, schema):
+            page_descriptions = iter(("Airport pickup", "Ride to Seaview Hotel"))
+
+            def read(picture, _cancelled):
+                if picture is not None:
+                    description = next(page_descriptions)
+                else:
+                    description = draft if "Northport Airport" in prompt and "Seaview Hotel" in prompt else None
+                return {"expense_type": None, "description": description}
+
+            return read
+
+        warnings = []
+        with patch("local_receipts.local_reader", side_effect=local_reader) as reader:
+            result = self.service.generate_match_description(
+                "one", path, ReceiptAIConfig("local", "", mode="local"),
+                cancel_check=lambda: False, on_warning=warnings.append,
+            )
+        self.assertEqual(result, draft)
+        self.assertFalse(warnings)
+        reader.assert_called_once()
+        self.assertEqual(before, (load_receipt_line_matches(self.root), load_approved_matches(self.root)))
 
     def test_vendor_estimates_preserve_missing_status_and_manual_corrections(self):
         save_analyses_snapshot(self.root, [])

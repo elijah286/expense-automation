@@ -1,6 +1,4 @@
-# v1.17.7
+# v1.17.8
 
-- See how many transactions Auto-Match will check before you start. Already matched and explicitly missing receipts are skipped.
-- Suggest missing Oracle expense types without rematching receipts.
-- Approve expenses marked Receipt Missing, individually or in bulk, without attaching a file.
-- Submit eligible expenses from All or Uncategorized without assigning them to a local report.
+- Generate one editable description from a manually matched receipt, even if it is unscanned or spans multiple pages.
+- Keep the linked receipt, expense type, and approval unchanged when generating a description.

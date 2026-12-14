@@ -1517,7 +1517,7 @@ class ExpenseService:
         line, receipt = current_link()
         details = suggest_receipt_details(
             line, receipt, [], ai, self.app_dir,
-            cancel_check=cancel_check, on_warning=on_warning,
+            cancel_check=cancel_check, on_warning=on_warning, description_draft=True,
         )
         description = valid_rich_description(details.get("rich_description"))
         if not description:
