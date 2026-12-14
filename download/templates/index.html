@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Expense Automator — Download</title>
-  <meta name="description" content="Automate Oracle expense reports. Matches receipts to transactions, fills forms, and submits — all running locally on your machine." />
+  <meta name="description" content="Match receipts to Oracle card transactions, review expense details, and submit reports. Choose on-device receipt processing with Qwen or optional OpenAI." />
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -12,10 +12,11 @@
 </head>
 <body>
 {% set demo_url = url_for('static', filename='demo.mp4') %}
-{% set demo_duration = '4:45' %}
+{% set demo_duration = '4:44' %}
+{% set repo_url = 'https://github.com/elijah286/expense-automation' %}
 
 <!-- ─── Hero ─────────────────────────────────────────────── -->
-<section class="hero hero-with-demo">
+<section class="hero hero-with-demo" id="download">
   <div class="container">
     <div class="hero-badge">v{{ app_version }}</div>
     <h1><button type="button" class="about-trigger" aria-haspopup="dialog" aria-controls="app-about" onclick="document.getElementById('app-about').showModal()">Expense Automator</button></h1>
@@ -47,9 +48,9 @@
     </div>
     <p class="download-hint">
       Always the latest release &mdash;
-      <a href="https://github.com/elijah286/expense-automation/releases" target="_blank" rel="noopener" style="color:rgba(255,255,255,0.7);text-decoration:underline;">view release notes</a>
+      <a href="{{ repo_url }}/releases" target="_blank" rel="noopener" style="color:rgba(255,255,255,0.7);text-decoration:underline;">view release notes</a>
       &middot;
-      <a href="https://github.com/elijah286/expense-automation" target="_blank" rel="noopener" style="color:rgba(255,255,255,0.7);text-decoration:underline;">source on GitHub</a>
+      <a href="{{ repo_url }}" target="_blank" rel="noopener" style="color:rgba(255,255,255,0.7);text-decoration:underline;">source on GitHub</a>
     </p>
   </div>
 </section>
@@ -89,124 +90,209 @@
   <h2 id="app-about-title">About Expense Automator</h2>
   <p>Written by Elijah Kerry. Expense Automator is an independent, open-source project and is provided as is, without warranty.</p>
   <p>The app is free. The local model (Qwen) has no API cost. OpenAI is the default, requires an API key, and may incur usage charges.</p>
-  <p><a href="https://github.com/elijah286/expense-automation">Source on GitHub</a> &middot;
-    <a href="https://github.com/elijah286/expense-automation/releases/latest">Latest release</a></p>
+  <p><a href="{{ repo_url }}">Source on GitHub</a> &middot;
+    <a href="{{ repo_url }}/releases/latest">Latest release</a></p>
   <form method="dialog">
     <button type="submit" class="btn">Close</button>
   </form>
 </dialog>
 
-<!-- ─── What It Does ─────────────────────────────────────── -->
-<section class="features">
+<nav class="page-nav" aria-label="On this page">
   <div class="container">
-    <h2>What it does</h2>
-    <div class="feature-grid">
-      <div class="feature-card">
-        <div class="feature-icon">🔍</div>
-        <h3>Scrapes Transactions</h3>
-        <p>Opens a real browser, logs into Oracle, and pulls your corporate card transactions automatically.</p>
-      </div>
-      <div class="feature-card">
-        <div class="feature-icon">🧾</div>
-        <h3>Matches Receipts</h3>
-        <p>Reads receipt images, PDFs, and saved HTML receipts with on-device Qwen or OpenAI. Matching recognizes common card descriptors and counts identical photo copies once. If no links are made, the app explains why and shows any possible receipts for you to review.</p>
-      </div>
-      <div class="feature-card">
-        <div class="feature-icon">📝</div>
-        <h3>Classifies Expenses</h3>
-        <p>Uses transaction and receipt details to suggest an Oracle expense type for each charge. Optional rich descriptions add purchase details to the justification.</p>
-      </div>
-      <div class="feature-card">
-        <div class="feature-icon">🚀</div>
-        <h3>Submits Reports</h3>
-        <p>Fills in every field and submits the expense report — you just review and approve.</p>
-      </div>
-    </div>
+    <a href="#workflow">How it works</a>
+    <a href="#privacy">Privacy &amp; data</a>
+    <a href="#requirements">Requirements &amp; setup</a>
+    <a href="#faq">FAQ</a>
+    <a href="#help">Get help</a>
   </div>
-</section>
+</nav>
 
-<!-- ─── How It Works ─────────────────────────────────────── -->
-<section class="how-it-works">
-  <div class="container">
-    <h2>How it works</h2>
-    <div class="steps">
-      <div class="step">
-        <div class="step-number">1</div>
-        <div class="step-content">
-          <h3>Import receipts</h3>
-          <p>Drop photos, PDFs, or saved HTML receipts into the app. Check Activity for each receipt's merchant, purchase date, total, and any missing fields.</p>
+<main class="landing">
+  <section class="page-section" id="workflow" aria-labelledby="workflow-title">
+    <div class="container">
+      <header class="section-heading">
+        <p class="eyebrow">How it works</p>
+        <h2 id="workflow-title">Less data entry, more control over your report</h2>
+        <p>Bring receipts and card charges together. Expense Automator prepares the details so you can focus on what needs your review.</p>
+      </header>
+
+      <ol class="workflow-steps three-up" role="list">
+        <li>
+          <span class="step-number" aria-hidden="true">01</span>
+          <h3>Bring in receipts and charges</h3>
+          <p>Drop photos, PDFs, or saved HTML receipts into Documents. The app reads the merchant, purchase date, total, and currency. Import your card transactions from Oracle separately.</p>
+        </li>
+        <li>
+          <span class="step-number" aria-hidden="true">02</span>
+          <h3>Match against the evidence</h3>
+          <p>Compare merchants, purchase dates, and actual card charges, even when the receipt uses a different currency. Local matching can use merchant location to break ties. Uncertain matches stay open for review.</p>
+        </li>
+        <li>
+          <span class="step-number" aria-hidden="true">03</span>
+          <h3>Review and send to Oracle</h3>
+          <p>The app suggests an expense type and can use itemization to write a more useful justification. Review the matches and details, then have the app fill the report and attach your receipts for submission in Oracle.</p>
+        </li>
+      </ol>
+
+      <figure class="workflow-example">
+        <div class="two-up">
+          <div class="example-card">
+            <p class="eyebrow">Documents</p>
+            <h3>Sample Cafe</h3>
+            <p>Lyon, France &middot; 14 Nov 2026</p>
+            <dl class="example-fields">
+              <div><dt>2 sandwiches</dt><dd>EUR 19.00</dd></div>
+              <div><dt>2 coffees</dt><dd>EUR 8.00</dd></div>
+              <div><dt>Receipt total</dt><dd>EUR 27.00</dd></div>
+              <div><dt>Printed card payment</dt><dd>USD 29.40</dd></div>
+            </dl>
+          </div>
+          <div class="example-card">
+            <p class="eyebrow">Matching</p>
+            <h3>Matched card transaction</h3>
+            <dl class="example-fields">
+              <div><dt>Card charge</dt><dd>USD 29.40</dd></div>
+              <div><dt>Suggested expense type</dt><dd>Meals</dd></div>
+            </dl>
+            <div class="example-description">
+              <strong>Suggested justification</strong>
+              <p>Two sandwiches and two coffees in Lyon</p>
+            </div>
+          </div>
         </div>
+        <figcaption>Illustrated example with fictional data. The printed card charge supports the match; the itemization supports the description.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="page-section section-tint" id="privacy" aria-labelledby="privacy-title">
+    <div class="container">
+      <header class="section-heading">
+        <p class="eyebrow">Privacy &amp; data</p>
+        <h2 id="privacy-title">This website does not collect expense records</h2>
+        <p>The download site does not receive or store your receipts, card transactions, sign-in details, or expense reports. Here is what the desktop app does with your data.</p>
+      </header>
+      <div class="two-up">
+        <article class="info-card">
+          <h3>Qwen runs on your device</h3>
+          <p>Qwen is a vision model that reads receipts on your computer. The app can give it selected transaction fields to help with matching and expense details, but the model never signs in to Oracle or controls the browser. Local AI processing does not upload those inputs.</p>
+        </article>
+        <article class="info-card">
+          <h3>A separate browser connects to Oracle</h3>
+          <p>The desktop app uses your own Oracle sign-in in a browser to read card charges and fill the report. When you choose to submit, the report and attachments go to your Oracle portal, not to this website or the local model.</p>
+        </article>
+        <article class="info-card">
+          <h3>Working files stay on your machine</h3>
+          <p>The app keeps imported receipts, cached transaction details, report history, and activity logs locally. If you choose to save sign-in details or an API key, the app uses macOS Keychain or Windows Credential Manager.</p>
+        </article>
+        <article class="info-card">
+          <h3>OpenAI is optional</h3>
+          <p>OpenAI is preselected for new installs, but requires your own API key. OpenAI scans send receipt images or PDFs (saved HTML is converted to a text-only PDF). Matching and categorization send relevant receipt and transaction fields, not files. Categorization also sends the available expense types. Use cloud processing only if your organization's policy permits it.</p>
+        </article>
       </div>
-      <div class="step">
-        <div class="step-number">2</div>
-        <div class="step-content">
-          <h3>Scan &amp; match</h3>
-          <p>The app imports card transactions from Oracle and looks for matching receipts. The activity banner shows what's running and lets you cancel or open the Activity panel.</p>
-        </div>
+      <p class="section-note"><a href="{{ repo_url }}#how-it-works--what-it-does-with-your-data">Read the full data-handling details on GitHub</a>.</p>
+    </div>
+  </section>
+
+  <section class="page-section" id="requirements" aria-labelledby="requirements-title">
+    <div class="container">
+      <header class="section-heading">
+        <p class="eyebrow">Requirements &amp; setup</p>
+        <h2 id="requirements-title">Make room for the local model</h2>
+        <p>These are the minimums for running Expense Automator, its browser, and Local Qwen together. Leave extra space for receipts and future updates.</p>
+      </header>
+      <dl class="requirements-summary three-up">
+        <div><dt>RAM minimum</dt><dd>16 GB</dd></div>
+        <div><dt>Free disk space minimum</dt><dd>5 GB</dd></div>
+        <div><dt>Initial model download</dt><dd>About 1.6 GB</dd></div>
+      </dl>
+      <div class="two-up">
+        <article class="info-card platform-card">
+          <h3>macOS</h3>
+          <p>macOS 12 Monterey or later, Apple Silicon or Intel.</p>
+          <a href="{{ url_for('macos_setup') }}">Download and set up on macOS</a>
+        </article>
+        <article class="info-card platform-card">
+          <h3>Windows</h3>
+          <p>Windows 10 or later, 64-bit (x86_64).</p>
+          {% if windows_url %}
+          <a href="{{ windows_url }}">Download the Windows installer</a>
+          {% else %}
+          <a href="{{ repo_url }}/releases/latest">Find the Windows installer on GitHub</a>
+          {% endif %}
+        </article>
       </div>
-      <div class="step">
-        <div class="step-number">3</div>
-        <div class="step-content">
-          <h3>Review &amp; submit</h3>
-          <p>Check the matches, adjust anything that looks off, then hit submit. The app fills every form field and attaches the receipts for you.</p>
-        </div>
+      <div class="setup-note">
+        <h3>On your first launch</h3>
+        <p>Enter your Oracle portal URL in <strong>Settings</strong>. Under <strong>Receipt AI</strong>, choose <strong>Install local Qwen</strong>. The app verifies the download and runs a built-in test receipt. Choose <strong>Local Qwen</strong> as your provider when you start a scan. No separate model server or API key is needed.</p>
       </div>
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- ─── Privacy ───────────────────────────────────────────── -->
-<section class="privacy">
-  <div class="container">
-    <h2>Privacy &amp; security</h2>
-    <div class="privacy-grid">
-      <div class="privacy-item">
-        <strong>Local storage</strong>
-        <p>The app keeps its own data on your machine. On-device receipt processing does not upload data. OpenAI mode and optional AI expense-type suggestions send relevant data to OpenAI. Update checks use GitHub.</p>
-      </div>
-      <div class="privacy-item">
-        <strong>Keychain storage</strong>
-        <p>Passwords are stored in your OS keychain (macOS Keychain / Windows Credential Manager) — never in plain text.</p>
-      </div>
-      <div class="privacy-item">
-        <strong>Open source</strong>
-        <p>Every line of code is public. Audit it yourself or have someone you trust review it.</p>
+  <section class="page-section section-tint" id="faq" aria-labelledby="faq-title">
+    <div class="container">
+      <header class="section-heading">
+        <p class="eyebrow">FAQ</p>
+        <h2 id="faq-title">Good to know before your first report</h2>
+      </header>
+      <div class="faq-list">
+        <details>
+          <summary>Do I need internet access or an API key?</summary>
+          <p>Local Qwen needs internet for its initial download, then scans and matches on your device without an API key or usage charges. Downloads, update checks, and Oracle access still need a network connection. If you choose OpenAI instead, you need an API key and may incur usage charges.</p>
+        </details>
+        <details>
+          <summary>What if my receipt and card charge are in different currencies?</summary>
+          <p>Matching looks for a stated charge in the transaction's currency, such as a converted card payment printed on the receipt. It never guesses an exchange rate. For a manual cash expense in a foreign currency, enter the actual exchange rate and verify it before submitting.</p>
+        </details>
+        <details>
+          <summary>How does location help with matching?</summary>
+          <p>If two receipts have similar evidence, local matching can compare the printed seller location with merchant details from Oracle. When coordinates are available, it can also check photo GPS for a tie, but only if the photo was taken on the printed purchase date. The app does not save that photo GPS in the scan results or pass it to the model.</p>
+        </details>
+        <details>
+          <summary>What if a scan or match is wrong?</summary>
+          <p>Start with a small batch. Check extracted fields against the receipt in Documents, then review possible matches and suggested expense details in Matching. You can select a different receipt or leave an uncertain charge unresolved instead of accepting it.</p>
+        </details>
+        <details>
+          <summary>How do I get more useful expense descriptions?</summary>
+          <p>Turn on <strong>Generate rich descriptions</strong> in <strong>Settings &rarr; Receipt AI</strong>. The app can use printed items, quantities, and location to suggest a justification for a matched charge. Review it and add any required business purpose before submitting.</p>
+        </details>
+        <details>
+          <summary>Does the app send usage statistics?</summary>
+          <p>The download site does not collect usage statistics about expense reports. In app versions that support optional usage reporting, it is off by default. If a separate private collector is configured and you opt in, it receives only an estimated time saved and whether this is the installation's first reported use. It stores running totals, not receipts, transaction details, or report identifiers.</p>
+        </details>
+        <details>
+          <summary>Is this an official Oracle or employer tool?</summary>
+          <p>No. Expense Automator is an independent open-source project. You need access to your organization's Oracle expense portal and permission to use automation and your chosen receipt processing mode. Follow your organization's expense and data-handling policies.</p>
+        </details>
       </div>
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- ─── Requirements ─────────────────────────────────────── -->
-<section class="requirements">
-  <div class="container">
-    <h2>System requirements</h2>
-    <div class="req-grid">
-      <div class="req-card">
-        <h3>macOS</h3>
-        <ul>
-          <li>macOS 12 Monterey or later</li>
-          <li>Apple Silicon or Intel</li>
-          <li>~300 MB disk space</li>
-        </ul>
+  <section class="page-section get-help" id="help" aria-labelledby="help-title">
+    <div class="container">
+      <header class="section-heading">
+        <p class="eyebrow">Support &amp; contributions</p>
+        <h2 id="help-title">Get help or help make it better</h2>
+        <p>Need help getting started, found a bug, or have an idea? Join the conversation on GitHub. Code and documentation contributions are welcome.</p>
+      </header>
+      <div class="section-actions">
+        <a class="btn btn-primary" href="{{ repo_url }}/discussions/new?category=q-a">Ask a question</a>
+        <a class="btn btn-secondary" href="{{ repo_url }}/issues/new/choose">Report a problem</a>
+        <a class="btn btn-secondary" href="{{ repo_url }}/discussions/new?category=ideas">Share feedback</a>
       </div>
-      <div class="req-card">
-        <h3>Windows</h3>
-        <ul>
-          <li>Windows 10 or later</li>
-          <li>64-bit (x86_64)</li>
-          <li>~300 MB disk space</li>
-        </ul>
+      <div class="section-actions support-links">
+        <a href="{{ repo_url }}">Browse the source code</a>
+        <a href="{{ repo_url }}/blob/main/CONTRIBUTING.md">Learn how to contribute</a>
       </div>
+      <p class="section-note">GitHub posts are public. Include your app version, operating system, and steps to reproduce, but use fictional examples. Keep real receipts, expense details, internal URLs, and credentials out of posts and attachments.</p>
     </div>
-  </div>
-</section>
+  </section>
+</main>
 
-<!-- ─── Footer ────────────────────────────────────────────── -->
 <footer>
-  <div class="container">
-    <p>
-      <a href="https://github.com/elijah286/expense-automation" target="_blank" rel="noopener">Source on GitHub</a>
-    </p>
+  <div class="container footer-inner">
+    <p>Expense Automator &middot; Independent and open source</p>
+    <a href="#download">Back to downloads &uarr;</a>
   </div>
 </footer>
 
