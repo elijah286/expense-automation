@@ -7187,11 +7187,26 @@ def page_matching(request: Request):
             if queue != previous:
                 _render_all()
 
-        def _accept_match(lid: str):
-            svc.approve_match(lid)
+        def _accept_match(item: MatchReviewItem) -> None:
+            lid = item.transaction.line_id
+            source = item.receipt.source_file if item.receipt else None
+            try:
+                if source is None:
+                    svc.approve_matches([lid], displayed_receipts={lid: None})
+                else:
+                    svc.approve_match(lid, expected_receipt=source)
+            except OSError as exc:
+                ui.notify(f"Could not approve this item: {exc}", type="negative")
+                return
             _refresh_matches()
-            if any(q.transaction.line_id == lid and q.transaction.approved for q in queue):
-                ui.notify("Match accepted", type="positive")
+            if any(
+                q.transaction.line_id == lid and q.transaction.approved
+                and (q.transaction.matched_receipt == source if source is not None else q.transaction.receipt_missing)
+                for q in queue
+            ):
+                ui.notify("Match accepted" if source is not None else "Item approved without a receipt", type="positive")
+            elif source is None:
+                ui.notify("Could not approve this item. Check that it is still marked as receipt missing.", type="negative")
             else:
                 ui.notify("Could not accept match: no matched receipt is available", type="negative")
 
@@ -7309,13 +7324,18 @@ def page_matching(request: Request):
                 ui.notify("Select one or more items first", type="warning")
                 return
             displayed = {
-                q.transaction.line_id: doc.source_file
-                for q in queue if q.transaction.line_id in sel and (doc := q.display_receipt)
+                q.transaction.line_id: doc.source_file if doc else None
+                for q in queue if q.transaction.line_id in sel
+                and ((doc := q.display_receipt) or q.transaction.receipt_missing)
             }
-            count = svc.approve_matches(list(displayed), displayed_receipts=displayed)
+            try:
+                count = svc.approve_matches(list(displayed), displayed_receipts=displayed)
+            except OSError as exc:
+                ui.notify(f"Could not approve the selected items: {exc}", type="negative")
+                return
             _refresh_matches()
             skipped = len(sel - {q.transaction.line_id for q in queue if q.transaction.approved})
-            message = f"Approved {count} selected match{'es' if count != 1 else ''}"
+            message = f"Approved {count} selected item{'s' if count != 1 else ''}"
             if skipped:
                 prefix = f"{message}. " if count else ""
                 transactions = "transaction" if skipped == 1 else "transactions"
@@ -7326,7 +7346,7 @@ def page_matching(request: Request):
             elif count:
                 ui.notify(message, type="positive")
             else:
-                ui.notify("All selected matches are already approved", type="info")
+                ui.notify("All selected items are already approved", type="info")
 
         def _do_bulk_unapprove_selected():
             sel = list(state["selected_lids"])
@@ -7563,6 +7583,13 @@ def page_matching(request: Request):
                                     _scanned_text(doc.vendor or doc.filename, doc.vendor_english, "truncate")
                             else:
                                 ui.label("\u2014").classes("text-slate-300")
+                                if t.receipt_missing:
+                                    with ui.element("span").classes("inline-flex shrink-0").props(
+                                        'role=img aria-label="Approved without receipt"'
+                                    ).tooltip("Approved without receipt") as approved_icon:
+                                        ui.icon("verified", color="positive")
+                                    approved_icon.set_visibility(t.approved)
+                                    row_approval_icons[t.line_id] = approved_icon
 
                         with ui.element("div").props("data-ea-column=missing").style("text-align:center"):
                             if t.receipt_missing:
@@ -7820,17 +7847,18 @@ def page_matching(request: Request):
                         )
 
                     with ui.row().classes("items-center gap-2 flex-wrap"):
-                        if item.receipt:
+                        if item.receipt or t.receipt_missing:
                             accept_btn = ui.button(
-                                "Accept", icon="check", on_click=lambda: _accept_match(lid),
+                                "Accept", icon="check", on_click=lambda: _accept_match(item),
                             ).props(
                                 "color=positive no-caps outline size=sm"
                             ).classes("action-btn")
-                            ui.button(
-                                "Reject", icon="close", on_click=lambda: _reject_match(lid),
-                            ).props(
-                                "color=negative no-caps outline size=sm"
-                            ).classes("action-btn")
+                            if item.receipt:
+                                ui.button(
+                                    "Reject", icon="close", on_click=lambda: _reject_match(lid),
+                                ).props(
+                                    "color=negative no-caps outline size=sm"
+                                ).classes("action-btn")
 
                             def _update_approval(approved: bool):
                                 accept_btn.set_text("Accepted" if approved else "Accept")
@@ -7940,9 +7968,9 @@ def page_matching(request: Request):
             if not item:
                 return
 
-            if key == "a" and item.receipt:
+            if key == "a" and (item.receipt or item.transaction.receipt_missing):
                 if not item.transaction.approved:
-                    _accept_match(item.transaction.line_id)
+                    _accept_match(item)
             elif key == "r" and item.receipt:
                 _reject_match(item.transaction.line_id)
             elif e.key.arrow_down or key == "j" or e.key.arrow_up or key == "k":

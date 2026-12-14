@@ -476,6 +476,17 @@ class SubmissionServiceTests(unittest.TestCase):
         self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
         self.assertEqual(ReportSubmitter._step2_line_locator(payload.lines[0]), (2, 4))
 
+    def test_missing_receipt_approval_survives_preparation_without_an_attachment(self):
+        self.assertEqual(self.service.approve_matches(["p0:r1"]), 1)
+        self.assertEqual(self.service.prepare_report_for_submission(self.group.id)["receipt_missing_marked"], 1)
+        self.assertTrue(self.service.get_transactions()[0].approved)
+
+        self.service.run_submission(self.group.id)
+
+        [line] = self.submitter.submit.call_args.args[1].lines
+        self.assertTrue(line.receipt_missing)
+        self.assertIsNone(line.receipt_path)
+
     def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"
         receipt.write_bytes(b"synthetic receipt")

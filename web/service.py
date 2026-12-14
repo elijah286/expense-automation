@@ -16,7 +16,7 @@ import shutil
 import threading
 import uuid as _uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -778,6 +778,8 @@ class ExpenseService:
             best = str(m.get("best_receipt") or "").strip()
             has_file = _receipt_file_exists(best)
             reason = str(m.get("reason", "")).strip()
+            receipt_missing = _receipt_missing_marked(m.get("reason"))
+            approval = approved.get(lid, {})
             checked = (
                 bool(best or m.get("receipt_assessment") or m.get("review_receipts"))
                 or m.get("decision") in ("review", "no_match")
@@ -822,11 +824,14 @@ class ExpenseService:
                 matched_receipt=best,
                 has_rejections=lid in rejected,
                 receipt_unavailable=bool(best and not has_file),
-                receipt_missing=_receipt_missing_marked(m.get("reason")),
+                receipt_missing=receipt_missing,
                 expense_type=etype,
                 rich_description=description,
                 description_overridden=isinstance(line.get("description_override"), str),
-                approved=has_file and approval_matches_receipt(m, approved.get(lid, {})),
+                approved=(
+                    approval.get("receipt_missing") is True if receipt_missing
+                    else has_file and approval_matches_receipt(m, approval)
+                ),
                 auto_match_eligible=_auto_match_eligible(has_file, m.get("reason")),
                 report_id=rid,
                 report_name=rname,
@@ -913,7 +918,11 @@ class ExpenseService:
         approved = {
             lid: approval for lid, approval in load_approved_matches(self.app_dir).items()
             if not inactive(str(approval.get("source_file") or ""))
-            and (not checking or lid not in checking or approval_matches_receipt(matches.get(lid, {}), approval))
+            and (
+                _receipt_missing_marked(matches.get(lid, {}).get("reason"))
+                if approval.get("receipt_missing") is True
+                else (not checking or lid not in checking or approval_matches_receipt(matches.get(lid, {}), approval))
+            )
         }
         draft_keys = {lid for lid in matches.keys() | approved.keys() if lid.startswith(MANUAL_MATCH_PREFIX)}
         if draft_keys:
@@ -1237,14 +1246,18 @@ class ExpenseService:
     # Writes
     # ------------------------------------------------------------------
 
-    def approve_match(self, line_id: str) -> None:
-        self.approve_matches([line_id])
+    def approve_match(self, line_id: str, *, expected_receipt: str | None = None) -> None:
+        self._approve_receipts([line_id], expected_receipt=expected_receipt)
 
-    def approve_matches(self, line_ids: list[str], *, displayed_receipts: dict[str, str] | None = None) -> int:
+    def approve_matches(
+        self, line_ids: list[str], *, displayed_receipts: Mapping[str, str | None] | None = None,
+    ) -> int:
+        """Approve selected links or suggestions; a displayed value of None means marked missing."""
         return self._approve_receipts(line_ids, displayed_receipts=displayed_receipts)
 
     def _approve_receipts(
-        self, line_ids: list[str] | None, *, displayed_receipts: dict[str, str] | None = None,
+        self, line_ids: list[str] | None, *, displayed_receipts: Mapping[str, str | None] | None = None,
+        expected_receipt: str | None = None,
     ) -> int:
         """Approve selected matches, or only high-confidence ones when no selection is supplied."""
         with self._state_lock:
@@ -1257,24 +1270,35 @@ class ExpenseService:
             if line_ids is None or displayed_receipts is not None:
                 scans = load_analyses_snapshot(self.app_dir)
             library: dict[str, dict[str, Any] | None] | None = None
+            by_id = {str(line.get("line_id") or "").strip(): line for line in lines}
             if displayed_receipts is not None:
-                by_id = {str(line.get("line_id") or "").strip(): line for line in lines}
                 state = self._read_receipt_library()
                 rejected = state.get("rejected_receipts") or {}
             updates = {}
+            missing_count = 0
             selected = matches.keys() if line_ids is None else line_ids
             for line_id in selected:
                 lid = str(line_id).strip()
+                if not lid or (displayed_receipts is not None and lid not in displayed_receipts):
+                    continue
+                shown = displayed_receipts[lid] if displayed_receipts is not None else None
                 match = matches.get(lid, {})
+                if _receipt_missing_marked(match.get("reason")):
+                    if (line_ids is not None and lid in by_id and shown is None and expected_receipt is None
+                            and approved.get(lid, {}).get("receipt_missing") is not True):
+                        approved[lid] = {"approved": True, "receipt_missing": True}
+                        missing_count += 1
+                    continue
                 best = str(match.get("best_receipt") or "").strip()
+                if expected_receipt is not None and best != expected_receipt:
+                    continue
                 if displayed_receipts is not None:
-                    shown = displayed_receipts.get(lid)
                     if not shown or (best and shown != best):
                         continue
                     if not best:
                         line = by_id.get(lid)
                         paths = match.get("review_receipts")
-                        if (not line or lid in approved or _receipt_missing_marked(match.get("reason"))
+                        if (not line or lid in approved
                                 or match.get("reason") == "Rejected by user."
                                 or not isinstance(paths, list) or shown not in paths or not _receipt_file_exists(shown)):
                             continue
@@ -1313,7 +1337,7 @@ class ExpenseService:
                             **details,
                             **({"receipt_payment": payment} if payment else {}),
                         }
-                if not lid or not _receipt_file_exists(best) or approval_matches_receipt(match, approved.get(lid, {})):
+                if not _receipt_file_exists(best) or approval_matches_receipt(match, approved.get(lid, {})):
                     continue
                 if line_ids is None or displayed_receipts is not None:
                     reserved = receipt_reservations(
@@ -1327,20 +1351,22 @@ class ExpenseService:
                 saved = load_receipt_line_matches(self.app_dir)
                 saved.update(updates)
                 save_receipt_line_matches(self.app_dir, saved)
+            if updates or missing_count:
                 save_approved_matches(self.app_dir, approved)
-            return len(updates)
+            return len(updates) + missing_count
 
     def unapprove_matches(self, line_ids: list[str]) -> int:
-        approved = load_approved_matches(self.app_dir)
-        count = 0
-        for line_id in line_ids:
-            lid = str(line_id).strip()
-            if lid in approved:
-                approved.pop(lid, None)
-                count += 1
-        if count:
-            save_approved_matches(self.app_dir, approved)
-        return count
+        with self._state_lock:
+            approved = load_approved_matches(self.app_dir)
+            count = 0
+            for line_id in line_ids:
+                lid = str(line_id).strip()
+                if lid in approved:
+                    approved.pop(lid, None)
+                    count += 1
+            if count:
+                save_approved_matches(self.app_dir, approved)
+            return count
 
     def reject_matches(self, line_ids: list[str]) -> int:
         count = 0
@@ -1394,10 +1420,12 @@ class ExpenseService:
         """Flag a transaction as 'receipt missing' so it can proceed without a receipt file."""
         with self._state_lock:
             matches = load_receipt_line_matches(self.app_dir)
+            previous = matches.get(line_id, {})
+            if _receipt_missing_marked(previous.get("reason")):
+                return
             lines, _ = load_expense_lines_cache(self.app_dir)
             line = next((row for row in lines if row.get("line_id") == line_id), {})
             options = self.get_portal_expense_types()
-            previous = matches.get(line_id, {})
             # Do not carry a category inferred from a discarded receipt into this charge.
             category = _transaction_type(
                 line, {} if previous.get("best_receipt") or previous.get("review_receipts") else previous,
@@ -1416,11 +1444,15 @@ class ExpenseService:
                 save_approved_matches(self.app_dir, approved)
 
     def unmark_receipt_missing(self, line_id: str) -> None:
-        """Remove the 'receipt missing' flag so the item requires a receipt again."""
+        """Remove the missing flag and its approval so the item requires a receipt again."""
         with self._state_lock:
             matches = load_receipt_line_matches(self.app_dir)
             entry = matches.get(line_id, {})
             if _receipt_missing_marked(entry.get("reason")):
+                approved = load_approved_matches(self.app_dir)
+                if approved.get(line_id, {}).get("receipt_missing") is True:
+                    approved.pop(line_id)
+                    save_approved_matches(self.app_dir, approved)
                 matches.pop(line_id, None)
                 save_receipt_line_matches(self.app_dir, matches)
 
@@ -1919,7 +1951,7 @@ class ExpenseService:
             for lid, match in staged.items():
                 if best := match.get("best_receipt"):
                     approved[lid] = {"source_file": best, "approved": True, **payment_reference(match)}
-                else:
+                elif approved.get(lid, {}).get("receipt_missing") is not True:
                     approved.pop(lid, None)
             matches.update(staged)
             save_receipt_line_matches(self.app_dir, matches)

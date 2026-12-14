@@ -492,8 +492,12 @@ through the panel.
 In the Matching receipt panel, outlined **Accept** and **Reject** buttons are actions,
 not selected states. Accepting changes the button to **Accepted** and updates approval
 counts without navigating away, advancing selection, or resetting the receipt preview.
-Use **Unapprove** to undo acceptance. Rejecting clears the match and shows **Rejected**
-while keeping the transaction selected. The **A** / **R** shortcuts use the same behavior.
+Items marked **Receipt Missing** can also be accepted in the panel or with bulk
+**Approve**. They show an approval check without attaching a receipt. Bulk approval
+still skips unmarked rows without an available receipt. **Unapprove** leaves the
+missing flag in place; **Undo Receipt Missing** clears the flag and its approval.
+Rejecting clears the match and shows **Rejected** while keeping the transaction
+selected. The **A** / **R** shortcuts use the same behavior.
 Scan results and review actions such as approving a suggestion or marking a
 receipt missing keep the current row order and scroll position. Active filters
 still hide rows that no longer qualify. If an update makes the current sort

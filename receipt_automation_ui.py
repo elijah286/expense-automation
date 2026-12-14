@@ -9952,6 +9952,8 @@ class ReceiptAutomationUI:
         missing_logged = 0
         stage_fail_logged = 0
         for lid, block in sorted(approved.items(), key=lambda x: x[0]):
+            if block.get("receipt_missing") is True:
+                continue
             raw_source = str(block.get("source_file", "") or "").strip()
             raw_name = Path(raw_source).name if raw_source else ""
             raw_low = raw_name.lower()

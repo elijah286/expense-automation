@@ -1326,10 +1326,11 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             expect(evaluating).to_have_count(0)
             expect(waiting).to_have_count(0)
 
-    def test_matching_row_check_only_marks_an_approved_receipt(self):
+    def test_matching_row_check_marks_approved_receipts_and_approved_missing_items(self):
         with self._documents_page(count=3, include_linked=True) as page:
             page.goto("/matching")
-            row = page.locator(".match-grid").filter(has_text="Cafe 000")
+            table = page.get_by_role("region", name="Matches table")
+            row = table.locator(".match-grid").filter(has_text="Cafe 000")
             cell = row.locator(".match-receipt-cell")
             approved = cell.get_by_role("img", name="Approved receipt match", exact=True)
             thumbnail = cell.locator(".receipt-thumbnail img")
@@ -1337,15 +1338,28 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             source = thumbnail.get_attribute("src")
             expect(approved).to_be_hidden()
             expect(cell.get_by_role("img", name="Scanned", exact=True)).to_have_count(0)
-            row.get_by_role("checkbox").click()
+            missing = table.locator(".match-grid").filter(has_text="Other card charge")
+            missing.get_by_text("Other card charge", exact=True).click()
+            rail = page.get_by_role("complementary", name="Match details")
+            rail.get_by_role("button", name="Receipt Missing", exact=True).click()
+            expect(missing.get_by_text("Receipt marked missing", exact=True)).to_be_visible()
+            approved_missing = missing.get_by_role("img", name="Approved without receipt", exact=True)
+            expect(approved_missing).to_be_hidden()
+
+            table.get_by_role("checkbox", name="Select all matches").click()
             page.get_by_role("button", name="Approve selected", exact=True).click()
+            expect(page.get_by_role("button", name="Approved (2)", exact=True)).to_be_visible()
             expect(approved).to_be_visible()
             expect(thumbnail).to_have_attribute("src", source)
+            expect(approved_missing).to_be_visible()
+            expect(missing.locator(".receipt-thumbnail")).to_have_count(0)
             page.reload()
             expect(approved).to_be_visible()
+            expect(approved_missing).to_be_visible()
             row.get_by_role("checkbox").click()
             page.get_by_role("button", name="Unapprove selected", exact=True).click()
             expect(approved).to_be_hidden()
+            expect(approved_missing).to_be_visible()
 
     def test_manual_match_description_is_an_editable_draft_and_duplicate_requires_confirmation(self):
         with self._documents_page(count=3, include_linked=True, scan_mode="local") as page:

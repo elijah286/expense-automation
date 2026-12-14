@@ -17,6 +17,7 @@ from starlette.requests import Request
 
 from expense_lines_cache import (
     load_approved_matches,
+    load_expense_lines_cache,
     load_receipt_line_matches,
     save_analyses_snapshot,
     save_expense_lines_cache,
@@ -439,8 +440,10 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(description.value, "Dinner in Munich")
         self.assertFalse(self.button("Save details").enabled)
 
-    async def test_bulk_approve_links_the_shown_suggestion_and_reports_skipped_rows(self):
+    async def test_bulk_approve_accepts_a_suggestion_and_marked_missing_but_skips_unmarked(self):
         path = str(self.receipt_path)
+        lines, _ = load_expense_lines_cache(self.data_dir)
+        save_expense_lines_cache(self.data_dir, lines + [{"line_id": "three", "merchant_name": "Unmatched merchant"}])
         save_receipt_line_matches(self.data_dir, {
             "one": {"review_receipts": [path], "suggestion_scores": {path: 72}},
             "two": {"reason": "Marked as receipt missing by user."},
@@ -453,9 +456,13 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
             select_all.set_value(True)
         self.click(self.button("Approve"))
         await asyncio.sleep(0)
-        self.assertEqual(load_approved_matches(self.data_dir), {"one": {"source_file": path, "approved": True}})
+        approvals = load_approved_matches(self.data_dir)
+        self.assertEqual(set(approvals), {"one", "two"})
+        self.assertEqual(approvals["one"]["source_file"], path)
+        self.assertFalse(approvals["two"].get("source_file"))
+        self.assertIn("2/3 approved", self.labels())
         self.notify.assert_called_with(
-            "Approved 1 selected match. Skipped 1 selected transaction. Review the receipts for those rows.",
+            "Approved 2 selected items. Skipped 1 selected transaction. Review the receipts for those rows.",
             type="warning",
         )
 
@@ -474,6 +481,37 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.poll()
         self.assertIs(self.preview(), preview)
         self.navigate.assert_not_called()
+
+    async def test_approval_and_missing_flag_can_be_undone_independently(self):
+        self.service.mark_receipt_missing("one")
+        self.build_page()
+        self.click(self.button("Accept"))
+        self.assertFalse(self.button("Accepted").enabled)
+        self.assertIn("1/2 approved", self.labels())
+
+        self.click(self.button("Unapprove"))
+        self.assertTrue(self.button("Accept").enabled)
+        self.assertIn("Receipt Missing", self.labels())
+
+        self.key("a")
+        self.click(self.button("Mark Missing"))
+        self.assertFalse(self.button("Accepted").enabled)
+        self.click(self.button("Undo Receipt Missing"))
+        self.assertNotIn("one", load_approved_matches(self.data_dir))
+        self.assertIn("0/2 approved", self.labels())
+
+    async def test_stale_missing_receipt_approval_does_not_accept_a_new_link(self):
+        linked_matches = load_receipt_line_matches(self.data_dir)
+        self.service.mark_receipt_missing("one")
+        self.build_page()
+        self.service.unmark_receipt_missing("one")
+        save_receipt_line_matches(self.data_dir, linked_matches)
+
+        self.click(self.button("Accept"))
+
+        self.assertEqual(load_approved_matches(self.data_dir), {})
+        self.assertEqual(self.notify.call_args.kwargs["type"], "negative")
+        self.assertTrue(self.button("Accept").enabled)
 
     async def test_keyboard_accept_and_reject_keep_transaction_selected(self):
         preview = self.preview()
