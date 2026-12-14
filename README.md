@@ -78,7 +78,9 @@ For example, a statement with a zero balance can still show a dated payment
 that covers the charges. If the reader cannot verify the document, the
 selected scanner handles it. When a seller name is unclear, the reader can
 check a printed provider name against the host of a link in the PDF. It
-never opens the link.
+never opens the link. It can also fill a missing ride provider on a new or
+previously scanned PDF when the fare, printed domain, and rider and support
+links agree. It leaves manual seller edits unchanged.
 
 For French invoices issued on a supplier's behalf, the reader can use the
 transaction date and euro amounts in the item table when the issuer and

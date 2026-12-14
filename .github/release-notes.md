@@ -1,9 +1,7 @@
-# Unreleased
+# v1.17.9
 
-- See a short explanation when Oracle pauses. Expand details in Activity or copy the full message for troubleshooting.
-- Show the ride provider on new and previously scanned PDFs when the fare, printed domain and rider and support links agree. Conflicting documents and manual vendor edits stay unchanged.
-
-# v1.17.8
-
-- Generate one editable description from a manually matched receipt, even if it is unscanned or spans multiple pages.
-- Keep the linked receipt, expense type, and approval unchanged when generating a description.
+- Verify card charges across every Oracle page before selecting them.
+- Continue with verified charges when others are unavailable in Oracle, and list the skipped charges in Activity.
+- Keep skipped charges and their receipts in the app when marking a partial report as submitted.
+- Recover missing ride providers on new and saved PDF scans when the fare, printed domain, and rider and support links agree.
+- See short explanations when Oracle pauses. Expand or copy the full diagnostics in Activity.
