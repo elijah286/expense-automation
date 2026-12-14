@@ -415,6 +415,18 @@ class ManualEntryBrowserTests(unittest.TestCase):
                     self.card_submitter()._step3_scan_line_numbers()
                 self.assertEqual(self.page.locator("select").first.input_value(), "Select")
 
+    def test_identical_charges_can_share_one_receipt_only_with_identical_edits(self):
+        line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging",
+                              receipt_path="statement.pdf")
+        self.page.set_content(CARD_FIXTURE.replace("13-Jul-2026", "12-Jul-2026"))
+        other = replace(line, line_id="second")
+        with self.assertRaisesRegex(RuntimeError, "Could not uniquely identify"):
+            self.card_submitter()._apply_expense_types_step3([line, replace(other, description="Other")])
+        self.assertEqual(self.page.locator("select").first.input_value(), "Select")
+        assigned, applied = self.card_submitter()._apply_expense_types_step3([line, other])
+        self.assertEqual(assigned, {1: line, 2: other})
+        self.assertEqual(set(applied), {"room", "second"})
+
     def test_card_details_refuse_ambiguous_rows_and_nonexact_options(self):
         line = SubmissionLine("room", "Marriott", "2026-07-12", "45.50", "EUR", "Corporate lodging")
         self.page.set_content(CARD_FIXTURE.replace("13-Jul-2026", "12-Jul-2026"))
@@ -526,6 +538,31 @@ class SubmissionServiceTests(unittest.TestCase):
                 self.assertEqual(payload.lines[-1].receipt_path, str(receipt))
 
         self.assertEqual(self.service.get_expense_report_groups(), [replace(self.group, line_ids=["p0:r1"])])
+
+    def test_resuming_after_card_review_keeps_excluded_charges_out_of_the_draft(self):
+        lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [
+            *lines, {"line_id": "other", "merchant_name": "Inn", "expense_type_override": "Hotel"},
+        ])
+        self.service.mark_receipt_missing("other")
+        confirm = Mock(return_value=True)
+        self.service.run_submission(self.group.id, confirm_partial=confirm)
+        self.assertIsNone(self.submitter.submit.call_args.args[1].confirm_partial)
+
+        def interrupted(url, payload, **kwargs):
+            self.assertIs(payload.confirm_partial, confirm)
+            payload.lines = [line for line in payload.lines if line.line_id != "other"]
+            raise RuntimeError("Disconnected after Step 2")
+
+        self.submitter.submit.side_effect = interrupted
+        with self.assertRaisesRegex(RuntimeError, "Disconnected"):
+            self.service.run_submission("", confirm_partial=confirm)
+        self.submitter.submit.side_effect = None
+        self.submitter.submit.return_value = {"submitted": False}
+        result = self.service.run_submission("")
+        self.assertEqual(result["excluded_card_line_ids"], ["other"])
+        self.assertEqual([line.line_id for line in self.submitter.submit.call_args.args[1].lines], ["p0:r1"])
+        self.assertEqual(self.service.get_report_readiness("").total_lines, 2)
 
     def test_resuming_all_reuses_the_oracle_draft_only_for_the_same_lines(self):
         self.submitter.submit.side_effect = RuntimeError("Oracle paused")

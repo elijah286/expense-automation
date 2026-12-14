@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import re
 import shutil
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -22,7 +24,7 @@ from typing import Any
 
 from playwright.sync_api import Error as PlaywrightError, Frame
 
-from browser.reliability import OracleOperationCancelled
+from browser.reliability import CardSelectionReview, OracleOperationCancelled
 from browser.scraper import TransactionScraper, _blob_shows_wizard_step
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 from expense_match_normalize import normalize_date_for_match, normalize_merchant
@@ -60,6 +62,7 @@ class SubmissionPayload:
     approver: str
     lines: list[SubmissionLine] = field(default_factory=list)
     manual_lines: list[ManualSubmissionLine] = field(default_factory=list)
+    confirm_partial: Callable[[CardSelectionReview], bool] | None = None
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -79,6 +82,25 @@ def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
     if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text):
         return None
     return Decimal(text.replace(",", "")), currency or embedded
+
+
+def _charge_key(merchant: str, date: str, amount: str, currency: str) -> tuple[str, str, Decimal, str]:
+    value = _card_amount(amount, currency)
+    if not merchant.strip() or not date.strip() or not value:
+        raise RuntimeError(f"Could not verify the transaction for {merchant} on {date} ({amount} {currency}).")
+    return normalize_merchant(merchant), normalize_date_for_match(date), *value
+
+
+def _line_key(line: SubmissionLine) -> tuple[str, str, Decimal, str]:
+    return _charge_key(line.merchant_name, line.transaction_date, line.amount, line.currency)
+
+
+def _interchangeable(lines: list[SubmissionLine]) -> bool:
+    """Only identical Oracle edits and attachments can safely be assigned in either order."""
+    return len({
+        (line.expense_type, line.description, line.description_overridden, line.receipt_missing, line.receipt_path)
+        for line in lines
+    }) == 1
 
 
 def _is_step3_transaction(row: dict, line: SubmissionLine) -> bool:
@@ -307,824 +329,111 @@ class ReportSubmitter(TransactionScraper):
             return (None, None)
         return (int(m.group(1)), int(m.group(2)))
 
-    _SELECT_TRANSACTIONS_ON_PAGE_JS = """
-(payload) => {
-    const targets = Array.isArray(payload?.targets) ? payload.targets : [];
-    const clean = (v) => (v || '').replace(/\\s+/g, ' ').trim();
-    const norm = (v) => clean(v).toLowerCase();
-    const merchantKey = (v) => norm(v).replace(/[^a-z0-9]+/g, ' ').replace(/\\s+/g, ' ').trim();
-    const amountNum = (v) => {
-        const s = String(v || '').replace(/[^0-9.+-]/g, '');
-        if (!s) return null;
-        const n = Number(s);
-        return Number.isFinite(n) ? n : null;
-    };
-    const monthMap = {
-        jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
-        may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
-        september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
-    };
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const dateKey = (v) => {
-        const s = norm(v).replace(/,/g, ' ');
-        if (!s) return '';
-        let m = s.match(/^(\\d{1,2})[-/\\s]([a-z]{3,9})[-/\\s](\\d{2,4})$/i);
-        if (m) {
-            const d = Number(m[1]);
-            const mo = monthMap[String(m[2]).toLowerCase()] || 0;
-            let y = Number(m[3]);
-            if (y < 100) y += 2000;
-            if (mo > 0 && d > 0) return `${y}-${pad2(mo)}-${pad2(d)}`;
-        }
-        m = s.match(/^(\\d{4})[-/\\s](\\d{1,2})[-/\\s](\\d{1,2})$/);
-        if (m) return `${Number(m[1])}-${pad2(Number(m[2]))}-${pad2(Number(m[3]))}`;
-        return s.replace(/\\s+/g, ' ');
-    };
-    const isVisible = (el) => {
-        const st = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-    };
-    let best = null;
-    let score = -1;
-    for (const table of document.querySelectorAll('table')) {
-        const hr = table.querySelector('thead tr') || table.querySelector('tr');
-        if (!hr) continue;
-        const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-        const isMerch = (t) => t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier');
-        const hasM = ht.some(isMerch);
-        let s = hasM ? 4 : 0;
-        const di = ht.findIndex(t => /\\bdate\\b/.test(t) || t.includes('trans date') || t.includes('transaction date') || t.includes('post date'));
-        const ai = ht.findIndex(t => /\\bamount\\b/.test(t) || t.includes('amt'));
-        if (di >= 0) s += 2;
-        if (ai >= 0) s += 3;
-        if (table.querySelector('input[type="checkbox"]')) s += 1;
-        if (s > score) { score = s; best = { table, mi: ht.findIndex(isMerch), di, ai }; }
+    # Re-read the same table in the same frame immediately before clicking.
+    # Never use a cached row number to identify a charge, or click a header.
+    _SYNC_CARD_SELECTION_JS = """
+({expected, wanted}) => {
+    const read = """ + TransactionScraper._STEP2_CREDIT_TABLE_SNAPSHOT_JS + """;
+    const live = read();
+    if (!live.ok || live.empty || live.unreadableRows || live.rows.length !== wanted.length ||
+        JSON.stringify(live.pageRange) !== JSON.stringify(expected.pageRange) ||
+        JSON.stringify(live.rows) !== JSON.stringify(expected.rows)) {
+        throw Error("Oracle changed the transaction table during selection. Retry Step 2.");
     }
-    if (!best || best.mi < 0) return { selected: 0, matched: [] };
-    const { table, mi, di, ai } = best;
-    const bodyRows = table.tBodies && table.tBodies.length
-        ? Array.from(table.tBodies[0].querySelectorAll('tr'))
-        : Array.from(table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-    const usedRows = new Set();
-    let selected = 0;
-    const matched = [];
-    for (let ti = 0; ti < targets.length; ti++) {
-        const target = targets[ti];
-        const tgtMerchant = merchantKey(target?.merchant || '');
-        if (!tgtMerchant) continue;
-        const tgtDate = dateKey(target?.date || '');
-        const tgtAmt = amountNum(target?.amount || '');
-        const tgtRow = Number.isFinite(Number(target?.row_index)) ? Number(target.row_index) : null;
-        const candidates = [];
-        for (let i = 0; i < bodyRows.length; i++) {
-            if (usedRows.has(i)) continue;
-            const cells = Array.from(bodyRows[i].querySelectorAll('td'));
-            if (mi >= cells.length) continue;
-            const rowMerchant = merchantKey(cells[mi].innerText || cells[mi].textContent || '');
-            if (!rowMerchant) continue;
-            if (!rowMerchant.includes(tgtMerchant) && !tgtMerchant.includes(rowMerchant)) continue;
-            if (tgtDate && di >= 0 && di < cells.length) {
-                const rowDate = dateKey(cells[di].innerText || cells[di].textContent || '');
-                if (rowDate && rowDate !== tgtDate) continue;
-            }
-            if (tgtAmt !== null && ai >= 0 && ai < cells.length) {
-                const rowAmt = amountNum(cells[ai].innerText || cells[ai].textContent || '');
-                if (rowAmt !== null && Math.abs(rowAmt - tgtAmt) > 0.01) continue;
-            }
-            const cb = bodyRows[i].querySelector('input[type="checkbox"]');
-            if (!cb || !isVisible(cb)) continue;
-            candidates.push({ idx: i, cb, hinted: (tgtRow !== null && i === tgtRow) });
+    const table = document.querySelectorAll('table')[live.tableIndex];
+    const rows = table.tBodies.length ? table.tBodies[0].querySelectorAll('tr') : table.rows;
+    const boxes = live.rows.map(({row_index}) => {
+        const controls = rows[row_index].querySelectorAll('input[type="checkbox"]');
+        const box = controls[0];
+        if (controls.length !== 1 || !box.getClientRects().length ||
+            getComputedStyle(box).visibility === 'hidden') {
+            throw Error("Could not verify a transaction checkbox in Oracle.");
         }
-        if (candidates.length === 0) continue;
-        const picked = candidates.find(c => c.hinted) || candidates[0];
-        if (!picked.cb.checked) picked.cb.click();
-        usedRows.add(picked.idx);
-        selected++;
-        matched.push(target?.target_id != null ? target.target_id : ti);
+        return box;
+    });
+    let cleared = 0;
+    for (const [i, box] of boxes.entries()) {
+        if (box.checked === wanted[i]) continue;
+        if (!box.isConnected || box.matches(':disabled')) {
+            throw Error("Oracle transaction checkbox unavailable. Check the selection and retry.");
+        }
+        box.click();
+        if (!wanted[i]) cleared++;
     }
-    return { selected, matched };
+    if (boxes.some((box, i) => !box.isConnected || box.checked !== wanted[i])) {
+        throw Error("Oracle did not retain the requested transaction selection.");
+    }
+    return cleared;
 }
 """
 
-    _SELECT_TRANSACTIONS_BY_ROW_JS = """
-(payload) => {
-    const targets = Array.isArray(payload?.targets) ? payload.targets : [];
-    const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
-    const merchantKey = (v) => clean(v).toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\\s+/g, ' ').trim();
-    const isVisible = (el) => {
-        const st = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-    };
-    let best = null;
-    let bestRows = -1;
-    for (const table of document.querySelectorAll('table')) {
-        const hr = table.querySelector('thead tr') || table.querySelector('tr');
-        if (!hr) continue;
-        const headers = Array.from(hr.querySelectorAll('th, td')).map(c => String(c.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase());
-        const mi = headers.findIndex(t => t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier'));
-        if (mi < 0) continue;
-        const rows = table.tBodies && table.tBodies.length
-            ? Array.from(table.tBodies[0].querySelectorAll('tr'))
-            : Array.from(table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-        const hasCheckbox = !!table.querySelector('input[type="checkbox"]');
-        if (!hasCheckbox) continue;
-        if (rows.length > bestRows) {
-            bestRows = rows.length;
-            best = { table, rows, mi };
-        }
-    }
-    if (!best) return { selected: 0, matched: [] };
-    const used = new Set();
-    let selected = 0;
-    const matched = [];
-    for (let ti = 0; ti < targets.length; ti++) {
-        const target = targets[ti];
-        const targetMerchant = merchantKey(target?.merchant || '');
-        if (!targetMerchant) continue;
-        if (target?.row_index == null) continue;
-        const parsedRow = Number(target.row_index);
-        if (!Number.isFinite(parsedRow)) continue;
-        const rowIndex = parsedRow;
-        if (rowIndex < 0 || rowIndex >= best.rows.length) continue;
-        if (used.has(rowIndex)) continue;
-        const tr = best.rows[rowIndex];
-        const cells = Array.from(tr.querySelectorAll('td'));
-        const rowMerchant = (best.mi >= 0 && best.mi < cells.length)
-            ? merchantKey(cells[best.mi]?.innerText || cells[best.mi]?.textContent || '')
-            : '';
-        if (!rowMerchant || (!rowMerchant.includes(targetMerchant) && !targetMerchant.includes(rowMerchant))) continue;
-        const cb = tr.querySelector('input[type="checkbox"]');
-        if (!cb || !isVisible(cb)) continue;
-        if (!cb.checked) cb.click();
-        used.add(rowIndex);
-        selected++;
-        matched.push(target?.target_id != null ? target.target_id : ti);
-    }
-    return { selected, matched };
-}
-"""
-
-    _STEP2_TABLE_DIAGNOSTIC_JS = """
-(payload) => {
-    const sampleLimit = Number.isFinite(Number(payload?.sampleLimit)) ? Number(payload.sampleLimit) : 8;
-    const clean = (v) => (v || '').replace(/\s+/g, ' ').trim();
-    const norm = (v) => clean(v).toLowerCase();
-    const merchantKey = (v) => norm(v).replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-    const isVisible = (el) => {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-    };
-    let best = null;
-    let bestScore = -1;
-    for (const table of document.querySelectorAll('table')) {
-        const hr = table.querySelector('thead tr') || table.querySelector('tr');
-        if (!hr) continue;
-        const headers = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-        const mi = headers.findIndex(t => t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier'));
-        const di = headers.findIndex(t => /\\bdate\\b/.test(t) || t.includes('trans date') || t.includes('transaction date') || t.includes('post date'));
-        const ai = headers.findIndex(t => /\\bamount\\b/.test(t) || t.includes('amt'));
-        const hasCheckbox = !!table.querySelector('input[type="checkbox"]');
-        let score = 0;
-        if (mi >= 0) score += 4;
-        if (di >= 0) score += 2;
-        if (ai >= 0) score += 3;
-        if (hasCheckbox) score += 1;
-        if (score > bestScore) {
-            bestScore = score;
-            best = { table, headers, mi, di, ai, hasCheckbox };
-        }
-    }
-    if (!best) {
-        return {
-            table_found: false,
-            table_count: document.querySelectorAll('table').length,
-            score: -1,
-            header_texts: [],
-            body_row_count: 0,
-            visible_checkboxes: 0,
-            sample_rows: [],
-        };
-    }
-    const bodyRows = best.table.tBodies && best.table.tBodies.length
-        ? Array.from(best.table.tBodies[0].querySelectorAll('tr'))
-        : Array.from(best.table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-    let visibleCheckboxes = 0;
-    for (const tr of bodyRows) {
-        const cb = tr.querySelector('input[type="checkbox"]');
-        if (cb && isVisible(cb)) visibleCheckboxes += 1;
-    }
-    const sampleRows = [];
-    for (let i = 0; i < bodyRows.length && sampleRows.length < sampleLimit; i++) {
-        const tr = bodyRows[i];
-        const cells = Array.from(tr.querySelectorAll('td'));
-        const cb = tr.querySelector('input[type="checkbox"]');
-        const merchant = (best.mi >= 0 && best.mi < cells.length)
-            ? clean(cells[best.mi].innerText || cells[best.mi].textContent || '')
-            : '';
-        const date = (best.di >= 0 && best.di < cells.length)
-            ? clean(cells[best.di].innerText || cells[best.di].textContent || '')
-            : '';
-        const amount = (best.ai >= 0 && best.ai < cells.length)
-            ? clean(cells[best.ai].innerText || cells[best.ai].textContent || '')
-            : '';
-        sampleRows.push({
-            row_index: i,
-            merchant,
-            date,
-            amount,
-            checkbox_present: !!cb,
-            checkbox_visible: isVisible(cb),
-            checked: !!(cb && cb.checked),
-        });
-    }
-    return {
-        table_found: true,
-        table_count: document.querySelectorAll('table').length,
-        score: bestScore,
-        header_texts: best.headers,
-        merchant_col: best.mi,
-        date_col: best.di,
-        amount_col: best.ai,
-        has_checkbox_column: best.hasCheckbox,
-        body_row_count: bodyRows.length,
-        visible_checkboxes: visibleCheckboxes,
-        sample_rows: sampleRows,
-    };
-}
-"""
-
-    def _collect_step2_failure_diagnostics(
-        self,
-        targets: list[dict[str, Any]],
-        page_attempts: list[dict[str, Any]],
-    ) -> str:
-        """Build a compact, terminal-friendly diagnostic message for Step 2 failures."""
-        targets_with_locator = [
-            t for t in targets
-            if isinstance(t.get("page_index"), int) and isinstance(t.get("row_index"), int)
+    def _select_step2(self, payload: SubmissionPayload, summary: dict[str, Any]) -> None:
+        """Reconcile a complete read-only snapshot before touching any checkboxes."""
+        self._scrape_credit_card_transactions()
+        snapshot = self._scraped_expense_lines
+        live_keys = [
+            _charge_key(row["merchant_name"], row["transaction_date"], row["amount"], row["currency"])
+            for row in snapshot
         ]
-        page_hist: dict[int, int] = {}
-        for t in targets_with_locator:
-            page_idx = int(t["page_index"])
-            page_hist[page_idx] = page_hist.get(page_idx, 0) + 1
+        counts = Counter(live_keys)
+        if not payload.lines:
+            raise RuntimeError("No card transactions were requested.")
+        requested = [(_line_key(line), line) for line in payload.lines]
+        groups = defaultdict(list)
+        for key, line in requested:
+            groups[key].append(line)
 
-        target_sample_lines: list[str] = []
-        for t in targets[:8]:
-            target_sample_lines.append(
-                f"p{t.get('page_index')} r{t.get('row_index')} | "
-                f"{t.get('merchant', '')} | {t.get('date', '')} | {t.get('amount', '')}"
-            )
+        # If only some copies are available, no row position tells us which
+        # receipt belongs to the surviving charge. Leave the whole group out.
+        reasons = {}
+        for key, group in groups.items():
+            if not counts[key]:
+                reasons[key] = "Missing from this Oracle account or draft"
+            elif counts[key] != len(group) or not _interchangeable(group):
+                reasons[key] = "Cannot distinguish identical charges"
+        included = [line for key, line in requested if key not in reasons]
+        if reasons:
+            excluded = [(key, line) for key, line in requested if key in reasons]
+            review = CardSelectionReview(len(included), len(snapshot), tuple(
+                f"{line.transaction_date} · {line.merchant_name} · {key[2]} {key[3]} — {reasons[key]}"
+                for key, line in excluded
+            ))
+            details = "\n".join(review.excluded)
+            if not included or payload.confirm_partial is None:
+                raise RuntimeError(
+                    f"Step 2: {review.message} Check the card account and saved drafts in Oracle. "
+                    "Cancel and refresh Transactions to review these charges before retrying.\n" + details
+                )
+            self.set_status(f"REVIEW REQUIRED: {review.message}\n{details}")
+            if not payload.confirm_partial(review):
+                raise OracleOperationCancelled("Card selection cancelled.")
+            self.set_status(f"Step 2: continuing with {len(included)} confirmed transactions.")
+            summary.setdefault("excluded_card_line_ids", []).extend(line.line_id for _, line in excluded)
+            # Keep retries, expense details and uploads scoped to this draft.
+            payload.lines = included
 
-        attempt_lines: list[str] = []
-        for a in page_attempts[:12]:
-            attempt_lines.append(
-                f"page={a.get('page_index')} range={a.get('page_range', '?')} selected={a.get('selected', 0)}"
-            )
+        wanted = set(groups).difference(reasons)
+        cleared = 0
 
-        frame = self._step2_credit_card_frame
-        snapshot: dict[str, Any] = {}
-        if frame is None:
-            picked = self._step2_pick_best_credit_snapshot()
-            if picked:
-                frame, _ = picked
-        if frame is not None:
-            try:
-                snapshot = frame.evaluate(
-                    self._STEP2_TABLE_DIAGNOSTIC_JS,
-                    {"sampleLimit": 8},
-                ) or {}
-            except Exception as exc:
-                snapshot = {"diagnostic_error": str(exc)}
-
-        sample_rows = snapshot.get("sample_rows") or []
-        sample_row_lines: list[str] = []
-        for row in sample_rows[:8]:
-            sample_row_lines.append(
-                f"r{row.get('row_index')} | {row.get('merchant', '')} | "
-                f"{row.get('date', '')} | {row.get('amount', '')} | "
-                f"cb_present={row.get('checkbox_present')} cb_visible={row.get('checkbox_visible')} checked={row.get('checked')}"
-            )
-
-        header_texts = snapshot.get("header_texts") or []
-        headers_joined = " | ".join(str(h) for h in header_texts[:12])
-
-        lines_out = [
-            "Step 2 diagnostics:",
-            (
-                f"targets_total={len(targets)} "
-                f"targets_with_locator={len(targets_with_locator)} "
-                f"targets_by_page={page_hist}"
-            ),
-            "target_sample=" + (" ; ".join(target_sample_lines) if target_sample_lines else "(none)"),
-            "page_attempts=" + (" ; ".join(attempt_lines) if attempt_lines else "(none)"),
-        ]
-        pagination_issue = getattr(self, "_last_step2_pagination_issue", "")
-        if pagination_issue:
-            lines_out.append("pagination_issue=" + pagination_issue)
-
-        if snapshot:
-            lines_out.append(
-                "table_snapshot="
-                f"found={snapshot.get('table_found')} "
-                f"tables={snapshot.get('table_count')} "
-                f"score={snapshot.get('score')} "
-                f"rows={snapshot.get('body_row_count')} "
-                f"visible_checkboxes={snapshot.get('visible_checkboxes')} "
-                f"merchant_col={snapshot.get('merchant_col')} "
-                f"date_col={snapshot.get('date_col')} "
-                f"amount_col={snapshot.get('amount_col')}"
-            )
-            lines_out.append("table_headers=" + (headers_joined if headers_joined else "(none)"))
-            lines_out.append(
-                "row_sample=" + (" ; ".join(sample_row_lines) if sample_row_lines else "(none)")
-            )
-
-        return "\n".join(lines_out)
-
-    def _select_on_current_page(self, targets: list[dict]) -> tuple[int, list]:
-        """Run the selection JS against the currently visible page.
-
-        Returns (selected_count, list_of_matched_target_ids).
-        """
-        assert self.browser_page is not None
-
-        def _try_select_in_frame(frame: Frame) -> tuple[int, list]:
-            best_n = 0
-            best_matched: list = []
-            for js in (self._SELECT_TRANSACTIONS_ON_PAGE_JS,
-                       self._SELECT_TRANSACTIONS_BY_ROW_JS):
-                try:
-                    result = frame.evaluate(js, {"targets": targets})
-                    if isinstance(result, dict):
-                        n = int(result.get("selected", 0))
-                        m = result.get("matched", [])
-                    elif isinstance(result, (int, float)) and result > 0:
-                        n = int(result)
-                        m = []
-                    else:
-                        continue
-                    if n > best_n:
-                        best_n = n
-                        best_matched = m
-                except Exception:
-                    continue
-            return best_n, best_matched
-
-        # Strategy 1: use the snapshot to find the best frame
-        picked = self._step2_pick_best_credit_snapshot()
-        if picked:
-            frame, _ = picked
-            self._step2_credit_card_frame = frame
-            n, matched = _try_select_in_frame(frame)
-            if n > 0:
-                return n, matched
-
-        # Strategy 2: try every frame (snapshot may have failed or picked
-        # the wrong frame — the selection JS does its own table detection)
-        best_n = 0
-        best_matched: list = []
-        for frame in self.browser_page.frames:
-            if picked and frame is picked[0]:
-                continue  # already tried
-            n, matched = _try_select_in_frame(frame)
-            if n > best_n:
-                best_n = n
-                best_matched = matched
-                self._step2_credit_card_frame = frame
-        return best_n, best_matched
-
-    _DIAGNOSE_SELECTION_JS = r"""
-(payload) => {
-  const targets = Array.isArray(payload?.targets) ? payload.targets : [];
-  const clean = (v) => (v || '').replace(/\s+/g, ' ').trim();
-  const norm = (v) => clean(v).toLowerCase();
-  const merchantKey = (v) => norm(v).replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-
-  const tables = document.querySelectorAll('table');
-  const isMerch = (t) => t.includes('merchant') || t.includes('vendor') || t.includes('payee') || t.includes('supplier');
-
-  let best = null;
-  let bestScore = -1;
-  let tableScores = [];
-  for (const table of tables) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    const mi = ht.findIndex(isMerch);
-    let sc = mi >= 0 ? 4 : 0;
-    const di = ht.findIndex(t => /\bdate\b/.test(t));
-    const ai = ht.findIndex(t => /\bamount\b/.test(t) || t.includes('amt'));
-    if (di >= 0) sc += 2;
-    if (ai >= 0) sc += 3;
-    if (table.querySelector('input[type="checkbox"]')) sc += 1;
-    tableScores.push({ sc, mi, di, ai, hdrs: ht.length, firstHeaders: ht.slice(0, 10).join(' | ') });
-    if (sc > bestScore) { bestScore = sc; best = { table, mi, di, ai, ht }; }
-  }
-
-  if (!best || best.mi < 0) {
-    return `no_table: ${tables.length} tables, scores=[${tableScores.map(t => t.sc).join(',')}], ` +
-           `best_headers=${tableScores.length > 0 ? tableScores[tableScores.length-1].firstHeaders : 'none'}`;
-  }
-
-  const { table, mi, di, ai, ht } = best;
-  const bodyRows = table.tBodies && table.tBodies.length
-    ? Array.from(table.tBodies[0].querySelectorAll('tr'))
-    : Array.from(table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-
-  // Get first row's cell count and merchant cell content
-  let firstRowInfo = 'no_rows';
-  if (bodyRows.length > 0) {
-    const cells = Array.from(bodyRows[0].querySelectorAll('td'));
-    const mVal = mi < cells.length ? merchantKey(cells[mi].innerText || cells[mi].textContent || '') : '(mi_oob)';
-    firstRowInfo = `cells=${cells.length}, mi=${mi}, merchant=${JSON.stringify(mVal).slice(0,40)}`;
-  }
-
-  // Try matching first target
-  let matchInfo = 'no_targets';
-  if (targets.length > 0) {
-    const t0 = targets[0];
-    const tgtM = merchantKey(t0?.merchant || '');
-    matchInfo = `tgtMerchant=${JSON.stringify(tgtM).slice(0,40)}`;
-    let rowChecks = [];
-    for (let i = 0; i < Math.min(bodyRows.length, 3); i++) {
-      const cells = Array.from(bodyRows[i].querySelectorAll('td'));
-      if (mi >= cells.length) { rowChecks.push(`r${i}:mi_oob(${cells.length})`); continue; }
-      const rm = merchantKey(cells[mi].innerText || cells[mi].textContent || '');
-      const inc = rm.includes(tgtM) || tgtM.includes(rm);
-      rowChecks.push(`r${i}:${JSON.stringify(rm).slice(0,30)}=${inc?'MATCH':'FAIL'}`);
-    }
-    matchInfo += `, rows=[${rowChecks.join('; ')}]`;
-  }
-
-  return `table_found: score=${bestScore}, mi=${mi} di=${di} ai=${ai}, bodyRows=${bodyRows.length}, ` +
-         `firstRow={${firstRowInfo}}, match={${matchInfo}}, ` +
-         `pageRows=[${bodyRows.slice(0, 5).map(r => { const c = Array.from(r.querySelectorAll('td')); return mi < c.length ? JSON.stringify(merchantKey(c[mi].innerText||'')).slice(0,25) : '"?"'; }).join(',')}]`;
-}
-"""
-
-    def _diagnose_selection_mismatch(self, targets: list[dict]) -> str:
-        """Run diagnostic JS in all frames to explain why selection returns 0."""
-        if not self.browser_page:
-            return "no_browser"
-        results = []
-        for fi, frame in enumerate(self.browser_page.frames):
-            try:
-                r = frame.evaluate(self._DIAGNOSE_SELECTION_JS, {"targets": targets})
-                if r and isinstance(r, str) and "no_table" not in r:
-                    results.append(f"f{fi}: {r}")
-                elif r and isinstance(r, str) and "scores" in r:
-                    results.append(f"f{fi}: {r}")
-            except Exception as exc:
-                results.append(f"f{fi}: ERR({type(exc).__name__}: {exc})")
-        if not results:
-            return "no frames returned table data"
-        return " || ".join(results[:3])
-
-    def _select_specific_transactions_step2(
-        self, lines: list[SubmissionLine],
-    ) -> int:
-        """Select only the credit-card rows that match the report's lines.
-
-        Pages through every page of the credit-card transactions table so
-        that rows beyond the first visible page are also selected.
-        Returns the total count of rows successfully selected.
-        """
-        if not self.browser_page:
-            raise RuntimeError("Browser page not available.")
-
-        targets = []
-        for i, ln in enumerate(lines):
-            page_idx, row_idx = self._step2_line_locator(ln)
-            targets.append({
-                "target_id": i,
-                "merchant": ln.merchant_name.lower().strip(),
-                "date": ln.transaction_date.strip(),
-                "amount": ln.amount,
-                "page_index": page_idx,
-                "row_index": row_idx,
+        def apply_page(frame: Frame, page: dict) -> None:
+            nonlocal cleared
+            end = len(self._scraped_expense_lines)
+            start = end - len(page["rows"])
+            page_range = page.get("pageRange")
+            total = page_range[2] if page_range else end
+            if total != len(snapshot) or self._scraped_expense_lines[start:end] != snapshot[start:end]:
+                raise RuntimeError("Oracle changed the transaction list. Retry Step 2 to verify the new list.")
+            cleared += frame.evaluate(self._SYNC_CARD_SELECTION_JS, {
+                "expected": {"rows": page["rows"], "pageRange": page.get("pageRange")},
+                "wanted": [key in wanted for key in live_keys[start:end]],
             })
 
-        self.set_status("Step 2: navigating to first page of transactions…")
-        self.expense_table_go_to_first_page_in_any_frame()
-        self._wait_for_oracle_page_stable(settle_ms=600)
-
-        total_selected = 0
-        max_pages = 80
-        page_attempts: list[dict[str, Any]] = []
-        matched_ids: set = set()
-        self._last_step2_pagination_issue = ""
-        seen_signatures: set[str] = set()
-
-        for page_idx in range(max_pages):
-            remaining = [t for t in targets if t["target_id"] not in matched_ids]
-            if not remaining:
-                break
-
-            # Signature of the page we are about to process (used to confirm a
-            # real page turn before/after pagination).
-            _, current_sig = self._step2_page_signature()
-
-            page_range = self.get_step2_credit_table_page_range_in_any_frame()
-            if page_range:
-                start, end, total = page_range
-                self.set_status(
-                    f"Step 2: selecting transactions on page "
-                    f"({start}–{end} of {total})…"
-                )
-            else:
-                self.set_status(
-                    f"Step 2: selecting transactions (page {page_idx + 1})…"
-                )
-
-            n, newly_matched = self._select_on_current_page(remaining)
-            if n == 0:
-                diag = self._diagnose_selection_mismatch(remaining)
-                self.set_status(
-                    f"Step 2: page {page_idx + 1} selected 0/{len(remaining)} "
-                    f"remaining — {diag}"
-                )
-            total_selected += n
-            matched_ids.update(newly_matched)
-            if current_sig:
-                seen_signatures.add(current_sig)
-            page_attempts.append({
-                "page_index": page_idx,
-                "page_range": (
-                    f"{page_range[0]}-{page_range[1]}/{page_range[2]}"
-                    if page_range else "unknown"
-                ),
-                "selected": n,
-            })
-
-            if len(matched_ids) >= len(targets):
-                break
-
-            # Advance robustly: click Next and wait until the table content
-            # actually changes (retrying the click), rather than a fixed sleep.
-            advanced = self._step2_advance_page(current_sig)
-            if not advanced:
-                if len(matched_ids) < len(targets):
-                    page_info = (
-                        f"{page_range[0]}-{page_range[1]} of {page_range[2]}"
-                        if page_range else f"page {page_idx + 1}"
-                    )
-                    self._last_step2_pagination_issue = (
-                        f"could not advance past {page_info} with "
-                        f"{len(matched_ids)}/{len(targets)} matched"
-                    )
-                break
-
-            # Loop guard: if we somehow returned to a page we already
-            # processed, stop instead of cycling forever.
-            _, new_sig = self._step2_page_signature()
-            if new_sig and new_sig in seen_signatures:
-                self._last_step2_pagination_issue = (
-                    f"revisited an already-processed page with "
-                    f"{len(matched_ids)}/{len(targets)} matched"
-                )
-                break
-
-        self._last_step2_selection_targets = targets
-        self._last_step2_page_attempts = page_attempts
-
-        return total_selected
-
-    def _step2_page_signature(self) -> tuple[Frame | None, str]:
-        """Return ``(frame, signature)`` describing the credit-card table's
-        currently visible page.
-
-        The signature combines the first few rows' merchant + amount so that
-        a genuine page turn can be detected reliably even when Oracle's
-        pagination re-render is slow.  Updates ``_step2_credit_card_frame``.
-        """
-        snapshot = self._step2_pick_best_credit_snapshot()
-        if not snapshot:
-            return None, ""
-        self._step2_credit_card_frame = snapshot[0]
-        rows = snapshot[1].get("rows") or []
-        parts: list[str] = []
-        for r in rows:
-            merchant = str(r.get("merchant_name") or "").strip().lower()
-            if not merchant:
-                continue
-            amount = str(r.get("amount") or "").strip().lower()
-            parts.append(f"{merchant}|{amount}")
-            if len(parts) >= 4:
-                break
-        return snapshot[0], " ;; ".join(parts)
-
-    def _step2_advance_page(
-        self,
-        prev_signature: str,
-        *,
-        max_click_retries: int = 5,
-        change_timeout_s: float = 12.0,
-    ) -> bool:
-        """Advance the credit-card table to the next page and confirm the turn.
-
-        Clicks the 'Next N' pagination link, then polls until the visible
-        page signature differs from *prev_signature* (a real page change),
-        retrying the click if the page does not turn within the timeout.
-
-        Returns True when a new page is shown, False when no further page is
-        reachable (last page) or the wizard left Step 2.
-        """
-        if not self.browser_page:
-            return False
-
-        import time as _time
-
-        for _attempt in range(max_click_retries):
-            if not self._has_next_n_pagination_link(
-                preferred_frame=self._step2_credit_card_frame
-            ):
-                return False
-
-            self.set_status("Step 2: advancing to next page…")
-            clicked = self.click_expense_table_pagination_next_in_any_frame(
-                preferred_frame=self._step2_credit_card_frame,
-            )
-            if not clicked:
-                # Re-pick the frame and try again after a short pause.
-                self.browser_page.wait_for_timeout(700)
-                refreshed = self._step2_pick_best_credit_snapshot()
-                if refreshed:
-                    self._step2_credit_card_frame = refreshed[0]
-                continue
-
-            deadline = _time.monotonic() + change_timeout_s
-            while _time.monotonic() < deadline:
-                self.browser_page.wait_for_timeout(300)
-                # If a stray click advanced the wizard, bail out of Step 2.
-                if not self._wizard_any_frame_on_step(2):
-                    self._last_step2_pagination_issue = (
-                        "pagination click left Step 2"
-                    )
-                    return False
-                _, sig = self._step2_page_signature()
-                if sig and sig != prev_signature:
-                    return True
-            # Page did not turn within the timeout — retry the click.
-
-        return False
-
-    _DESELECT_EXTRA_TRANSACTIONS_STEP2_JS = """
-(payload) => {
-    const targets = Array.isArray(payload?.targets) ? payload.targets : [];
-    const currentPage = Number.isFinite(Number(payload?.currentPage)) ? Number(payload.currentPage) : null;
-  const clean = (v) => (v || '').replace(/\\s+/g, ' ').trim();
-  const norm = (v) => clean(v).toLowerCase();
-        const amountNum = (v) => {
-            const s = String(v || '').replace(/[^0-9.+-]/g, '');
-            if (!s) return null;
-            const n = Number(s);
-            return Number.isFinite(n) ? n : null;
-        };
-    const monthMap = {
-        jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
-        may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
-        september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
-    };
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const dateKey = (v) => {
-        const s = norm(v).replace(/,/g, ' ');
-        if (!s) return '';
-        let m = s.match(/^(\d{1,2})[-/\s]([a-z]{3,9})[-/\s](\d{2,4})$/i);
-        if (m) {
-            const d = Number(m[1]);
-            const mo = monthMap[String(m[2]).toLowerCase()] || 0;
-            let y = Number(m[3]);
-            if (y < 100) y += 2000;
-            if (mo > 0 && d > 0) return `${y}-${pad2(mo)}-${pad2(d)}`;
-        }
-        m = s.match(/^(\d{4})[-/\s](\d{1,2})[-/\s](\d{1,2})$/);
-        if (m) return `${Number(m[1])}-${pad2(Number(m[2]))}-${pad2(Number(m[3]))}`;
-        return s.replace(/\s+/g, ' ');
-    };
-  const isVisible = (el) => {
-    const st = window.getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-  };
-  let best = null;
-  let score = -1;
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    const hasM = ht.some(t => t.includes('merchant') || t.includes('vendor'));
-    let s = hasM ? 4 : 0;
-        const di = ht.findIndex(t => /\bdate\b/.test(t) || t.includes('trans date') || t.includes('transaction date') || t.includes('post date'));
-    const ai = ht.findIndex(t => /\\bamount\\b/.test(t) || t.includes('amt'));
-        if (di >= 0) s += 2;
-    if (ai >= 0) s += 3;
-    if (table.querySelector('input[type="checkbox"]')) s += 1;
-        if (s > score) { score = s; best = { table, mi: ht.findIndex(t => t.includes('merchant') || t.includes('vendor')), di, ai }; }
-  }
-  if (!best || best.mi < 0) return 0;
-    const { table, mi, di, ai } = best;
-  const bodyRows = table.tBodies && table.tBodies.length
-    ? Array.from(table.tBodies[0].querySelectorAll('tr'))
-    : Array.from(table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-  let deselected = 0;
-  for (let i = 0; i < bodyRows.length; i++) {
-    const cells = Array.from(bodyRows[i].querySelectorAll('td'));
-    if (mi >= cells.length) continue;
-    const cb = bodyRows[i].querySelector('input[type="checkbox"]');
-    if (!cb || !isVisible(cb) || !cb.checked) continue;
-    const rowMerchant = norm(cells[mi].innerText || cells[mi].textContent || '');
-    const rowDate = (di >= 0 && di < cells.length)
-      ? dateKey(cells[di].innerText || cells[di].textContent || '')
-      : '';
-        const rowAmt = (ai >= 0 && ai < cells.length)
-            ? amountNum(cells[ai].innerText || cells[ai].textContent || '')
-            : null;
-    let isTarget = false;
-    for (const target of targets) {
-      if (!rowMerchant.includes(target.merchant) && !target.merchant.includes(rowMerchant)) continue;
-            const targetDate = dateKey(target?.date || '');
-            if (targetDate && rowDate && targetDate !== rowDate) continue;
-            if (target.amount && ai >= 0) {
-                const wantAmt = amountNum(target.amount);
-                if (wantAmt !== null && rowAmt !== null && Math.abs(rowAmt - wantAmt) > 0.01) continue;
-            }
-      isTarget = true;
-      break;
-    }
-    if (!isTarget) {
-      cb.click();
-      deselected++;
-    }
-  }
-  return deselected;
-}
-"""
-
-    def _deselect_on_current_page(self, targets: list[dict], current_page: int) -> int:
-        """Run the deselect JS against the currently visible page."""
-        assert self.browser_page is not None
-        picked = self._step2_pick_best_credit_snapshot()
-        if not picked:
-            return 0
-        frame, _ = picked
-        self._step2_credit_card_frame = frame
-        try:
-            result = frame.evaluate(
-                self._DESELECT_EXTRA_TRANSACTIONS_STEP2_JS,
-                {"targets": targets, "currentPage": current_page},
-            )
-            if isinstance(result, (int, float)) and result > 0:
-                return int(result)
-        except Exception:
-            return 0
-        return 0
-
-    def _deselect_extra_transactions_step2(
-        self, lines: list[SubmissionLine],
-    ) -> int:
-        """Uncheck credit-card rows that are selected but not in this report.
-
-        Pages through every page of the credit-card transactions table so
-        that rows beyond the first visible page are also unchecked.
-        Returns the total number of rows deselected.
-        """
-        if not self.browser_page:
-            raise RuntimeError("Browser page not available.")
-
-        targets = []
-        for ln in lines:
-            page_idx, row_idx = self._step2_line_locator(ln)
-            targets.append({
-                "merchant": ln.merchant_name.lower().strip(),
-                "date": ln.transaction_date.strip(),
-                "amount": ln.amount,
-                "page_index": page_idx,
-                "row_index": row_idx,
-            })
-
-        self.set_status("Step 2: navigating to first page to deselect extras…")
-        self.expense_table_go_to_first_page_in_any_frame()
-        self._wait_for_oracle_page_stable(settle_ms=600)
-
-        total_deselected = 0
-        max_pages = 80
-
-        for page_idx in range(max_pages):
-            n = self._deselect_on_current_page(targets, page_idx)
-            total_deselected += n
-
-            clicked = self.click_expense_table_pagination_next_in_any_frame(
-                preferred_frame=self._step2_credit_card_frame,
-            )
-            if not clicked:
-                break
-            self._wait_for_oracle_page_stable(settle_ms=600)
-
-        return total_deselected
+        self.set_status("Step 2: applying the verified card selection…")
+        self._scrape_credit_card_transactions(on_page=apply_page)
+        if self._scraped_expense_lines != snapshot:
+            raise RuntimeError("Oracle changed the transaction list. Retry Step 2 to verify the new list.")
+        summary.update(transactions_selected=len(included), transactions_deselected=cleared)
+        self.set_status(f"Step 2: selected {len(included)} transactions and cleared {cleared} extra selections.")
 
     # ------------------------------------------------------------------
     # Step 3 — expense type assignment
@@ -1363,14 +672,18 @@ class ReportSubmitter(TransactionScraper):
         self.scraped_expense_type_options = self._scrape_expense_type_options()
         all_rows = self._step3_scan_line_numbers()
         assignments: dict[int, SubmissionLine] = {}
+        groups = defaultdict(list)
         for line in lines:
-            candidates = [row["lineNo"] for row in all_rows if _is_step3_transaction(row, line)]
-            if len(candidates) != 1 or candidates[0] in assignments:
+            groups[_line_key(line)].append(line)
+        for group in groups.values():
+            candidates = [row["lineNo"] for row in all_rows if _is_step3_transaction(row, group[0])]
+            if (len(candidates) != len(group) or not _interchangeable(group)
+                    or any(number in assignments for number in candidates)):
                 raise RuntimeError(
                     "Could not uniquely identify a transaction in Oracle Business Expenses. "
-                    "No categories or descriptions were applied; check the rows in Oracle."
+                    "No categories or descriptions were applied. Check the rows in Oracle."
                 )
-            assignments[candidates[0]] = line
+            assignments.update(zip(candidates, group))
 
         self._step3_go_to_first_table_page()
         applied: dict[str, dict[str, str]] = {}
@@ -2837,7 +2150,7 @@ class ReportSubmitter(TransactionScraper):
         payload: SubmissionPayload,
         summary: dict[str, Any],
     ) -> None:
-        """Run wizard Steps 1–6 and click Submit.
+        """Prepare wizard Steps 1–6 for the user to review.
 
         Starts from *start_from_step* (0 or 1 = Step 1, 2 = Step 2, etc.)
         and advances through the remaining steps.  Raises on failure so the
@@ -2878,53 +2191,8 @@ class ReportSubmitter(TransactionScraper):
         # --- Step 2: Select credit card transactions ---
         if start_from_step <= 2:
             self.set_status("Waiting for Credit Card Transactions (Step 2)…")
-            self.wait_for_step2_credit_card_transactions()
-            self._wait_for_oracle_page_stable()
-
-            self.set_status(
-                f"Selecting {len(payload.lines)} report transactions (paging through all pages)…"
-            )
-            n_selected = self._select_specific_transactions_step2(
-                payload.lines
-            )
-            summary["transactions_selected"] = n_selected
-            if payload.lines and n_selected < len(payload.lines):
-                targets = getattr(self, "_last_step2_selection_targets", [])
-                page_attempts = getattr(self, "_last_step2_page_attempts", [])
-                diagnostic = self._collect_step2_failure_diagnostics(
-                    targets, page_attempts,
-                )
-                if n_selected == 0:
-                    raise RuntimeError(
-                        f"Step 2: none of the {len(payload.lines)} transactions "
-                        "from this report were found in the credit card "
-                        "transactions table. This usually means the "
-                        "transactions are already assigned to an existing "
-                        "saved expense report with the same name. Check "
-                        "the 'Update Expense Reports' table in Oracle "
-                        "iExpenses and delete or update the existing report "
-                        "before retrying.\n"
-                        f"{diagnostic}"
-                    )
-                raise RuntimeError(
-                    f"Step 2: selected {n_selected}/{len(payload.lines)} transactions; "
-                    "expected all report lines to be selected before proceeding.\n"
-                    f"{diagnostic}"
-                )
-            self.set_status(
-                f"Step 2: selected {n_selected}/{len(payload.lines)} transaction(s) across all pages."
-            )
+            self._select_step2(payload, summary)
             self.browser_page.wait_for_timeout(400)
-
-            n_deselected = self._deselect_extra_transactions_step2(
-                payload.lines
-            )
-            summary["transactions_deselected"] = n_deselected
-            if n_deselected:
-                self.set_status(
-                    f"Step 2: deselected {n_deselected} removed transaction(s)."
-                )
-                self.browser_page.wait_for_timeout(400)
 
             def advance_to_business_expenses() -> None:
                 if self._wizard_any_frame_on_step(3):

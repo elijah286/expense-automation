@@ -1566,7 +1566,7 @@ class TransactionScraper:
       billed_amount: field(bi), billed_currency: field(bc),
     });
   });
-  return { ok: true, visibleArea, pageRange, rows, empty, hasPager, unreadableRows };
+  return { ok: true, tableIndex: tables.indexOf(table), visibleArea, pageRange, rows, empty, hasPager, unreadableRows };
 }
 """
 
@@ -1882,11 +1882,14 @@ class TransactionScraper:
         if picked:
             self._step2_credit_card_frame = picked[0]
         for _ in range(max_steps):
+            if picked and (page_range := self._credit_snapshot_page_range(picked[1])) and page_range[0] <= 1:
+                break
             if not self.click_expense_table_pagination_previous_in_any_frame(
                 preferred_frame=self._step2_credit_card_frame,
             ):
                 break  # No Previous available — already on first page
             self.browser_page.wait_for_timeout(500)
+            picked = self._step2_pick_best_credit_snapshot()
         self.browser_page.wait_for_timeout(350)
 
     def _has_next_n_pagination_link(
@@ -1976,7 +1979,10 @@ class TransactionScraper:
     # Complete Step 2 scrape (paginated)
     # ------------------------------------------------------------------
 
-    def _scrape_credit_card_transactions(self) -> None:
+    def _scrape_credit_card_transactions(
+        self, *, on_page: Callable[[Frame, dict], None] | None = None,
+    ) -> None:
+        """Walk verified pages. Submission may act on each page after it passes the read checks."""
         self._scraped_expense_lines = []
         self._step2_credit_card_frame = None
         max_pages = 150
@@ -1989,7 +1995,7 @@ class TransactionScraper:
 
         self._oracle_checkpoint("Transactions: first page", go_to_first_page)
 
-        def scrape_page(page_idx: int, previous_range: tuple[int, int, int] | None) -> tuple[int, int, int] | None:
+        def scrape_page(page_idx: int, previous_range: tuple[int, int, int] | None) -> tuple[Frame, dict]:
             page = self.browser_page
             if page is None or page.is_closed():
                 raise RuntimeError("Open the credit card transactions table in Chromium before retrying.")
@@ -2007,7 +2013,7 @@ class TransactionScraper:
                 if page_idx or scraped or snap.get("hasPager") or page_range not in (None, (0, 0, 0)):
                     raise RuntimeError("Oracle showed conflicting results for an empty transaction table.")
                 self._check_oracle_validation()
-                return None
+                return credit_frame, snap
             if not scraped:
                 raise RuntimeError("Oracle did not confirm that the credit-card transaction table was empty.")
 
@@ -2033,7 +2039,7 @@ class TransactionScraper:
             self._check_oracle_validation()
             self.set_status(f"Read {len(lines)} transaction(s) from page {page_idx + 1}.")
             self._scraped_expense_lines.extend(lines)
-            return page_range
+            return credit_frame, snap
 
         def page_advanced(previous_range: tuple[int, int, int]) -> bool:
             current = self.get_step2_credit_table_page_range_in_any_frame()
@@ -2059,11 +2065,14 @@ class TransactionScraper:
 
         previous_range = None
         for page_idx in range(max_pages):
-            previous_range = self._oracle_checkpoint(
+            frame, snapshot = self._oracle_checkpoint(
                 f"Transactions: read page {page_idx + 1}", lambda: scrape_page(page_idx, previous_range),
             )
             if not self._scraped_expense_lines:
                 return
+            previous_range = self._credit_snapshot_page_range(snapshot)
+            if on_page:
+                on_page(frame, snapshot)
             if previous_range is None or previous_range[1] == previous_range[2]:
                 return
             if page_idx + 1 == max_pages:

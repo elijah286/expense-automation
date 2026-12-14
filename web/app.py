@@ -32,7 +32,7 @@ from PIL import Image
 
 import keychain_credentials
 import local_qwen
-from browser.reliability import OracleOperationCancelled
+from browser.reliability import CardSelectionReview, OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_message, retry_notice
 from matching.location import merchant_place
@@ -474,7 +474,7 @@ def _ensure_update_check() -> None:
 # Background task tracking
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
-_oracle_pause: tuple[str, str, Future[bool]] | None = None
+_oracle_pause: tuple[str, str, Future[bool], CardSelectionReview | None] | None = None
 _documents_mutation_lock = asyncio.Lock()
 _RECEIPT_SCAN_TASKS = ("Receipt Analysis", "Receipt Rescan", "Scan & Match")
 
@@ -577,27 +577,13 @@ def _run_background(
                 task["last_activity"] = time.time()
 
     def _on_recovery(step: str, exc: Exception) -> bool:
-        global _oracle_pause
         message = f"{task_name} paused — {step}: {exc}"
         status_lines.append(message)
         activity_log.emit("error", message)
-        decision: Future[bool] = Future()
-        with _task_lock:
-            _oracle_pause = (task_name, step, decision)
-        try:
-            while not activity_log.is_cancel_requested():
-                try:
-                    retry = decision.result(timeout=0.25)
-                except FutureTimeout:
-                    continue
-                if retry and not activity_log.is_cancel_requested():
-                    _on_status(f"Retry requested: {step}")
-                    return True
-                break
-            return False
-        finally:
-            with _task_lock:
-                _oracle_pause = None
+        if _await_oracle_decision(task_name, step):
+            _on_status(f"Retry requested: {step}")
+            return True
+        return False
 
     def _call_on_ui(callback: Callable, *args, **kwargs) -> None:
         if client is None or loop is None:
@@ -1213,23 +1199,53 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
     ui.timer(0.5, _poll)
 
 
-def _show_oracle_recovery(task_name: str, step: str, decision: Future[bool]):
+def _await_oracle_decision(task_name: str, step: str, review: CardSelectionReview | None = None) -> bool:
+    global _oracle_pause
+    decision: Future[bool] = Future()
+    with _task_lock:
+        _oracle_pause = (task_name, step, decision, review)
+    try:
+        while not activity_log.is_cancel_requested():
+            try:
+                return decision.result(timeout=0.25) and not activity_log.is_cancel_requested()
+            except FutureTimeout:
+                continue
+        return False
+    finally:
+        with _task_lock:
+            _oracle_pause = None
+
+
+def _show_oracle_recovery(
+    task_name: str, step: str, decision: Future[bool], review: CardSelectionReview | None = None,
+):
     def respond(retry: bool) -> None:
         if not decision.done():
             decision.set_result(retry)
         dialog.close()
 
-    with ui.dialog().props('persistent seamless position=top aria-label="Oracle automation paused"') as dialog:
+    heading = "Review card selection" if review else "Oracle automation paused"
+    with ui.dialog().props(f'persistent seamless position=top aria-label="{heading}"') as dialog:
         with ui.card().classes("w-full max-w-lg gap-3"):
-            ui.label("Oracle automation paused").classes("text-lg font-bold")
-            ui.label(f"{task_name} — {step}").classes("font-semibold")
-            ui.label(
-                "Review the error in Activity below. Correct it in Chromium or Settings, "
-                "then choose Try Again to resume, or Cancel Operation to stop."
-            )
+            ui.label(heading).classes("text-lg font-bold")
+            if review:
+                ui.label(review.message).classes("font-semibold")
+                ui.label("These charges will stay in the app and be left out of this draft.")
+                with ui.column().classes("w-full gap-2 overflow-auto text-sm").style("max-height:35vh"):
+                    for charge in review.excluded:
+                        ui.label(charge)
+                ui.label("Check the card account in Oracle. To refresh the list, cancel and use Scrape Transactions.")
+                action = f"Continue with {review.matched} matched"
+            else:
+                ui.label(f"{task_name} — {step}").classes("font-semibold")
+                ui.label(
+                    "Review the error in Activity below. Correct it in Chromium or Settings, "
+                    "then choose Try Again to resume, or Cancel Operation to stop."
+                )
+                action = "Try Again"
             with ui.row().classes("w-full justify-end gap-2"):
                 ui.button("Cancel Operation", on_click=lambda: respond(False)).props("flat no-caps")
-                ui.button("Try Again", on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
+                ui.button(action, on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
     dialog.open()
     return dialog
 
@@ -8514,6 +8530,7 @@ def page_submit(request: Request):
             def _do_submission(on_status, on_recovery):
                 result = svc.run_submission(
                     report_id, on_status=on_status, on_recovery=on_recovery,
+                    confirm_partial=lambda review: _await_oracle_decision("Report Submission", "Card selection", review),
                     include_cash=include_cash, include_mileage=include_mileage,
                 )
                 manual = result.get("manual_expenses", {})
@@ -8522,6 +8539,11 @@ def page_submit(request: Request):
                 return result
 
             def _submission_done(result):
+                if excluded := result.get("excluded_card_line_ids"):
+                    ui.notify(
+                        f"{len(excluded)} card transaction(s) left out of this draft. Review the selection in Oracle.",
+                        type="warning", timeout=15000,
+                    )
                 warnings = result.get("manual_expenses", {}).get("warnings", [])
                 if warnings:
                     ui.notify(

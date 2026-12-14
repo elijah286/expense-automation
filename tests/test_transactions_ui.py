@@ -97,7 +97,7 @@ def submission_fixture():
     return group.id
 
 @module.app.post("/test/unassigned-submission")
-def unassigned_submission_fixture():
+def unassigned_submission_fixture(review: bool = False):
     from browser.submitter import ReportSubmitter
     from persistence.atomic_json import atomic_write_json
 
@@ -112,6 +112,11 @@ def unassigned_submission_fixture():
     svc.get_settings = lambda: {"oracle_login_saved": True}
 
     def submit(self, url, payload, **kwargs):
+        if review:
+            from browser.reliability import CardSelectionReview, OracleOperationCancelled
+            if not payload.confirm_partial(CardSelectionReview(1, 2, ("Alpha Cafe · 10.00 USD",))):
+                raise OracleOperationCancelled()
+            payload.lines = payload.lines[:1]
         self.set_status("Oracle received: " + ", ".join(line.merchant_name for line in payload.lines))
         return {"submitted": False}
 
@@ -404,6 +409,18 @@ class TransactionsBrowserTests(unittest.TestCase):
             page.keyboard.press("Escape")
             page.get_by_role("cell", name="Bravo Trip", exact=True).click()
             expect(page).to_have_url(re.compile(r"/matching\?.*line=1"))
+
+    def test_review_card_exclusions_before_continuing_with_a_partial_draft(self):
+        with self._transactions_page() as page:
+            self.assertTrue(page.request.post("/test/unassigned-submission?review=true").ok)
+            page.goto("/submit")
+            page.get_by_role("button", name="Submit 2 Ready", exact=True).click()
+            page.get_by_role("button", name="VPN is on", exact=True).click()
+            dialog = page.get_by_role("dialog", name="Review card selection")
+            expect(dialog.get_by_text("Alpha Cafe · 10.00 USD")).to_be_visible()
+            expect(dialog.get_by_role("button", name="Try Again")).to_have_count(0)
+            dialog.get_by_role("button", name="Continue with 1 matched").click()
+            expect(page.locator("#terminal-content").get_by_text("Oracle received: Delta Trip", exact=True)).to_have_count(1)
 
     def test_submit_without_saved_reports(self):
         with self._transactions_page() as page:

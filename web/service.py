@@ -56,7 +56,7 @@ from expense_lines_cache import (
     soft_delete_report,
 )
 import keychain_credentials
-from browser.reliability import OracleOperationCancelled, OracleRecovery
+from browser.reliability import CardSelectionReview, OracleOperationCancelled, OracleRecovery
 from browser.runtime import BrowserWindow
 from expense_match_normalize import parse_transaction_amount
 from classification.service import vendor_expense_type
@@ -3671,6 +3671,7 @@ class ExpenseService:
         *,
         on_status: Callable[[str], None] | None = None,
         on_recovery: OracleRecovery | None = None,
+        confirm_partial: Callable[[CardSelectionReview], bool] | None = None,
         include_cash: bool = False,
         include_mileage: bool = False,
     ) -> dict[str, Any]:
@@ -3802,9 +3803,21 @@ class ExpenseService:
                 report_name = f"Expense Report {date.today().isoformat()}-{_uuid.uuid4().hex[:12]}"
             state.update(report_name=report_name, line_selection=line_selection)
 
+        # On reconnect Oracle may already be past Step 2. Keep the original
+        # selection for the resume guard, and the confirmed subset for edits.
+        excluded = set(pending.get("excluded_card_line_ids", [])) if pending and not named_report else set()
+        draft_lines = [line for line in submission_lines if line.line_id not in excluded]
+        if not draft_lines or not excluded.issubset(line_ids):
+            raise RuntimeError("Could not verify the previous card selection. Use Discard & Start Fresh.")
         payload = SubmissionPayload(
-            report_name=report_name, approver=approver, lines=submission_lines, manual_lines=manual_lines,
+            report_name=report_name, approver=approver, lines=draft_lines, manual_lines=manual_lines,
+            confirm_partial=None if named_report else confirm_partial,
         )
+
+        def excluded_ids() -> list[str]:
+            kept = {line.line_id for line in payload.lines}
+            return [line.line_id for line in submission_lines if line.line_id not in kept]
+
         submitter = ReportSubmitter(
             on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
             on_recovery=on_recovery, get_approver=self._get_oracle_approver,
@@ -3820,6 +3833,8 @@ class ExpenseService:
                 payload,
                 resume_cdp_url=resume_cdp_url,
             )
+            if omitted := excluded_ids():
+                result["excluded_card_line_ids"] = omitted
             result.setdefault("manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}})
             result["manual_expenses"]["warnings"].extend(manual_warnings)
             self._save_submission_state({
@@ -3845,6 +3860,7 @@ class ExpenseService:
                     **state,
                     "cdp_url": cdp_url,
                     "completed": False,
+                    "excluded_card_line_ids": excluded_ids(),
                     "error": str(exc),
                 })
             raise

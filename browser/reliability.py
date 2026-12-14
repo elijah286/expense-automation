@@ -11,6 +11,20 @@ T = TypeVar("T")
 OracleRecovery = Callable[[str, Exception], bool]
 
 
+@dataclass(frozen=True)
+class CardSelectionReview:
+    matched: int
+    available: int
+    excluded: tuple[str, ...]
+
+    @property
+    def message(self) -> str:
+        return (
+            f"Oracle lists {self.available} card transactions. "
+            f"{self.matched} of {self.matched + len(self.excluded)} requested charges matched."
+        )
+
+
 class OracleOperationCancelled(RuntimeError):
     """The user cancelled a paused Oracle operation."""
 
