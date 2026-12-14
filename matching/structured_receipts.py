@@ -117,6 +117,40 @@ def _printed_provider(rows: list[str], links: tuple[str, ...]) -> str:
     return names.pop() if len(names) == 1 else ""
 
 
+def ride_provider(text: str, links: tuple[str, ...]) -> str:
+    """Identify a single ride from its fare, printed domain and rider portal links."""
+    rows = _rows(text)
+    if (len(rows) > 300 or any(len(row) > 512 for row in rows) or labeled_sellers(rows)
+            or any(_CONFIRMATION.fullmatch(row) for row in rows)):
+        return ""
+    # A second receipt or fare is not a continuation of the same trip.
+    for pattern in (r"(?:grand )?total\b", r"trip fare\b", r"payments?\b", r"trip details$", r"trip id\b"):
+        if sum(bool(re.match(pattern, row, re.I)) for row in rows) != 1:
+            return ""
+
+    def domain(url: str) -> tuple[str, str]:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return "", ""
+        if parsed.scheme not in ("https", "http") or parsed.username is not None:
+            return "", ""
+        match = re.fullmatch(r"([a-z0-9-]+)\.([a-z][a-z0-9-]{3,39}\.[a-z]{3,24})", parsed.hostname or "")
+        return match.groups() if match else ("", "")
+
+    # A logo may be a graphic and the ride class may omit the brand. Never
+    # open a link or infer the seller from a driver, destination or filename.
+    hosts = {domain(url) for url in links}
+    providers = {host for prefix, host in hosts if prefix in {"help", "support", "riders"}}
+    if len(providers) != 1:
+        return ""
+    provider, = providers
+    if ("riders", provider) not in hosts or not ({"help", "support"} & {p for p, h in hosts if h == provider}):
+        return ""
+    printed = {domain(url)[1] for url in re.findall(r"https?://[^\s]+", text, re.I)}
+    return provider.split(".")[0].capitalize() if provider in printed else ""
+
+
 def _service_country(rows: list[str]) -> str:
     """For a paid local service require two country-marked service locations in agreement."""
     starts = [i for i, row in enumerate(rows) if re.fullmatch(

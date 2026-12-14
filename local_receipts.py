@@ -36,8 +36,8 @@ from matching.receipt_dates import (
     seller_header_rows, shows_cancellation, suggested_document_date,
 )
 from matching.receipt_details import purchase_facts
-from matching.receipt_filename import filename_fields
-from matching.structured_receipts import labeled_sellers, structured_receipt
+from matching.receipt_filename import filename_fields, missing_seller
+from matching.structured_receipts import labeled_sellers, ride_provider, structured_receipt
 from matching.pipeline import seller_identity
 from matching.receipt_place import (
     compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
@@ -730,6 +730,42 @@ def _suggest_date(result: dict, day: str, basis: str) -> None:
 
 
 @lru_cache(maxsize=256)
+def _pdf_ride_provider(path: Path, modified_ns: int, size: int) -> str:
+    """Cache only the provider. A Documents refresh must never trigger OCR."""
+    if size > _MAX_FILE_BYTES:
+        return ""
+    pages, links = [], []
+    for text, urls in _on_pdf_worker(_pdf_pages(
+        path, lambda page: (page.get_text(sort=True), [link.get("uri") for link in page.get_links()[:64]]),
+    )):
+        if not text.strip() or len(text) > 64_000 or len(pages) >= 2:
+            return ""
+        pages.append(text)
+        links.extend(url for url in urls if isinstance(url, str) and len(url) <= 4096)
+    return ride_provider("\n".join(pages), tuple(links))
+
+
+def recover_ride_vendor(path: Path, receipt: dict) -> None:
+    """Fill a missing seller in a working copy, preserving edits and unrelated scan warnings."""
+    if (path.suffix.lower() != ".pdf" or not missing_seller(receipt.get("vendor"))
+            or receipt.get("vendor_edited") or receipt.get("incomplete_pages")):
+        return
+    try:
+        stat = path.stat()
+        vendor = _pdf_ride_provider(path, stat.st_mtime_ns, stat.st_size)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return
+    if not vendor:
+        return
+    generated_notes = receipt.get("notes") == _scan_notes(receipt)
+    receipt.update(vendor=vendor, vendor_from_header=True)
+    receipt.pop("vendor_conflict", None)
+    receipt.pop("vendor_english", None)
+    if generated_notes:
+        receipt["notes"] = _scan_notes(receipt)
+
+
+@lru_cache(maxsize=256)
 def _saved_document_day(path: Path, modified_ns: int, size: int) -> tuple[str, str] | None:
     """Cache only the date. Never start OCR or a model during a Documents refresh."""
     if size > _MAX_FILE_BYTES:
@@ -1046,6 +1082,7 @@ def _with_printed_facts(
         territory = seller_context(seller_header_rows(text), result.get("merchant_location"))
         if not territory and path.suffix.lower() in _PHOTO_EXTENSIONS:
             territory = transcribed_territory(result.get("merchant_location"), result.get("vendor"), text)
+    recover_ride_vendor(path, result)
     if not result.get("vendor") and not result.get("vendor_conflict"):
         sellers = {_text(name) for name in labeled_sellers(seller_header_rows(text)) if any(c.isalpha() for c in name)}
         if seller := _only(sellers):

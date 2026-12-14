@@ -570,7 +570,18 @@ def _receipt_assessment_key(analyses: list[dict[str, Any]]) -> str:
     return sha256(json.dumps(analyses, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _with_document_vendor(receipt: dict) -> dict:
+    source = str(receipt.get("source_file") or "")
+    if missing_seller(receipt.get("vendor")) and source.lower().endswith(".pdf"):
+        from local_receipts import recover_ride_vendor
+
+        receipt = dict(receipt)
+        recover_ride_vendor(Path(source).expanduser(), receipt)
+    return receipt
+
+
 def _scan_identity(receipt: dict) -> str:
+    receipt = _with_document_vendor(receipt)
     # Notes, item display, translations and provider changes do not change settlement evidence.
     fields = (
         "source_file", "vendor", "receipt_date", "transaction_date", "total_amount", "matched_amount",
@@ -1058,7 +1069,7 @@ class ExpenseService:
         # Managed imports are registered before scanning. Only older, external receipts
         # can legitimately live solely in the scan snapshot.
         library: dict[str, dict[str, Any] | None] = {
-            path: row for row in analyses
+            path: _with_document_vendor(row) for row in analyses
             if visible(path := str(row.get("source_file") or "").strip())
             and (path in registered_keys or not Path(receipt_path_key(path)).is_relative_to(managed))
         }
@@ -2058,7 +2069,7 @@ class ExpenseService:
             for index, receipt in enumerate(current):
                 source = str(receipt.get("source_file") or "").strip()
                 update = recovered.get(source)
-                if update and source in library and _receipt_analysis_with_taken_date(receipt, source) == update[0]:
+                if update and library.get(source) and _receipt_analysis_with_taken_date(library[source], source) == update[0]:
                     verified = dict(update[1])
                     if "photo_taken_date" not in receipt:
                         verified.pop("photo_taken_date", None)
