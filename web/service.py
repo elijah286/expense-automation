@@ -16,7 +16,7 @@ import threading
 import uuid as _uuid
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -58,7 +58,10 @@ from browser.runtime import BrowserWindow
 from classification.service import vendor_expense_type
 from matching.location import photo_taken_date
 from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
-from matching.pipeline import DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence
+from matching.pipeline import (
+    DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence,
+    should_recheck_split,
+)
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
 from matching.recommendations import rank_suggestions, review_payment
@@ -73,6 +76,10 @@ from receipt_ai import (
 APP_DIR = Path.home() / ".expense-automator"
 ESTIMATED_MINUTES_PER_ASSISTED_LINE = 5
 ESTIMATED_MINUTES_PER_ASSISTED_REPORT = 20
+
+
+class ReceiptAlreadyLinked(ValueError):
+    """A manual choice would reuse a receipt with no verified separate payment."""
 
 
 def _clean_expense_type_options(options: object) -> list[str]:
@@ -1344,7 +1351,36 @@ class ExpenseService:
                 return
             raise ValueError("This transaction is no longer available.")
 
-    def set_manual_match(self, line_id: str, receipt_path: str) -> None:
+    def generate_match_description(
+        self, line_id: str, receipt_path: str, ai: ReceiptAIConfig, *,
+        cancel_check: Callable[[], bool], on_warning: Callable[[str], None],
+    ) -> str:
+        """Return an editable draft for just the displayed link. Save details owns persistence."""
+        def current_link() -> tuple[dict[str, Any], dict[str, Any]]:
+            with self._state_lock:
+                lines, _ = load_expense_lines_cache(self.app_dir)
+                line = next((row for row in lines if row.get("line_id") == line_id), None)
+                inactive = inactive_receipt_filter(self.app_dir)
+                matches, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
+                library = self._receipt_library(inactive, for_work=True)
+                if (not line or matches.get(line_id, {}).get("best_receipt") != receipt_path
+                        or receipt_path not in library or not _receipt_file_exists(receipt_path)):
+                    raise ValueError("The linked receipt changed or is unavailable. Check the selected transaction.")
+                return line, library[receipt_path] or {"source_file": receipt_path}
+
+        line, receipt = current_link()
+        details = suggest_receipt_details(
+            line, receipt, [], replace(ai, generate_rich_descriptions=True), self.app_dir,
+            cancel_check=cancel_check, on_warning=on_warning,
+        )
+        description = valid_rich_description(details.get("rich_description"))
+        if not description:
+            raise ValueError("No description could be generated. Check the receipt details or enter one manually.")
+        if current_link() != (line, receipt):
+            raise ValueError("The transaction or receipt changed. Generate the description again.")
+        return description
+
+    def set_manual_match(self, line_id: str, receipt_path: str, *, allow_shared: bool = False) -> None:
         with self._state_lock:
             inactive = inactive_receipt_filter(self.app_dir)
             if inactive(receipt_path):
@@ -1358,18 +1394,29 @@ class ExpenseService:
             approved = load_approved_matches(self.app_dir)
             receipt = library[receipt_path] or {}
             reference = {}
+            analyses = [row for row in library.values() if row is not None]
+            # Include links already displayed by Matching even when the leading
+            # suggestion hasn't been materialized in the saved matches yet.
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            resolved, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
+            reservations = receipt_reservations(
+                analyses, approved, resolved, excluding=line_id, include_low_confidence=True,
+            )
             if separate_card_payments(receipt):
-                analyses = [row for row in library.values() if row is not None]
-                lines, _ = load_expense_lines_cache(self.app_dir)
                 line = next((row for row in lines if row.get("line_id") == line_id), {})
                 payment = receipt_match_evidence(line, receipt).receipt_payment
-                reservations = receipt_reservations(analyses, approved, matches, excluding=line_id)
                 if not payment:
                     payment = available_equal_payment(line, receipt, reservations, receipt_path)
                 if payment_is_reserved(reservations, receipt_path, payment):
                     raise ValueError("That card payment is already linked to another transaction.")
                 if payment:
                     reference = {"receipt_payment": payment}
+            elif not allow_shared and payment_is_reserved(reservations, receipt_path, ""):
+                other = next((row for row in lines if row.get("line_id") != line_id
+                              and resolved.get(row.get("line_id"), {}).get("best_receipt") == receipt_path), {})
+                summary = " · ".join(str(other[k]) for k in ("merchant_name", "amount", "currency", "transaction_date")
+                                    if other.get(k))
+                raise ReceiptAlreadyLinked(f"This receipt is already linked to {summary or 'another transaction'}.")
             settings = self._load_settings_raw()
             details = _suggestion_details(
                 matches.get(line_id, {}), _clean_expense_type_options(settings.get("portal_expense_types")),
@@ -1779,6 +1826,8 @@ class ExpenseService:
                     or (needs_date and facts.date_gap is None)
                 ) for facts in merchant
             )
+            # A billing operator and the hotel on the folio can have different names.
+            needs_total = needs_total or should_recheck_split(lines, receipt)
             if needs_date or needs_total:
                 pending.append((path, receipt, needs_date, needs_total))
         if not pending:
@@ -1817,7 +1866,7 @@ class ExpenseService:
             if changed:
                 save_analyses_snapshot(self.app_dir, current)
         if changed:
-            log(f"Recovered printed dates or final totals on {changed} previously scanned receipt(s).")
+            log(f"Recovered printed dates, totals or payments on {changed} previously scanned receipt(s).")
         return self._matching_receipt_inputs(inactive)[0]
 
     def _prepare_matching_receipts(

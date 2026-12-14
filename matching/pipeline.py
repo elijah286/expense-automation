@@ -521,36 +521,48 @@ def amounts_indistinguishable(first: dict[str, Any], second: dict[str, Any]) -> 
     return amount is not None and other is not None and round(abs(amount - other), 6) <= 0.05
 
 
-def _possible_equal_payments(
-    transactions: list[dict], scan: dict, window: int,
+def _equal_charge_lines(
+    transactions: list[dict], scan: dict, window: int, unit: str, amount: float | None, *, allow_single: bool = False,
 ) -> list[int]:
-    hint = scan.get("equal_payment_hint")
-    if not isinstance(hint, dict):
-        return []
-    unit = _currency(hint.get("currency"))
-    amount = _to_amount(hint.get("amount"), unit)
-    if not unit or not amount or amount <= 0 or round(2 * amount, 6) != _to_amount(scan.get("total_amount"), unit):
+    if (scan.get("transaction_canceled") or not unit or not amount or amount <= 0
+            or round(2 * amount, 6) != _to_amount(scan.get("total_amount"), unit)):
         return []
     if _currency(scan.get("currency")) not in ("", unit):
         return []
     members = []
     for i, txn in enumerate(transactions):
-        if txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit:
+        if (txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit
+                or _to_amount(txn.get("amount"), unit) != amount):
             continue
         evidence = receipt_match_evidence(txn, scan)
-        if _to_amount(txn.get("amount"), unit) == amount and (
-            (evidence.date_gap is not None and evidence.date_gap <= window) or evidence.photo_days_after is not None
-        ):
+        if (evidence.date_gap is not None and evidence.date_gap <= window) or evidence.photo_days_after is not None:
             members.append(i)
+    if allow_single and len(transactions) == 1:
+        return members
     if len(members) != 2:
         return []
     merchants = {_merchant_key(_merchant_tokens(transactions[i].get("merchant_name"))) for i in members}
     return members if len(merchants) == 1 and "" not in merchants else []
 
 
+def should_recheck_split(transactions: list[dict], scan: dict) -> bool:
+    """Only queue a reread. Arithmetic on its own is never payment evidence."""
+    if any(scan.get(k) for k in (
+        "equal_payment_hint", "card_payments", "explicit_card_charge", "incomplete_pages",
+        "currency_conflict", "total_amount_conflict", "card_charge_conflict",
+    )):
+        return False
+    unit = _currency(scan.get("currency"))
+    total = _to_amount(scan.get("total_amount"), unit)
+    return bool(total and _equal_charge_lines(
+        transactions, scan, DEFAULT_DATE_WINDOW_DAYS, unit, total / 2,
+        allow_single=scan.get("date_basis") in ("hotel_bill", "hotel_checkout"),
+    ))
+
+
 def _possible_split_groups(
     transactions: list[dict], receipts: list[dict], aliases: Mapping[str, str] | None,
-    reservations: Mapping[str, Set[str]] | None, window: int,
+    reservations: Mapping[str, Set[str]] | None, window: int, *, allow_single: bool = False,
 ) -> dict[int, list[str]]:
     """A possible split justifies review only, never inferred settlement identities."""
     groups: dict[int, list[str]] = {}
@@ -560,8 +572,11 @@ def _possible_split_groups(
             "card_payments", "explicit_card_charge", "card_charge_conflict", "total_amount_conflict", "currency_conflict",
         )):
             continue
-        if scan.get("equal_payment_hint") and not scan.get("incomplete_pages"):
-            for idx in _possible_equal_payments(transactions, scan, window):
+        if isinstance(hint := scan.get("equal_payment_hint"), dict) and not scan.get("incomplete_pages"):
+            unit = _currency(hint.get("currency"))
+            for idx in _equal_charge_lines(
+                transactions, scan, window, unit, _to_amount(hint.get("amount"), unit), allow_single=allow_single,
+            ):
                 groups.setdefault(idx, []).append(path)
             continue
         code = _currency(scan.get("currency"))

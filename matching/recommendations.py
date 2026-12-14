@@ -11,7 +11,7 @@ from matching.pipeline import (
     DEFAULT_DATE_WINDOW_DAYS, _possible_split_groups, _to_date, _txn_currency,
     merchant_name_similarity, receipt_match_evidence, seller_identity,
 )
-from matching.receipt_place import compatible_symbol
+from matching.receipt_place import compatible_symbol, literal_currency
 from matching.receipt_dates import shows_cancellation
 
 
@@ -60,6 +60,32 @@ def review_payment(line: dict, scan: dict, match: dict, *, alternatives: tuple[d
     return evidence.receipt_payment, ""
 
 
+def _billing_hint(line: dict, scan: dict, unit: str, charge: float | None) -> str:
+    """Compare two amounts actually posted by the issuer. Never infer an exchange rate."""
+    if not line.get("billed_amount") or not charge or not literal_currency(unit) or line.get("scrape_issue"):
+        return ""
+    if any(scan.get(k) for k in (
+        "card_payments", "card_charge_conflict", "currency_conflict", "total_amount_conflict",
+        "incomplete_pages", "transaction_canceled", "currency_unrecognized", "equal_payment_hint",
+    )):
+        return ""
+    billed = line["billed_amount"]
+    code = literal_currency(_txn_currency({"currency": line.get("billed_currency"), "amount": billed}))
+    if not code or code == unit:
+        return ""
+    card = scan.get("explicit_card_charge")
+    if literal_currency(scan.get("card_charged_currency" if card else "currency")) != code:
+        return ""
+    total = parse_amount(scan.get("card_charged_amount" if card else "total_amount"), code)
+    amount = parse_amount(billed, code)
+    if not total or not amount or (amount < 0) != (charge < 0) or (amount < 0) != (total < 0):
+        return ""
+    delta = round(abs(total - amount), 6)
+    if delta > min(.50, abs(amount) * .01):
+        return ""
+    return f"{'close to' if delta else 'matches'} billed amount {amount} {code}"
+
+
 def rank_suggestions(
     lines: list[dict], scans: list[dict], matches: dict[str, dict[str, Any]],
     approved: dict[str, dict], aliases: dict[str, str],
@@ -71,9 +97,11 @@ def rank_suggestions(
     camera_days = {}
     # A split is evidence for one particular receipt and set of lines.
     # The model may have returned other tipped receipts for the same line.
-    splits = _possible_split_groups(lines, scans, aliases, reservations, DEFAULT_DATE_WINDOW_DAYS) if any(
-        m.get("possible_split") for m in matches.values()
-    ) else {}
+    # A one-row rescan can still show a printed payment for review. It cannot
+    # claim the other card line or create a second payment identity.
+    splits = _possible_split_groups(
+        lines, scans, aliases, reservations, DEFAULT_DATE_WINDOW_DAYS, allow_single=True,
+    ) if len(lines) == 1 or any(m.get("possible_split") for m in matches.values()) else {}
     for index, line in enumerate(lines):
         lid = str(line.get("line_id") or "").strip()
         match = matches.get(lid)
@@ -115,7 +143,9 @@ def rank_suggestions(
             if day and gap is None and (key := scan.get("date_month_day")) and not scan.get("date_edited"):
                 partial_gap = min((abs(i) for i in range(-3, 4)
                                    if (day + timedelta(days=i)).isoformat()[5:] == key), default=None)
-            if path not in existing and not (delta is not None and delta <= .05):
+            billing = _billing_hint(line, scan, unit, charge) if near and delta is None and e.merchant_matches else ""
+            split = path in splits.get(index, ())
+            if path not in existing and not split and not billing and not (delta is not None and delta <= .05):
                 continue
             # A year can be badly transcribed. Require the same printed
             # month and day plus the actual camera day to surface this case.
@@ -129,7 +159,7 @@ def rank_suggestions(
                     photo = 0
             similar = merchant_name_similarity(str(line.get("merchant_name") or ""), str(scan.get("vendor") or ""))
             seller = e.merchant_matches or similar >= .75
-            if path not in existing and not (
+            if path not in existing and not split and not (
                 (near or partial_gap is not None or photo == 0) and (seller or delta == 0)
             ):
                 continue
@@ -138,11 +168,14 @@ def rank_suggestions(
             # must not erase independent agreement on a payment and date.
             score = 0
             hints = []
-            split = match.get("possible_split") and path in splits.get(index, ())
             if split:
-                # Both card lines independently reconcile to the receipt total.
                 score += 60
                 hints.append("possible split payment")
+                if isinstance(hint := scan.get("equal_payment_hint"), dict):
+                    hints.append(f"two printed payments of {hint['amount']} {hint['currency']}")
+            elif billing:
+                score += 30
+                hints.append(billing)
             elif unknown and delta is not None and delta <= .05:
                 score += 29 if delta == 0 else 20
                 hints.append("same number, check currency" if delta == 0 else "close total, check currency")
@@ -169,7 +202,7 @@ def rank_suggestions(
                 hints.append("seller agrees" if e.merchant_matches else "similar seller")
             if delta is not None and delta > .50 and not split:
                 hints.append("different total")
-            if delta is None and not split:
+            if delta is None and not split and not billing:
                 hints.append("verify charge and currency")
             if not seller:
                 hints.append("check seller")
@@ -185,7 +218,8 @@ def rank_suggestions(
                 score += round(model[path] / 10)
             # Rank the evidence, even for a model tie. Leave approval eligibility
             # and the confidence of actual links entirely separate.
-            limit = 84 if split or scan.get("date_month_day") or scan.get("date_source") == "transcription_unverified" else 100
+            unverified = split or billing or scan.get("date_month_day") or scan.get("date_source") == "transcription_unverified"
+            limit = 84 if unverified else 100
             scores[path] = min(49 if scan.get("transaction_canceled") else limit, score)
             reasons[path] = " · ".join(hints) or "Check the original"
         order = sorted(scores, key=lambda p: (-scores[p], -model.get(p, 0), p))[:6]

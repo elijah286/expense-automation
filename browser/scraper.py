@@ -1501,18 +1501,22 @@ class TransactionScraper:
     const di = ht.findIndex((t) =>
       /\bdate\b/.test(t) || t.includes('trans date') || t.includes('transaction date')
       || t.includes('posting date') || t.includes('post date'));
-    const ci = ht.findIndex((t) =>
-      t.includes('currency') || /^curr/.test(t) || /\bccy\b/.test(t));
-    const ai = ht.findIndex((t) =>
-      /\bamount\b/.test(t) || t.includes('trans amt') || t.includes('txn amt')
-      || t.includes('transaction amt') || /\bamt\b/.test(t));
+    // Keep the card's billed amount separate from the original purchase.
+    const billed = /^(?:card )?(?:billed|billing|statement|settlement) (?:amount|amt|currency|ccy)$/;
+    const isAmount = t => /\b(?:amount|amt)\b/.test(t);
+    const isCurrency = t => t.includes('currency') || /^curr/.test(t) || /\bccy\b/.test(t);
+    const original = ht.findIndex(t => isAmount(t) && !billed.test(t));
+    const ai = original >= 0 ? original : ht.findIndex(isAmount);
+    const bi = ht.findIndex((t, i) => i !== ai && billed.test(t) && isAmount(t));
+    const ci = ht.findIndex(t => isCurrency(t) && (bi < 0 || !billed.test(t)));
+    const bc = ht.findIndex(t => billed.test(t) && isCurrency(t));
     if (mi < 0 || di < 0 || ai < 0) continue;
     let score = ci >= 0 ? 1 : 0;
     if (table.querySelector('input[type="checkbox"]')) score += 1;
-    if (score > bestScore) { bestScore = score; best = { table, headerRow, mi, di, ci, ai, locationCols }; }
+    if (score > bestScore) { bestScore = score; best = { table, headerRow, mi, di, ci, ai, bi, bc, locationCols }; }
   }
   if (!best) return creditEmpty ? { ok: true, empty: true, rows: [] } : { ok: false };
-  const { table, headerRow, mi, di, ci, ai, locationCols } = best;
+  const { table, headerRow, mi, di, ci, ai, bi, bc, locationCols } = best;
   const tableRect = table.getBoundingClientRect();
   const visibleArea = Math.round(tableRect.width * tableRect.height);
   let pageRange = null;
@@ -1559,6 +1563,7 @@ class TransactionScraper:
     rows.push({
       row_index: rowIndex, merchant_name: merchant, transaction_date: dateStr,
       currency: cur, amount: amt, merchant_location: location,
+      billed_amount: field(bi), billed_currency: field(bc),
     });
   });
   return { ok: true, visibleArea, pageRange, rows, empty, hasPager, unreadableRows };
@@ -1962,6 +1967,9 @@ class TransactionScraper:
         }
         if location := merchant_location(raw.get("merchant_location")):
             row["merchant_location"] = location
+        if raw.get("billed_amount"):
+            row["billed_amount"] = raw["billed_amount"]
+            row["billed_currency"] = normalize_currency_code(raw.get("billed_currency"))
         return row
 
     # ------------------------------------------------------------------

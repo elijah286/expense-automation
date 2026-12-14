@@ -71,6 +71,7 @@ from web.service import (
     ExpenseReportGroup,
     ExpenseService,
     MatchReviewItem,
+    ReceiptAlreadyLinked,
     ReceiptDoc,
     ReportReadiness,
     TransactionRow,
@@ -97,7 +98,7 @@ def _is_llm_task(task_name: str) -> bool:
     normalized = task_name.lower()
     return any(
         marker in normalized
-        for marker in ("matching", "scan & match", "receipt analysis", "receipt rescan")
+        for marker in ("matching", "scan & match", "receipt analysis", "receipt rescan", "generate description")
     )
 
 
@@ -160,7 +161,7 @@ _RECEIPT_AI_LABELS: dict[ReceiptMode, str] = {"openai": "OpenAI", "local": "Loca
 _RECEIPT_AI_SETUP_LINKS: dict[ReceiptMode, str] = {
     "openai": "/settings#receipt-ai-openai", "local": "/settings#receipt-ai-local",
 }
-_ReceiptAIUse = Literal["scan", "match", "scan-and-match"]
+_ReceiptAIUse = Literal["scan", "match", "scan-and-match", "description"]
 
 
 def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-and-match") -> None:
@@ -200,6 +201,8 @@ def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-a
                 "OpenAI reads purchase details such as the merchant, date, and amount, and can see "
                 "any time, location, or other information printed on the receipt."
             )
+        if use == "description":
+            ui.label("OpenAI receives the selected transaction and extracted receipt details. The file stays on this device.")
         if use in ("match", "scan-and-match"):
             ui.label(
                 "AI matching sends transaction details (merchant, date, amount, and currency) "
@@ -2494,6 +2497,8 @@ def _matching_badge_html(txn: TransactionRow) -> str:
         return _badge_html("low", label="Receipt unavailable")
     if txn.receipt_missing:
         return _badge_html("unmatched", label="Receipt marked missing")
+    if txn.matched_receipt and txn.match_reason == "Manually matched by user.":
+        return _badge_html("high", label="Manual")
     if txn.match_status == "not_scanned":
         return _badge_html("unmatched", label="Not scanned")
     return _badge_html(txn.match_status, txn.match_confidence)
@@ -7480,9 +7485,50 @@ def page_matching(request: Request):
                         description = ui.input(
                             "Description", value=draft.get("description", t.rich_description),
                         ).props(f"outlined dense maxlength={MAX_DESCRIPTION_LENGTH}").classes("w-full")
-                        save_details = ui.button("Save details", on_click=_save_details).props(
-                            "no-caps outline size=sm",
-                        ).classes("action-btn self-end").set_enabled(bool(draft))
+                        async def _generate_description(displayed_default: ReceiptMode | None):
+                            ai = await _confirm_receipt_ai(
+                                "generate a description for this transaction", use="description",
+                                details="Review the draft and choose Save details to keep it.",
+                                displayed_default=displayed_default,
+                            )
+                            if not ai or description.is_deleted:
+                                return
+                            original = description.value
+                            generated = ""
+
+                            def work(on_status):
+                                nonlocal generated
+                                on_status(f"Receipt AI provider: {_RECEIPT_AI_LABELS[ai.mode]}")
+                                generated = svc.generate_match_description(
+                                    t.line_id, t.matched_receipt, ai, cancel_check=activity_log.is_cancel_requested,
+                                    on_warning=lambda message: activity_log.emit("warning", message),
+                                )
+                                # Keep purchase text out of the background task log.
+                                return {"draft_ready": True}
+
+                            def show_draft(_):
+                                if description.is_deleted or description.value != original:
+                                    ui.notify("Selection or description changed. No draft applied.", type="info")
+                                    return
+                                description.set_value(generated)
+                                _edit_detail("description", generated, t.rich_description)
+                                description.run_method("focus")
+
+                            _run_background(
+                                "Generate description", work, "", on_done=show_draft,
+                                target=_activity_target("/matching", report_filter_id, line=t.line_id),
+                                cancel_event=threading.Event() if ai.mode == "local" else None,
+                            )
+
+                        with ui.row().classes("w-full items-center justify-end gap-2"):
+                            if item.receipt:
+                                generate = ui.button("Generate description", icon="auto_awesome").props(
+                                    "no-caps outline size=sm",
+                                ).classes("action-btn")
+                                _bind_receipt_ai_action(generate, "description", _generate_description)
+                            save_details = ui.button("Save details", on_click=_save_details).props(
+                                "no-caps outline size=sm",
+                            ).classes("action-btn").set_enabled(bool(draft))
                         type_select.on_value_change(
                             lambda e: _edit_detail("expense_type", e.value or "", t.expense_type),
                         )
@@ -7493,6 +7539,17 @@ def page_matching(request: Request):
                     # Receipt preview
                     if item.receipt:
                         r = item.receipt
+                        if len(r.matched_line_ids) > 1:
+                            ui.label(
+                                f"This receipt is linked to {len(r.matched_line_ids)} transactions. "
+                                "Check that each has a separate payment."
+                            ).classes("text-xs text-amber-700 mb-2")
+                            for other in queue:
+                                row = other.transaction
+                                if row.line_id != t.line_id and row.line_id in r.matched_line_ids:
+                                    ui.label(" · ".join(filter(None, (
+                                        row.merchant, row.amount, row.currency, row.date,
+                                    )))).classes("text-xs text-slate-500 mb-2")
                         with ui.row().classes("items-center gap-2 mb-3"):
                             ui.icon("description").classes("text-sm text-slate-400")
                             _scanned_text(r.vendor or r.filename, r.vendor_english, "text-sm font-semibold text-slate-700")
@@ -7711,9 +7768,23 @@ def _open_manual_pick_dialog(
         receipt for receipt in receipts if receipt.scannable and receipt.source_file not in suggested_paths
     ]
 
-    def _assign_receipt(receipt_path: str) -> None:
+    async def _assign_receipt(receipt_path: str) -> None:
         try:
-            svc.set_manual_match(line_id, receipt_path)
+            try:
+                svc.set_manual_match(line_id, receipt_path)
+            except ReceiptAlreadyLinked as exc:
+                with ui.dialog() as confirm, ui.card().classes("max-w-md gap-3 p-5"):
+                    ui.label("This receipt is already in use").classes("text-lg font-bold")
+                    ui.label(f"{exc} Only share it if it documents separate payments.")
+                    with ui.row().classes("w-full justify-end"):
+                        ui.button("Cancel", on_click=confirm.close).props("flat no-caps autofocus")
+                        ui.button("Link separate payment", on_click=lambda: confirm.submit(True)).props("no-caps")
+                try:
+                    if not await confirm:
+                        return
+                finally:
+                    confirm.delete()
+                svc.set_manual_match(line_id, receipt_path, allow_shared=True)
         except ValueError as exc:
             ui.notify(str(exc), type="negative")
             return
@@ -7738,6 +7809,8 @@ def _open_manual_pick_dialog(
                         "click",
                         lambda _, path=r.source_file: _assign_receipt(path),
                     ):
+                        if any(other != line_id for other in r.matched_line_ids):
+                            ui.label("Linked to another transaction").classes("text-xs text-amber-700")
                         if r.source_file in suggested_paths:
                             score = (scores or {}).get(r.source_file)
                             with ui.row().classes("items-center gap-2"):

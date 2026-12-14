@@ -72,6 +72,14 @@ class TransactionReconciliationTests(unittest.TestCase):
         self.assertEqual(load_approved_matches(self.root), self.approved)
         self.assertEqual(self.service.get_expense_report_groups()[0].line_ids, ["p0:r0", "p0:r1"])
 
+    def test_billing_currency_refresh_does_not_replace_original_charge_or_leave_stale_values(self):
+        self.refresh([dict(self.before[0], billed_amount="192.00", billed_currency="MXN"), self.before[1]])
+        line = load_expense_lines_cache(self.root)[0][0]
+        self.assertEqual((line["amount"], line["currency"]), ("9.50", "USD"))
+        self.assertEqual((line["billed_amount"], line["billed_currency"]), ("192.00", "MXN"))
+        self.refresh(self.before)
+        self.assert_import_unchanged()
+
     def test_missing_charge_and_return_preserve_links_and_positions(self):
         fresh = [charge("Kept charge", 0), charge("New charge", 1)]
         result = self.refresh(fresh)
@@ -306,6 +314,31 @@ class OracleTransactionTableTests(unittest.TestCase):
         self.show_charge("")
         self.scraper._scrape_credit_card_transactions()
         self.assertEqual([row["merchant_name"] for row in self.scraper._scraped_expense_lines], ["Cafe"])
+
+    def test_billing_columns_can_precede_the_original_amount(self):
+        self.page.set_content("""
+            <h1>Step 2 of 6</h1><h2>Credit Card Transactions</h2>
+            <table><thead><tr>
+                <th>Select</th><th>Merchant</th><th>Date</th><th>Billing Currency</th><th>Billed Amount</th>
+                <th>Transaction Currency</th><th>Transaction Amount</th>
+            </tr></thead><tbody><tr>
+                <td><input type="checkbox"></td><td>Hotel</td><td>2025-11-11</td><td>USD</td><td>154.45</td>
+                <td>MXN</td><td>3,066.00</td>
+            </tr></tbody></table>
+            <button>Save</button><button>Next</button>
+        """)
+        self.scraper._scrape_credit_card_transactions()
+        row, = self.scraper._scraped_expense_lines
+        self.assertEqual((row["amount"], row["currency"]), ("3,066.00", "MXN"))
+        self.assertEqual((row["billed_amount"], row["billed_currency"]), ("154.45", "USD"))
+
+    def test_only_one_amount_keeps_its_currency(self):
+        self.show_charge("")
+        self.page.get_by_text("Currency", exact=True).evaluate("el => el.textContent = 'Billing Currency'")
+        self.scraper._scrape_credit_card_transactions()
+        row, = self.scraper._scraped_expense_lines
+        self.assertEqual((row["amount"], row["currency"]), ("9.50", "USD"))
+        self.assertNotIn("billed_amount", row)
 
     def test_import_reads_only_explicit_merchant_location_columns(self):
         self.page.set_content("""

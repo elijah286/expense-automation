@@ -190,7 +190,8 @@ _FOLIO_CURRENCY = re.compile(
     r"\b(?:total (?:charges|credits|cargos|abonos)|balance|saldo)[ \t]*\(([A-Z]{3})\)", re.I,
 )
 _FOLIO_PAYMENT = re.compile(
-    rf"^[ \t]*\d{{1,4}}[./-]\d{{1,2}}[./-]\d{{2,4}}\.?[ \t]+(?:\d+_)?"
+    # OCR can place the date directly above the rest of the payment row.
+    rf"^[ \t]*\d{{1,4}}[./-]\d{{1,2}}[./-]\d{{2,4}}\.?(?:[ \t]+|[ \t]*\r?\n[ \t]*)(?:\d+_)?"
     rf"(?:master[ ]?card|visa|amex)[ \t]+(?:[*x-]*\d{{4}}[ \t]+)?[$€]?({_PRINTED_MONEY})[ \t]*$",
     re.I | re.M,
 )
@@ -700,6 +701,9 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
         return update
     if money := _verified_tipped_total(receipt, text) or _settled_pdf_total(path, receipt, text):
         update = {**update, **money}
+    if not update.get("equal_payment_hint"):
+        update = dict(update)
+        _equal_payment_hint(update, text)
     return update
 
 

@@ -191,7 +191,7 @@ def reconcile_scraped_transactions(
             added += 1
         # Only the portal owns these fields. Never import an ID or overwrite a
         # classification, receipt decision or description from scraped data.
-        for field in ("merchant_name", "transaction_date", "currency", "amount",
+        for field in ("merchant_name", "transaction_date", "currency", "amount", "billed_currency", "billed_amount",
                       "page_index", "row_index", "merchant_location"):
             if field in row:
                 line[field] = row[field]

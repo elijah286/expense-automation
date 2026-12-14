@@ -151,6 +151,15 @@ class SellerEvidenceTests(unittest.TestCase):
         self.assertNotIn("equal_payment_hint", scan(text, total_amount=48))
         self.assertNotIn("equal_payment_hint", scan(text.replace("Visa", "Room"), total_amount=47))
 
+    def test_split_date_cell_in_a_folio_still_requires_two_printed_credits(self):
+        text = ("11-11-25\n04_MasterCard 1234 3,066.00\n11-11-25. 04_MasterCard 1234 3,066.00\n"
+                "Total Cargos(MXN) Total Abonos(MXN)")
+        self.assertEqual(scan(text, currency="MXN", total_amount=6132)["equal_payment_hint"],
+                         {"amount": 3066, "currency": "MXN"})
+        for broken in (text.replace("11-11-25\n", "11-11-25\nRoom charge\n"),
+                       text.replace("3,066.00", "3,065.00", 1), text.replace("04_MasterCard", "Room", 1)):
+            self.assertNotIn("equal_payment_hint", scan(broken, currency="MXN", total_amount=6132))
+
     def test_recovered_report_cannot_teach_stale_aliases(self):
         report = {"recovered": True, "expenses": [{"kind": "credit_card", "merchant": "Airport Group",
                   "approval": {"source_file": "receipt.jpg", "approved": True}}],
@@ -159,6 +168,66 @@ class SellerEvidenceTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
+    def test_near_billed_amount_requires_independent_evidence_and_stays_review_only(self):
+        from matching.recommendations import rank_suggestions, review_payment
+
+        original = dict(LINE, currency="", amount="3,066.00 MXN")
+        line = dict(original, billed_amount="154.50", billed_currency="USD")
+        doc = dict(source_file="bill", vendor="River Books", receipt_date="2025-03-19",
+                   total_amount=154.45, currency="USD")
+        result = {"decision": "no_match"}
+        rank_suggestions([line], [doc], {"a": result}, {}, {})
+        self.assertIn("billed amount", result["suggestion_reasons"]["bill"])
+        self.assertLess(result["suggestion_scores"]["bill"], 85)
+        self.assertTrue(review_payment(line, doc, result)[1])
+        self.assertFalse(receipt_match_evidence(line, doc).exact_amount)
+        for txn, receipt in (
+            (original, doc), (dict(line, billed_currency="CAD"), doc), (dict(line, billed_amount="-154.45"), doc),
+            (dict(line, billed_amount="174.45"), doc), (line, dict(doc, vendor="Other shop")),
+            (line, dict(doc, receipt_date="2025-03-01")), (line, dict(doc, currency_conflict=True)),
+        ):
+            result = {"decision": "no_match"}
+            rank_suggestions([txn], [receipt], {"a": result}, {}, {})
+            self.assertFalse(result["review_receipts"])
+
+    def test_matching_recovers_two_card_rows_from_an_older_scan_with_a_different_billing_name(self):
+        from expense_lines_cache import save_analyses_snapshot, save_expense_lines_cache, load_analyses_snapshot
+        from receipt_ai import ReceiptAIConfig
+        from web.service import ExpenseService
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            folio, other = root / "folio.jpg", root / "booking.pdf"
+            Image.new("RGB", (24, 24), "white").save(folio)
+            other.touch()
+            lines = [dict(line_id=k, transaction_date="11-Nov-2025", merchant_name="Hotel Operator",
+                          currency="", amount="3,066.00 MXN") for k in ("a", "b")]
+            lines.append(dict(line_id="c", merchant_name="Booking", transaction_date="13-Nov-2025", amount="154.45 USD"))
+            save_expense_lines_cache(root, lines)
+            save_analyses_snapshot(root, [
+                dict(source_file=str(folio), vendor="Lakeside Inn", total_amount=6132, currency="MXN",
+                     receipt_date="2025-11-13", date_basis="hotel_bill", date_source="transcription_unverified"),
+                dict(source_file=str(other), vendor="Booking", receipt_date="2025-11-13",
+                     total_amount=154.45, currency="USD"),
+            ])
+            svc = ExpenseService(root)
+            printed = "11-11-25\nVisa 1234 3,066.00\n11-11-25. Visa 1234 3,066.00\nTotal Abonos(MXN)"
+            with (patch("local_receipts.supports_purchase_date_recovery", return_value=True),
+                  patch("local_receipts.read_receipt_text", return_value=printed) as ocr):
+                svc.run_full_matching_pipeline(ai=ReceiptAIConfig("fixture", ""))
+                ocr.assert_called_once_with(folio)
+            self.assertEqual(load_analyses_snapshot(root)[0]["equal_payment_hint"]["amount"], 3066)
+            rows = {q.transaction.line_id: q for q in svc.get_match_review_queue()}
+            self.assertEqual(rows["c"].receipt.source_file, str(other))
+            for key in ("a", "b"):
+                self.assertIsNone(rows[key].receipt)
+                self.assertEqual(rows[key].alternatives[0].source_file, str(folio))
+                self.assertIn("split", rows[key].transaction.suggestion_reasons[str(folio)])
+            svc.rescan_lines_for_match(["a"], ai=ReceiptAIConfig("fixture", ""))
+            single = next(q for q in svc.get_match_review_queue() if q.transaction.line_id == "a")
+            self.assertIsNone(single.receipt)
+            self.assertIn("two printed payments", single.transaction.suggestion_reasons[str(folio)])
+
     def test_confirmed_payment_beats_inferred_currency_regardless_of_order(self):
         confirmed = scan("Total USD 23.50", currency="USD")
         inferred = dict(confirmed, source_file="inferred.jpg", currency_inferred=True)

@@ -204,6 +204,9 @@ if sys.argv[4] != "select":
         module.svc.save_settings(receipt_mode="local")
         local_qwen.local_qwen_supported = lambda: True
         local_qwen.local_qwen_installed = lambda app_dir: True
+        local_receipts.read_receipt_details_locally = lambda *args: [
+            {"expense_type": None, "description": "Coffee and toast at the cafe"},
+        ]
         local_receipts.analyze_receipts_locally = lambda paths, app_dir, **kwargs: scan(paths, **kwargs)
     report = module.svc.create_expense_report_group("Synthetic travel")
     module.svc.assign_receipts_to_report([a["source_file"] for a in analyses], report.id)
@@ -1213,6 +1216,30 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
             row.get_by_role("checkbox").click()
             page.get_by_role("button", name="Unapprove selected", exact=True).click()
             expect(approved).to_be_hidden()
+
+    def test_manual_match_description_is_an_editable_draft_and_duplicate_requires_confirmation(self):
+        with self._documents_page(count=3, include_linked=True, scan_mode="local") as page:
+            page.goto("/matching")
+            page.get_by_text("Other card charge", exact=True).click()
+            rail = page.locator(".detail-side-drawer")
+            generate = rail.get_by_role("button", name="Generate description", exact=True)
+            expect(generate).to_have_count(0)
+            rail.get_by_role("button", name="Choose receipt").click()
+            picker = page.get_by_role("dialog").filter(has_text="Select a Receipt")
+            picker.get_by_text("Cafe 000", exact=True).click()
+            expect(page.get_by_text("This receipt is already in use", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            picker.get_by_text("Cafe 002", exact=True).click()
+            expect(rail.get_by_text("Manual", exact=True)).to_be_visible()
+            generate.click()
+            page.get_by_role("button", name="Continue with Qwen", exact=True).click()
+            editor = rail.get_by_role("textbox", name="Description", exact=True)
+            expect(editor).to_have_value("Coffee and toast at the cafe")
+            expect(page.get_by_text("Coffee and toast at the cafe", exact=True)).to_have_count(0)
+            editor.fill("Coffee and toast at the airport")
+            rail.get_by_role("button", name="Save details", exact=True).click()
+            page.reload()
+            expect(page.get_by_text("Coffee and toast at the airport", exact=True)).to_be_visible()
 
     def test_matching_shows_rich_description_in_table_and_detail(self):
         with self._documents_page(count=3, include_linked=True) as page:

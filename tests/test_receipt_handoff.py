@@ -10,7 +10,7 @@ from expense_lines_cache import (
 )
 from persistence.atomic_json import atomic_write_json
 from receipt_ai import ReceiptAIConfig
-from web.service import ExpenseService
+from web.service import ExpenseService, ReceiptAlreadyLinked
 
 
 class ReportReceiptTests(unittest.TestCase):
@@ -151,6 +151,44 @@ class ReportReceiptTests(unittest.TestCase):
         self.assertTrue(row.receipt_missing)
         self.assertEqual(row.expense_type, "Meals")
         self.assertFalse(load_approved_matches(self.root))
+
+    def test_manual_link_warns_before_reusing_an_approved_receipt(self):
+        save_expense_lines_cache(self.root, [self.line, dict(self.line, line_id="other", amount="500 MXN")])
+        with self.assertRaisesRegex(ReceiptAlreadyLinked, "Players Restaurant"):
+            self.service.set_manual_match("other", self.path)
+        self.service.set_manual_match("one", self.path)
+        with self.assertRaises(ReceiptAlreadyLinked):
+            self.service.set_manual_match("other", self.path)
+        self.assertEqual(set(load_approved_matches(self.root)), {"one"})
+        self.service.set_manual_match("other", self.path, allow_shared=True)
+        self.assertEqual(set(load_approved_matches(self.root)), {"one", "other"})
+
+    def test_description_draft_for_manual_match_ignores_batch_toggle_and_does_not_write(self):
+        self.service.save_settings(generate_rich_descriptions=False)
+        self.service.set_manual_match("one", self.path)
+        self.service.update_transaction_details("one", description="My original", expense_type="Meals")
+        before = load_receipt_line_matches(self.root), load_approved_matches(self.root)
+        ai = ReceiptAIConfig("local", "", mode="local")
+        def generate():
+            return self.service.generate_match_description(
+                "one", self.path, ai, cancel_check=lambda: False, on_warning=self.fail,
+            )
+        with patch("local_receipts.read_receipt_details_locally",
+                   return_value=[{"expense_type": None, "description": "Coffee and toast"}]) as reader:
+            self.assertEqual(generate(), "Coffee and toast")
+            self.assertEqual(reader.call_args.args[0], Path(self.path))
+        self.assertFalse(ai.generate_rich_descriptions)
+        self.assertEqual(before, (load_receipt_line_matches(self.root), load_approved_matches(self.root)))
+        row, = self.service.get_transactions()
+        self.assertEqual((row.expense_type, row.rich_description), ("Meals", "My original"))
+        with patch("web.service.suggest_receipt_details", return_value={}):
+            with self.assertRaisesRegex(ValueError, "No description"):
+                generate()
+        self.service.reject_match("one")
+        with patch("web.service.suggest_receipt_details") as stale:
+            with self.assertRaisesRegex(ValueError, "linked receipt changed"):
+                generate()
+            stale.assert_not_called()
 
     def test_vendor_estimates_preserve_missing_status_and_manual_corrections(self):
         save_analyses_snapshot(self.root, [])
