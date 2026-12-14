@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -51,7 +52,7 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         for patcher in (
             patch.object(matching, "svc", self.service),
             patch.object(matching, "page_frame"),
-            patch.object(self.service, "get_receipts", return_value=[self.receipt]),
+            patch.object(self.service, "get_receipts", side_effect=lambda: [replace(self.receipt)]),
             patch.object(core, "loop", asyncio.get_running_loop()),
         ):
             patcher.start()
@@ -99,7 +100,7 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
 
     def poll(self):
         callback = next(call.args[1] for call in self.timers.call_args_list
-                        if call.args[1].__name__ == "_live_match_update")
+                        if call.args[1].__name__ == "_refresh_matches")
         with self.client:
             callback()
 
@@ -334,6 +335,22 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rail.visible)
         self.assertTrue(any(isinstance(e, ui.label) and e.text == "First merchant"
                             and "text-lg" in e.classes for e in self.client.elements.values()))
+        self.navigate.assert_not_called()
+
+    async def test_removing_a_transaction_from_match_details_does_not_navigate(self):
+        report = self.service.create_expense_report_group("Travel")
+        self.service.assign_transactions_to_report(["one", "two"], report.id)
+        self.build_page(f"report={report.id}&line=one".encode())
+        remove = next(
+            e for e in self.client.elements.values()
+            if isinstance(e, ui.button) and e.text == "Remove from report" and "aria-label" not in e._props
+        )
+        self.click(remove)
+        await asyncio.sleep(0)
+        self.assertEqual(self.service.get_grouped_line_ids(), {"two": report.id})
+        labels = {e.text for e in self.client.elements.values() if isinstance(e, ui.label)}
+        self.assertNotIn("First merchant", labels)
+        self.assertIn("Second merchant", labels)
         self.navigate.assert_not_called()
 
     async def test_bulk_approval_and_unapproval_preserve_preview(self):

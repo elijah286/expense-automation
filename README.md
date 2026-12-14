@@ -453,6 +453,9 @@ not selected states. Accepting changes the button to **Accepted** and updates ap
 counts without navigating away, advancing selection, or resetting the receipt preview.
 Use **Unapprove** to undo acceptance. Rejecting clears the match and shows **Rejected**
 while keeping the transaction selected. The **A** / **R** shortcuts use the same behavior.
+Review actions such as approving a suggestion or marking a receipt missing keep the
+current row order and scroll position. Active filters still hide rows that no longer
+qualify. Click a column heading to sort again.
 
 ### Optional cash and mileage expenses
 

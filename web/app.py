@@ -17,6 +17,7 @@ import threading
 import urllib.parse
 import webbrowser
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -1875,6 +1876,7 @@ html.ea-dark .receipt-translation-toggle { color: #93c5fd; }
     box-shadow: 0 1px 3px rgba(0,0,0,0.08);
 }
 .match-list-toolbar { position: sticky; left: 0; }
+.sortable-header.match-sort-active { color: #3b82f6; background: var(--bg-row-selected); }
 .match-receipt-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .match-receipt-cell .receipt-thumbnail { flex: 0 0 32px; height: 28px; border-radius: 4px; }
 .match-receipt-cell .receipt-thumbnail .q-icon { font-size: 1rem; }
@@ -6683,6 +6685,66 @@ _MATCH_COLUMNS = (
 )
 
 
+_MATCH_VIEWPORT_JS = """
+(() => {
+    const table = getHtmlElement(__TABLE_ID__);
+    const rows = getHtmlElement(__ROWS_ID__);
+    const detail = getHtmlElement(__DETAIL_ID__);
+    const toolbar = getHtmlElement(__TOOLBAR_ID__);
+    const header = document.querySelector(".report-header-bar");
+    const footer = document.querySelector(".activity-footer");
+    let view;
+
+    function remember() {
+        const top = Math.max(header.getBoundingClientRect().bottom,
+            toolbar.classList.contains("table-selection-empty") ? 0 : toolbar.getBoundingClientRect().bottom);
+        const bottom = footer?.getBoundingClientRect().top ?? window.innerHeight;
+        const anchors = [];
+        // Find the visible rows without measuring the entire list on every scroll.
+        let lo = 0, hi = rows.children.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (rows.children[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
+            else hi = mid;
+        }
+        if (window.scrollY > 0) {
+            for (let i = lo; i < rows.children.length; i++) {
+                const row = rows.children[i];
+                const y = row.getBoundingClientRect().top;
+                if (y >= bottom) break;
+                anchors.push({row, y});
+            }
+        }
+        view = {anchors, y: window.scrollY, x: table.scrollLeft, detailY: detail.scrollTop};
+    }
+
+    window.addEventListener("scroll", remember, {passive: true});
+    window.addEventListener("resize", remember);
+    document.addEventListener("click", remember, {capture: true});
+    document.addEventListener("keydown", event => {
+        if (event.key === "a" || event.key === "r") remember();
+    }, {capture: true});
+    table.addEventListener("scroll", () => { view.x = table.scrollLeft; }, {passive: true});
+    detail.addEventListener("scroll", () => { view.detailY = detail.scrollTop; }, {passive: true});
+
+    // Vue applies the row changes as a batch. Restore against the first surviving
+    // visible row before paint, even if the action removed a row from the filter.
+    new MutationObserver(() => {
+        const change = table.dataset.matchViewport;
+        if (!change.startsWith("order-")) {
+            const anchor = view.anchors.find(({row}) => row.parentElement === rows);
+            const y = anchor ? window.scrollY + anchor.row.getBoundingClientRect().top - anchor.y : view.y;
+            if (Math.abs(window.scrollY - y) > 0.5) window.scrollTo(window.scrollX, y);
+            if (table.scrollLeft !== view.x) table.scrollLeft = view.x;
+            if (change.startsWith("detail-") && detail.scrollTop !== view.detailY) detail.scrollTop = view.detailY;
+        }
+        remember();
+    }).observe(table, {attributes: true, attributeFilter: ["data-match-viewport"]});
+    remember();
+})();
+"""
+
+
 @ui.page("/matching")
 def page_matching(request: Request):
     report_filter_id: str = ""
@@ -6696,7 +6758,7 @@ def page_matching(request: Request):
         pass
     if initial_filter not in {"all", "review", "not_scanned", "missing", "unmatched", "high", "approved"}:
         initial_filter = "all"
-    page_frame("Matching", report_filter_id)
+    report_select = page_frame("Matching", report_filter_id)
     ui.add_head_html(_CARD_ZOOM_JS)
 
     report_filter_name: str = ""
@@ -6768,14 +6830,12 @@ def page_matching(request: Request):
                         ui.notify(f"Approved {count} high-confidence matches", type="positive")
                     else:
                         ui.notify("No new high-confidence matches to approve", type="info")
-                    _refresh_approval_state()
+                    _refresh_matches()
 
-                high_count = sum(1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved)
                 approve_all_btn = ui.button(
-                    f"Accept All High ({high_count})",
+                    "Accept All High",
                     on_click=_do_approve_all,
                 ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
-                approve_all_btn.set_visibility(high_count > 0)
 
                 auto_match_button = ui.button(
                     "Run Auto-Match",
@@ -6792,7 +6852,7 @@ def page_matching(request: Request):
 
         def _on_match_search(e):
             state["search"] = e.args or ""
-            _render_all()
+            _render_all(reorder=True)
 
         def _needs_receipt_link(item: MatchReviewItem) -> bool:
             return item.receipt is None and not item.transaction.receipt_missing
@@ -6820,11 +6880,15 @@ def page_matching(request: Request):
         n_approved = sum(1 for q in queue if q.transaction.approved)
         n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
         n_missing = sum(1 for q in queue if _needs_receipt_link(q))
+        row_slots: dict[str, ui.element] = {}
+        row_items: dict[str, MatchReviewItem] = {}
         row_approval_icons: dict[str, ui.element] = {}
+        row_activity: dict[str, ui.html] = {}
         row_selection_controls: dict[str, tuple[ui.element, ui.checkbox]] = {}
-        select_all: ui.checkbox | None = None
-        shown_detail_lid: str | None = None
+        displayed_lids: list[str] = []
+        shown_detail: MatchReviewItem | None = None
         detail_approval_update: Callable[[bool], None] | None = None
+        viewport_revision = 0
 
         def _refresh_queue():
             nonlocal queue, total, n_review, n_high, n_approved, n_unmatched, n_missing
@@ -6842,87 +6906,56 @@ def page_matching(request: Request):
             n_unmatched = sum(1 for q in queue if q.display_status == "unmatched")
             n_missing = sum(1 for q in queue if _needs_receipt_link(q))
 
-        def _match_queue_sig(*, include_approval: bool = True) -> tuple:
-            return tuple(
-                (
-                    q.transaction.line_id,
-                    q.transaction.match_status,
-                    round(q.transaction.match_confidence, 4) if q.transaction.match_confidence else 0.0,
-                    q.transaction.matched_receipt,
-                    q.transaction.receipt_unavailable,
-                    q.transaction.expense_type,
-                    q.transaction.rich_description,
-                    q.transaction.approved if include_approval else None,
-                    q.transaction.match_reason,
-                    (
-                        q.receipt.source_file, q.receipt.vendor, q.receipt.vendor_english, q.receipt.filename,
-                        q.receipt.analyzed, q.receipt.rotation, q.receipt.is_image,
-                    ) if q.receipt else None,
-                    tuple(
-                        (receipt.source_file, receipt.display_vendor, receipt.display_total, receipt.date,
-                         receipt.analyzed, receipt.rotation, receipt.filename, receipt.vendor,
-                         q.transaction.suggestion_scores.get(receipt.source_file),
-                         q.transaction.suggestion_reasons.get(receipt.source_file)) for receipt in q.alternatives
-                    ),
-                )
-                for q in queue
+        def _same_match_contents(previous: MatchReviewItem, item: MatchReviewItem) -> bool:
+            return (
+                replace(previous.transaction, approved=item.transaction.approved) == item.transaction
+                and previous.receipt == item.receipt
+                and previous.alternatives == item.alternatives
             )
 
-        @ui.refreshable
-        def _render_summary():
+        with ui.row().classes("items-center gap-4 mb-5"):
+            total_label = ui.label().classes("text-sm font-semibold text-slate-600")
+            amount_label = ui.label().classes("text-sm text-slate-400")
+            approved_badge = ui.label().classes("confidence-badge badge-high")
+            high_badge = ui.label().style(
+                "padding:2px 8px;border-radius:12px;background:#dbeafe;"
+                "color:#1d4ed8;font-size:0.7rem;font-weight:600"
+            )
+            review_badge = ui.label().classes("confidence-badge badge-medium")
+            unmatched_badge = ui.label().classes("confidence-badge badge-unmatched")
+        with ui.row().classes("items-center gap-3 w-full mb-4"):
+            with ui.element("div").classes("review-progress").style("flex:1"):
+                progress = ui.element("div").classes("review-progress-fill")
+            approval_count = ui.label().classes("text-sm font-medium text-slate-500")
+
+        def _update_summary():
             high_count = sum(
                 1 for q in queue if q.transaction.match_status == "high" and not q.transaction.approved
             )
             approve_all_btn.set_text(f"Accept All High ({high_count})")
             approve_all_btn.set_visibility(high_count > 0)
-            with ui.row().classes("items-center gap-4 mb-5"):
-                ui.label(
-                    f"{total} transaction{'s' if total != 1 else ''}"
-                ).classes("text-sm font-semibold text-slate-600")
+            total_label.set_text(f"{total} transaction{'s' if total != 1 else ''}")
+            total_amt = sum(_safe_amount_float(q.transaction.amount) for q in queue)
+            amount_label.set_text(f"·  Total: ${total_amt:,.2f}")
+            amount_label.set_visibility(bool(total_amt))
+            for label, count, text in (
+                (approved_badge, n_approved, "approved"), (high_badge, n_high, "high"),
+                (review_badge, n_review, "needs review"), (unmatched_badge, n_unmatched, "unmatched"),
+            ):
+                label.set_text(f"{count} {text}")
+                label.set_visibility(bool(count))
+            progress.style(f"width:{int(n_approved * 100 / total) if total else 0}%")
+            approval_count.set_text(f"{n_approved}/{total} approved")
 
-                total_amt = sum(
-                    _safe_amount_float(q.transaction.amount) for q in queue
-                )
-                if total_amt:
-                    ui.label(f"·  Total: ${total_amt:,.2f}").classes(
-                        "text-sm text-slate-400"
-                    )
-
-                if n_approved:
-                    ui.html(
-                        f'<span class="confidence-badge badge-high">'
-                        f'{n_approved} approved</span>'
-                    )
-                if n_high:
-                    ui.html(
-                        f'<span style="display:inline-flex;align-items:center;gap:4px;'
-                        f'padding:2px 8px;border-radius:12px;background:#dbeafe;'
-                        f'color:#1d4ed8;font-size:0.7rem;font-weight:600">'
-                        f'{n_high} high</span>'
-                    )
-                if n_review:
-                    ui.html(
-                        f'<span class="confidence-badge badge-medium">'
-                        f'{n_review} needs review</span>'
-                    )
-                if n_unmatched:
-                    ui.html(
-                        f'<span class="confidence-badge badge-unmatched">'
-                        f'{n_unmatched} unmatched</span>'
-                    )
-
-            progress_pct = int((n_approved / total) * 100) if total else 0
-            with ui.row().classes("items-center gap-3 w-full mb-4"):
-                ui.html(
-                    f'<div class="review-progress" style="flex:1">'
-                    f'<div class="review-progress-fill" style="width:{progress_pct}%"></div></div>'
-                )
-                ui.label(f"{n_approved}/{total} approved").classes("text-sm font-medium text-slate-500")
-
-        _render_summary()
-
-        # --- Filter chips ---
-        filter_chips_container = ui.row().classes("items-center gap-2 mb-5")
+        filter_buttons: dict[str, tuple[str, ui.button]] = {}
+        with ui.row().classes("items-center gap-2 mb-5"):
+            for key, label in (
+                ("all", "All"), ("review", "Needs Review"), ("not_scanned", "Not Scanned"),
+                ("missing", "No Receipt Link"), ("unmatched", "Unmatched"),
+                ("high", "High Confidence"), ("approved", "Approved"),
+            ):
+                button = ui.button(on_click=lambda _, f=key: _set_filter(f)).props("no-caps size=sm").classes("text-xs")
+                filter_buttons[key] = label, button
 
         column_layout = table_columns("matching", "Matches", _MATCH_COLUMNS, grid_inset=24)
 
@@ -6979,7 +7012,7 @@ def page_matching(request: Request):
         def _set_filter(f: str):
             state["filter"] = f
             state["selected_lids"].clear()
-            _render_all()
+            _render_all(reorder=True)
 
         def _match_toggle_sort(col: str):
             if state["sort_col"] == col:
@@ -6987,18 +7020,13 @@ def page_matching(request: Request):
             else:
                 state["sort_col"] = col
                 state["sort_asc"] = True
-            _render_all()
+            _render_all(reorder=True)
 
-        def _render_all():
-            items = _filtered_queue()
-            state["_queue_sig"] = _match_queue_sig()
-            row_approval_icons.clear()
-            row_selection_controls.clear()
-            _render_summary.refresh()
-            _render_filter_chips()
-            layout_container.clear()
-            _render_table(items)
-            _sync_match_selection(refresh_detail=True)
+        def _render_all(*, reorder: bool = False):
+            _update_summary()
+            _update_filter_chips()
+            _render_table(_filtered_queue(), reorder=reorder)
+            _sync_match_selection(keep_position=not reorder)
 
         def _select_all_value() -> bool | None:
             selected = state["selected_lids"]
@@ -7006,8 +7034,8 @@ def page_matching(request: Request):
                 return False
             return True if len(selected) == len(row_selection_controls) else None
 
-        def _sync_match_selection(*, refresh_detail: bool = False):
-            nonlocal shown_detail_lid, detail_approval_update
+        def _sync_match_selection(*, keep_position: bool = True):
+            nonlocal shown_detail, detail_approval_update, viewport_revision
             selected: set[str] = state["selected_lids"]
             selected.intersection_update(row_selection_controls)
             if state["selection_anchor"] not in selected:
@@ -7016,93 +7044,70 @@ def page_matching(request: Request):
                 state["selected_lid"] = None
             _sync_grid_selection(row_selection_controls, selected)
             _set_table_selection(selection_toolbar, selection_count, len(selected))
-            if select_all is not None:
-                select_all.set_value(_select_all_value())
+            select_all.set_value(_select_all_value())
 
-            lid = state["selected_lid"]
-            if lid == shown_detail_lid and not refresh_detail:
-                return
-            shown_detail_lid = lid
-            detail_approval_update = None
-            match_detail_slot.clear()
-            if lid is not None:
-                with match_detail_slot:
-                    detail_approval_update = _render_detail(lid)
-            match_detail_rail.set_visibility(lid is not None)
+            item = row_items.get(state["selected_lid"])
+            same_line = item is not None and shown_detail is not None and (
+                item.transaction.line_id == shown_detail.transaction.line_id
+            )
+            if item != shown_detail:
+                if item is not None and shown_detail is not None and _same_match_contents(shown_detail, item):
+                    if detail_approval_update is not None:
+                        detail_approval_update(item.transaction.approved)
+                else:
+                    detail_approval_update = None
+                    match_detail_slot.clear()
+                    if item is not None:
+                        with match_detail_slot:
+                            detail_approval_update = _render_detail(item)
+                shown_detail = item
+                match_detail_rail.set_visibility(item is not None)
 
-        def _refresh_approval_state(*, check_row_changes: bool = False):
-            if check_row_changes:
-                before = _match_queue_sig(include_approval=False), list(row_selection_controls)
+            viewport_revision += 1
+            mode = "order" if not keep_position else "detail" if same_line else "list"
+            layout_container.props(f"data-match-viewport={mode}-{viewport_revision}")
+
+        def _refresh_matches():
+            previous = queue
             _refresh_queue()
-            if check_row_changes and before != (
-                _match_queue_sig(include_approval=False),
-                [q.transaction.line_id for q in _filtered_queue()],
-            ):
+            if queue != previous:
                 _render_all()
-                return
-            for q in queue:
-                lid = q.transaction.line_id
-                approved = q.transaction.approved
-                if icon := row_approval_icons.get(lid):
-                    icon.set_visibility(approved)
-                if lid == shown_detail_lid and detail_approval_update is not None:
-                    detail_approval_update(approved)
-            _render_summary.refresh()
-            _render_filter_chips()
-            # Acknowledge the saved state so the polling timer doesn't rebuild the preview.
-            state["_queue_sig"] = _match_queue_sig()
 
         def _accept_match(lid: str):
             svc.approve_match(lid)
-            _refresh_approval_state()
+            _refresh_matches()
             if any(q.transaction.line_id == lid and q.transaction.approved for q in queue):
                 ui.notify("Match accepted", type="positive")
             else:
-                _render_all()
                 ui.notify("Could not accept match: no matched receipt is available", type="negative")
 
         def _reject_match(lid: str):
             svc.reject_match(lid)
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
             ui.notify("Match rejected", type="warning")
 
         def _reconsider(lid: str):
             svc.reconsider_receipts(lid)
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
             ui.notify("Previous receipts can be suggested on the next match run.")
 
-        def _live_match_update():
-            _refresh_queue()
-            if state["_queue_sig"] != _match_queue_sig():
-                _render_all()
-
-        def _render_filter_chips():
-            filter_chips_container.clear()
-            n_not_scanned = sum(q.transaction.match_status == "not_scanned" for q in queue)
-            with filter_chips_container:
-                for fval, flabel, fcount in [
-                    ("all", "All", total),
-                    ("review", "Needs Review", n_review),
-                    ("not_scanned", "Not Scanned", n_not_scanned),
-                    ("missing", "No Receipt Link", n_missing),
-                    ("unmatched", "Unmatched", n_unmatched),
-                    ("high", "High Confidence", n_high),
-                    ("approved", "Approved", n_approved),
-                ]:
-                    is_active = state["filter"] == fval
-                    props = "no-caps unelevated size=sm" if is_active else "no-caps flat size=sm"
-                    color = "color=primary" if is_active else ""
-                    ui.button(
-                        f"{flabel} ({fcount})",
-                        on_click=lambda _, fv=fval: _set_filter(fv),
-                    ).props(f"{props} {color}").classes("text-xs")
+        def _update_filter_chips():
+            counts = {
+                "all": total, "review": n_review, "missing": n_missing, "unmatched": n_unmatched,
+                "high": n_high, "approved": n_approved,
+                "not_scanned": sum(q.transaction.match_status == "not_scanned" for q in queue),
+            }
+            for key, (label, button) in filter_buttons.items():
+                button.set_text(f"{label} ({counts[key]})")
+                if key == state["filter"]:
+                    button.props("unelevated", remove="flat")
+                else:
+                    button.props("flat", remove="unelevated")
 
         def _select_item(lid: str, shift: bool = False, ctrl: bool = False):
             """Handle row click with optional multi-select modifiers."""
             if shift:
-                lids = list(row_selection_controls)
+                lids = displayed_lids
                 anchor = state["selection_anchor"]
                 state["selected_lid"] = None
                 if anchor in lids and lid in lids:
@@ -7153,8 +7158,7 @@ def page_matching(request: Request):
             else:
                 svc.mark_receipt_missing(lid)
                 ui.notify("Marked as receipt missing", type="positive")
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
 
         async def _do_rescan_selected(displayed_default: ReceiptMode | None):
             sel = list(state["selected_lids"])
@@ -7163,18 +7167,20 @@ def page_matching(request: Request):
                 return
             await _start_auto_match(report_id=report_filter_id, line_ids=sel, displayed_default=displayed_default)
 
-        def _do_remove_from_report():
-            sel = list(state["selected_lids"])
-            if not sel:
+        def _remove_from_report(line_ids: list[str]):
+            if not line_ids:
                 ui.notify("Select one or more items first", type="warning")
                 return
             if report_filter_id in ("", "__uncategorized__"):
                 ui.notify("Select a specific report first", type="warning")
                 return
-            svc.assign_transactions_to_report(sel, None)
-            ui.notify(f"Removed {len(sel)} item(s) from report", type="positive")
-            _refresh_queue()
-            _render_all()
+            svc.assign_transactions_to_report(line_ids, None)
+            if report_select is not None:
+                report_select.set_options(
+                    _report_header_options(svc.get_expense_report_groups(), len(svc.get_transactions()))
+                )
+            ui.notify(f"Removed {len(line_ids)} item(s) from report", type="positive")
+            _refresh_matches()
 
         def _do_bulk_approve_selected():
             sel = state["selected_lids"].copy()
@@ -7186,7 +7192,7 @@ def page_matching(request: Request):
                 for q in queue if q.transaction.line_id in sel and (doc := q.display_receipt)
             }
             count = svc.approve_matches(list(displayed), displayed_receipts=displayed)
-            _refresh_approval_state(check_row_changes=True)
+            _refresh_matches()
             skipped = len(sel - {q.transaction.line_id for q in queue if q.transaction.approved})
             message = f"Approved {count} selected match{'es' if count != 1 else ''}"
             if skipped:
@@ -7211,7 +7217,7 @@ def page_matching(request: Request):
                 ui.notify(f"Unapproved {count} selected item{'s' if count != 1 else ''}", type="positive")
             else:
                 ui.notify("No selected items were approved", type="info")
-            _refresh_approval_state()
+            _refresh_matches()
 
         def _do_bulk_reject_selected():
             sel = list(state["selected_lids"])
@@ -7220,8 +7226,7 @@ def page_matching(request: Request):
                 return
             count = svc.reject_matches(sel)
             ui.notify(f"Rejected {count} selected match{'es' if count != 1 else ''}", type="warning")
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
 
         def _do_bulk_unmark_missing():
             sel = list(state["selected_lids"])
@@ -7231,8 +7236,7 @@ def page_matching(request: Request):
             for lid in sel:
                 svc.unmark_receipt_missing(lid)
             ui.notify(f"Removed receipt-missing flag from {len(sel)} selected item{'s' if len(sel) != 1 else ''}", type="positive")
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
 
 
         def _build_match_selection_toolbar() -> tuple[ui.element, ui.label]:
@@ -7248,7 +7252,7 @@ def page_matching(request: Request):
             if report_filter_id not in ("", "__uncategorized__"):
                 action_specs.append((
                     "Remove from report", "Remove selected from report", "remove_circle_outline",
-                    _do_remove_from_report, "selection-destructive",
+                    lambda: _remove_from_report(list(state["selected_lids"])), "selection-destructive",
                 ))
             with actions:
                 for text, label, icon, callback, css in action_specs:
@@ -7261,53 +7265,62 @@ def page_matching(request: Request):
                         button.on_click(callback)
             return toolbar, count_label
 
-        def _render_table(items: list[MatchReviewItem]):
-            nonlocal select_all
-            select_all = None
-            if not items:
-                layout_container.classes(remove="match-list")
-                with layout_container:
-                    _empty_state("filter_list", "No items match this filter", "Try a different filter.")
-                return
+        def _match_row_activity(item: MatchReviewItem) -> str:
+            t = item.transaction
+            return _row_activity_html(
+                t.line_id, "Evaluating match",
+                f'<span class="status-dot status-dot-{item.display_status}"></span>',
+                waits_for_receipts=not (t.approved or t.receipt_missing),
+            )
 
+        def _render_table(items: list[MatchReviewItem], *, reorder: bool):
+            nonlocal displayed_lids
             filtered_count = len(items)
+            table_count.set_text(
+                (f"{filtered_count} of {total}" if filtered_count != total else str(total))
+                + f" match{'es' if total != 1 else ''}"
+            )
+            table_count_bar.set_visibility(bool(items))
+            table_header.set_visibility(bool(items))
+            no_matches.set_visibility(not items)
+            layout_container.classes(add="match-list" if items else None, remove="match-list" if not items else None)
+            # Keep the header and horizontal scroll container mounted across data changes.
+            sc, sa = state["sort_col"], state["sort_asc"]
+            for col, (label, element) in sort_labels.items():
+                element.set_text(f"{label}{_sort_arrow(sc, sa, col)}")
+                element.classes(add="match-sort-active" if sc == col else None,
+                                remove="match-sort-active" if sc != col else None)
 
-            with layout_container.classes("match-list"):
-                with ui.row().classes("match-list-toolbar items-center gap-x-3 gap-y-2 px-3 py-3"):
-                    count_text = (
-                        f"{filtered_count} of {total}"
-                        if filtered_count != total else str(total)
-                    ) + f" match{'es' if total != 1 else ''}"
-                    ui.label(count_text).classes("text-sm font-semibold text-slate-600")
+            by_id = {item.transaction.line_id: item for item in items}
+            order = list(by_id)
+            if not reorder:
+                # Status changes must not send a row to a different part of the review queue.
+                order = [lid for lid in displayed_lids if lid in by_id] + [lid for lid in by_id if lid not in row_slots]
 
-                sc, sa = state["sort_col"], state["sort_asc"]
-                with ui.element("div").classes("match-grid ea-column-head").style(
-                    "padding-block:8px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
-                    "letter-spacing:0.06em;color:var(--text-muted);"
-                    "background:var(--bg-surface);border-bottom:2px solid var(--border-default);border-radius:8px 8px 0 0;"
-                    "position:sticky;top:0;z-index:10;"
-                ):
-                    select_all = ui.checkbox(on_change=_toggle_select_all).props(
-                        'dense size=xs aria-label="Select all matches"'
-                    ).style("margin:0;padding:0;min-height:0")
-
-                    ui.element("div")  # status dot column
-                    for col_key, col_label, *_ in _MATCH_COLUMNS[2:-1]:
-                        is_active = sc == col_key
-                        lbl = ui.label(f"{col_label}{_sort_arrow(sc, sa, col_key)}")
-                        lbl.classes("sortable-header").props(f"data-ea-column={col_key}")
-                        lbl.style(
-                            "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;"
-                            "user-select:none;"
-                            + ("color:#3b82f6;background:var(--bg-row-selected);" if is_active else "")
-                        )
-                        lbl.on("click", lambda _, c=col_key: _match_toggle_sort(c))
-                    with ui.element("div").props("data-ea-column=missing").classes("flex items-center"):
-                        ui.icon("do_not_disturb").style(
-                            "font-size:0.85rem;color:#94a3b8"
-                        ).tooltip("Receipt Missing")
-
-                for item in items:
+            for lid in row_slots.keys() - by_id.keys():
+                row_slots.pop(lid).delete()
+                row_items.pop(lid)
+                row_activity.pop(lid)
+                row_approval_icons.pop(lid, None)
+                row_selection_controls.pop(lid)
+            for lid in order:
+                item = by_id[lid]
+                previous = row_items.get(lid)
+                row_items[lid] = item
+                if previous == item:
+                    continue
+                if previous is not None and _same_match_contents(previous, item):
+                    if icon := row_approval_icons.get(lid):
+                        icon.set_visibility(item.transaction.approved)
+                    row_activity[lid].set_content(_match_row_activity(item))
+                    continue
+                if lid not in row_slots:
+                    with rows_container:
+                        row_slots[lid] = ui.element("div")
+                else:
+                    row_slots[lid].clear()
+                    row_approval_icons.pop(lid, None)
+                with row_slots[lid]:
                     t = item.transaction
                     status_colors = {
                         "high": "var(--color-high)", "medium": "var(--color-medium)",
@@ -7342,13 +7355,7 @@ def page_matching(request: Request):
                             ),
                             js_handler="(checked, event) => emit(checked, Boolean(event?.shiftKey))",
                         )
-                        ui.html(
-                            _row_activity_html(
-                                t.line_id, "Evaluating match",
-                                f'<span class="status-dot status-dot-{item.display_status}"></span>',
-                                waits_for_receipts=not (t.approved or t.receipt_missing),
-                            )
-                        )
+                        row_activity[lid] = ui.html(_match_row_activity(item))
 
                         with ui.element("div").props("data-ea-column=merchant").style(
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis"
@@ -7407,22 +7414,20 @@ def page_matching(request: Request):
                                     "font-size:1rem;color:#d97706"
                                 ).tooltip("Receipt marked missing")
 
+            if order != displayed_lids:
+                for index, lid in enumerate(order):
+                    slot = row_slots[lid]
+                    if rows_container.default_slot.children[index] is not slot:
+                        slot.move(target_index=index)
+                displayed_lids = order
+
         def _do_bulk_mark_missing():
             for lid in list(state["selected_lids"]):
                 svc.mark_receipt_missing(lid)
             ui.notify(f"Marked {len(state['selected_lids'])} item(s) as receipt missing", type="positive")
-            _refresh_queue()
-            _render_all()
+            _refresh_matches()
 
-        def _render_detail(selected_lid: str) -> Callable[[bool], None] | None:
-            item = None
-            for q in queue:
-                if q.transaction.line_id == selected_lid:
-                    item = q
-                    break
-            if not item:
-                return None
-
+        def _render_detail(item: MatchReviewItem) -> Callable[[bool], None] | None:
             update_approval = None
             t = item.transaction
             status_color = {
@@ -7462,8 +7467,7 @@ def page_matching(request: Request):
                             return
                         detail_drafts.pop(t.line_id, None)
                         ui.notify("Expense details saved", type="positive")
-                        _refresh_queue()
-                        _render_all()
+                        _refresh_matches()
 
                     def _edit_detail(field: str, value: str, original: str):
                         if value == original:
@@ -7623,11 +7627,8 @@ def page_matching(request: Request):
                     lid = t.line_id
 
                     def _manual_pick(lid=lid):
-                        def _on_picked():
-                            _refresh_queue()
-                            _render_all()
                         _open_manual_pick_dialog(
-                            lid, svc.get_receipts(), _on_picked,
+                            lid, svc.get_receipts(), _refresh_matches,
                             alternatives=item.alternatives, scores=t.suggestion_scores, reasons=t.suggestion_reasons,
                         )
 
@@ -7635,14 +7636,6 @@ def page_matching(request: Request):
                         await _start_auto_match(
                             report_id=report_filter_id, line_ids=[lid], displayed_default=displayed_default,
                         )
-
-                    def _remove_single_from_report(lid=lid):
-                        if report_filter_id in ("", "__uncategorized__"):
-                            ui.notify("Select a report first to remove items", type="warning")
-                            return
-                        svc.assign_transactions_to_report([lid], None)
-                        ui.notify("Removed from report", type="positive")
-                        ui.navigate.to(f"/matching?report={report_filter_id}")
 
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         if item.receipt:
@@ -7705,19 +7698,49 @@ def page_matching(request: Request):
                         _bind_receipt_ai_action(rescan, "this transaction", _rescan_single)
 
                         if report_filter_id not in ("", "__uncategorized__"):
-                            ui.button("Remove from report", icon="remove_circle_outline", on_click=_remove_single_from_report).props(
+                            ui.button("Remove from report", icon="remove_circle_outline",
+                                      on_click=lambda: _remove_from_report([lid])).props(
                                 "no-caps outline size=sm color=negative"
                             ).classes("action-btn")
             return update_approval
 
         with column_layout:
             selection_toolbar, selection_count = _build_match_selection_toolbar()
-            layout_container = ui.element("div").classes("data-table-scroll").props(
+            sort_labels: dict[str, tuple[str, ui.label]] = {}
+            with ui.element("div").classes("data-table-scroll match-list").props(
                 'tabindex=0 role=region aria-label="Matches table"'
-            )
-        _render_all()
+            ) as layout_container:
+                with ui.row().classes("match-list-toolbar items-center gap-x-3 gap-y-2 px-3 py-3") as table_count_bar:
+                    table_count = ui.label().classes("text-sm font-semibold text-slate-600")
+                with ui.element("div").classes("match-grid ea-column-head").style(
+                    "padding-block:8px;font-size:0.7rem;font-weight:700;text-transform:uppercase;"
+                    "letter-spacing:0.06em;color:var(--text-muted);"
+                    "background:var(--bg-surface);border-bottom:2px solid var(--border-default);border-radius:8px 8px 0 0;"
+                    "position:sticky;top:0;z-index:10;"
+                ) as table_header:
+                    select_all = ui.checkbox(on_change=_toggle_select_all).props(
+                        'dense size=xs aria-label="Select all matches"'
+                    ).style("margin:0;padding:0;min-height:0")
+                    ui.element("div")  # status dot column
+                    for col, label, *_ in _MATCH_COLUMNS[2:-1]:
+                        element = ui.label(label).classes("sortable-header").props(f"data-ea-column={col}").style(
+                            "cursor:pointer;padding:4px 6px;border-radius:4px;transition:all 0.15s;user-select:none;"
+                        ).on("click", lambda _, c=col: _match_toggle_sort(c))
+                        sort_labels[col] = label, element
+                    with ui.element("div").props("data-ea-column=missing").classes("flex items-center"):
+                        ui.icon("do_not_disturb").style("font-size:0.85rem;color:#94a3b8").tooltip("Receipt Missing")
+                with ui.element("div") as no_matches:
+                    _empty_state("filter_list", "No items match this filter", "Try a different filter.")
+                rows_container = ui.element("div")
+        _render_all(reorder=True)
         ui.run_javascript(_RECEIPT_LIST_PREVIEWS_JS.replace("__LIST_ID__", str(layout_container.id)))
-        ui.timer(1.0, _live_match_update)
+        ui.run_javascript(
+            _MATCH_VIEWPORT_JS.replace("__TABLE_ID__", str(layout_container.id))
+            .replace("__ROWS_ID__", str(rows_container.id))
+            .replace("__DETAIL_ID__", str(match_detail_slot.id))
+            .replace("__TOOLBAR_ID__", str(selection_toolbar.id))
+        )
+        ui.timer(1.0, _refresh_matches)
 
         # Keyboard shortcuts
         def _on_key(e):
@@ -7740,20 +7763,11 @@ def page_matching(request: Request):
                     _accept_match(item.transaction.line_id)
             elif key == "r" and item.receipt:
                 _reject_match(item.transaction.line_id)
-            elif e.key.arrow_down or key == "j":
-                items = _filtered_queue()
-                for i, q in enumerate(items):
-                    if q.transaction.line_id == selected_lid and i + 1 < len(items):
-                        nid = items[i + 1].transaction.line_id
-                        _select_item(nid)
-                        break
-            elif e.key.arrow_up or key == "k":
-                items = _filtered_queue()
-                for i, q in enumerate(items):
-                    if q.transaction.line_id == selected_lid and i > 0:
-                        nid = items[i - 1].transaction.line_id
-                        _select_item(nid)
-                        break
+            elif e.key.arrow_down or key == "j" or e.key.arrow_up or key == "k":
+                offset = 1 if e.key.arrow_down or key == "j" else -1
+                index = displayed_lids.index(selected_lid) + offset
+                if 0 <= index < len(displayed_lids):
+                    _select_item(displayed_lids[index])
 
         ui.keyboard(on_key=_on_key)
 

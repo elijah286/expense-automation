@@ -155,12 +155,15 @@ if sys.argv[6] == "suggested":
         save_expense_lines_cache(root, rows)
         pdf = paths[1]
         save_receipt_line_matches(root, {
-            f"charge-{i}": {
-                "decision": "review", "review_receipts": [pdf], "suggestion_scores": {pdf: score},
-                "suggestion_details": {"source_file": pdf, "suggested_expense_type": "Meals",
-                                       "rich_description": "Meal while traveling"},
-            }
-            for i, score in [(4, 44), (9, 95)]
+            **{row["line_id"]: {"decision": "no_match"} for row in rows},
+            **{
+                f"charge-{i}": {
+                    "decision": "review", "review_receipts": [pdf], "suggestion_scores": {pdf: score},
+                    "suggestion_details": {"source_file": pdf, "suggested_expense_type": "Meals",
+                                           "rich_description": "Meal while traveling"},
+                }
+                for i, score in [(4, 44), (9, 95)]
+            },
         })
         report = module.svc.create_expense_report_group("Synthetic travel")
         module.svc.assign_transactions_to_report([row["line_id"] for row in rows], report.id)
@@ -1032,6 +1035,67 @@ class DocumentsSelectionBrowserTests(unittest.TestCase):
                 self.assertAlmostEqual(second.bounding_box()["y"], row_y, delta=2)
                 self.assertEqual(first.get_attribute("id"), row_id)
                 self.assertEqual(toolbar.get_attribute("id"), toolbar_id)
+
+    def test_approving_a_suggestion_and_marking_missing_keep_the_view_in_place(self):
+        with self._documents_page(count=2, include_suggestions=True, extra_transactions=25) as page:
+            page.set_viewport_size({"width": 1240, "height": 700})
+            page.goto("/matching?line=charge-9")
+            page.wait_for_function(
+                "window.did_handshake && document.documentElement.style.getPropertyValue('--table-sticky-top')"
+            )
+            table = page.get_by_role("region", name="Matches table")
+            rail = page.get_by_role("complementary", name="Match details")
+            selected = table.locator(".match-grid").filter(has_text="Travel charge 09")
+            neighbor = table.get_by_text("Travel charge 10", exact=True)
+            toolbar = page.get_by_role("group", name="Matching selection")
+            expect(rail.get_by_text("Suggested receipt · Not linked", exact=True)).to_be_visible()
+            selected.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 300)")
+            scroll_x = table.evaluate("node => { node.scrollLeft = 40; return node.scrollLeft; }")
+            self.assertGreater(scroll_x, 0)
+            self.assertGreater(page.evaluate("scrollY"), 350)
+            selected_y = selected.bounding_box()["y"]
+            neighbor_id = neighbor.get_attribute("id")
+            self.assertLess(neighbor.bounding_box()["y"], 600)
+
+            for action, result in (
+                ("Approve selected", "Accepted"),
+                ("Mark selected as receipt missing", "Undo Receipt Missing"),
+                ("Undo receipt missing", "Receipt Missing"),
+            ):
+                button = toolbar.get_by_role("button", name=action, exact=True)
+                expect(button).to_be_in_viewport(ratio=1)
+                box = button.bounding_box()
+                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                expect(rail.get_by_role("button", name=result, exact=True)).to_be_visible()
+                self.assertAlmostEqual(selected.bounding_box()["y"], selected_y, delta=2, msg=action)
+                self.assertEqual(table.evaluate("node => node.scrollLeft"), scroll_x, action)
+                self.assertEqual(neighbor.get_attribute("id"), neighbor_id, action)
+
+    def test_mark_missing_in_filtered_queue_keeps_other_visible_rows_in_place(self):
+        with self._documents_page(count=2, include_suggestions=True, extra_transactions=25) as page:
+            page.set_viewport_size({"width": 1240, "height": 700})
+            page.goto("/matching?filter=missing")
+            page.wait_for_function(
+                "window.did_handshake && document.documentElement.style.getPropertyValue('--table-sticky-top')"
+            )
+            table = page.get_by_role("region", name="Matches table")
+            row = table.locator(".match-grid").filter(has_text="Travel charge 09")
+            neighbor = table.get_by_text("Travel charge 10", exact=True)
+            row.evaluate("node => window.scrollBy(0, node.getBoundingClientRect().top - 270)")
+            row.get_by_role("checkbox").click()
+            toolbar = page.get_by_role("group", name="Matching selection")
+            expect(toolbar).to_contain_text("1 selected")
+            row.evaluate("""node => {
+                const top = document.querySelector('.table-selection-slot').getBoundingClientRect().bottom;
+                window.scrollBy(0, node.getBoundingClientRect().bottom - top + 8);
+            }""")
+            neighbor_y = neighbor.bounding_box()["y"]
+            self.assertGreater(page.evaluate("scrollY"), 350)
+            toolbar.get_by_role("button", name="Mark selected as receipt missing").click()
+            expect(row).to_have_count(0)
+            expect(page.get_by_role("button", name="No Receipt Link (24)")).to_be_visible()
+            self.assertAlmostEqual(neighbor.bounding_box()["y"], neighbor_y, delta=2)
+            self.assertGreater(page.evaluate("scrollY"), 350)
 
     def test_matching_uses_a_header_toolbar_and_keeps_the_rail_for_previews(self):
         with self._documents_page(count=3, include_linked=True) as page:
