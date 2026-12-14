@@ -412,7 +412,7 @@ class OnDeviceTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     for call in run.call_args_list:
                         schema = call.kwargs["schema"]
-                        self.assertEqual(set(schema["required"]), set(scan_fields) - {"purchased_items"})
+                        self.assertEqual(set(schema["required"]), set(scan_fields) - {"purchased_items", "trip_miles"})
                         self.assertEqual(schema["properties"]["purchase_facts"]["maxItems"], 1)
                         self.assertNotIn("purchased_items", call.kwargs["prompt"])
 

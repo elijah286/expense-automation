@@ -1,7 +1,7 @@
-# v1.17.5
+# v1.17.6
 
-- Rank Matching transactions in USD and see original amounts and currencies alongside.
-- Keep your place, selection, and filters when Matching scan results come in.
-- Get detailed expense descriptions automatically when receipt evidence supports them.
-- Use descriptive filenames to help match receipts with missing seller or date details; confirm these suggestions before accepting.
-- Read future upgrade notes as a short list instead of a wall of text.
+- Match receipts and get suggested descriptions for Cash and Mileage drafts.
+- Review mileage suggestions based on the printed trip date and distance, not the reimbursement amount.
+- Review verified pairs of equal card charges that share a receipt before approving either match.
+- Rescan stale receipt approvals while keeping valid approvals and explicit manual choices.
+- Verify each shared receipt attachment separately during Oracle submission.
