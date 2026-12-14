@@ -65,6 +65,11 @@ def _from_evidence(text: str, options: list[str]) -> str:
     return choices.pop() if len(choices) == 1 else ""
 
 
+def expense_family(value: object) -> str:
+    """Identify one service category without a portal fallback or a learned alias."""
+    return _from_evidence(str(value or ""), [labels[0] for _, labels in _CUES])
+
+
 def _history_key(merchant: str) -> str:
     # Strip variable numeric payment references, retaining branch names.
     return re.sub(r"(?:^| )\d{6,}$", "", _words(merchant))

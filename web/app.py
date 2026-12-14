@@ -8208,6 +8208,8 @@ def page_submit(request: Request):
                             f"{'s are' if r.total_lines != 1 else ' is'} ready to submit. "
                             f"{r.needs_fix} item{'s' if r.needs_fix != 1 else ''} listed below will be left out."
                         ).classes("text-xs text-amber-700")
+                    elif r.pending_payment_line_ids:
+                        ui.label("Select a row to review its payment in Matching.").classes("text-xs text-amber-700")
                     elif r.needs_fix:
                         ui.label(
                             "Select a row below to check its receipt or mark it missing in Matching."
@@ -8240,7 +8242,7 @@ def page_submit(request: Request):
                                 _curr = item.currency if item.currency and item.currency != "USD" else ""
                                 review_url = (
                                     f"/matching?report={g.id}&line={item.line_id}"
-                                    if item.line_id in r.missing_justification_line_ids
+                                    if item.line_id in r.missing_justification_line_ids or item.line_id in r.pending_payment_line_ids
                                     else _matching_missing_url(g.id, item.line_id)
                                 )
                                 row = ui.element("tr").style("cursor:pointer")
@@ -8302,10 +8304,14 @@ def page_submit(request: Request):
                             icon="do_not_disturb",
                             on_click=lambda _, mark=_mark_all_receipt_missing: mark(),
                         ).props("no-caps outline size=sm color=amber").classes("action-btn")
+                    review_url = (
+                        f"/matching?report={g.id}&line={r.pending_payment_line_ids[0]}"
+                        if r.pending_payment_line_ids else _matching_missing_url(g.id)
+                    )
                     ui.button(
                         "Fix Matches",
                         icon="build",
-                        on_click=lambda _, gid=g.id: ui.navigate.to(_matching_missing_url(gid)),
+                        on_click=lambda _, url=review_url: ui.navigate.to(url),
                     ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
                 elif r.missing_justification and not pending_sub:
                     ui.button(
@@ -8376,7 +8382,7 @@ def page_submit(request: Request):
                 return
             approved_n = int(result.get("approved", 0) or 0)
             missing_n = int(result.get("receipt_missing_marked", 0) or 0)
-            skipped_n = int(result.get("skipped_missing_receipt", 0) or 0)
+            skipped_n = int(result.get("skipped_missing_receipt", 0) or 0) + int(result.get("skipped_pending_payments", 0))
             ready_n = int(result.get("ready_total", approved_n + missing_n) or 0)
             total_n = int(result.get("total", ready_n) or 0)
 

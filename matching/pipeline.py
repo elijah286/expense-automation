@@ -17,7 +17,7 @@ from matching.assignment import Scores, assign_payments
 from matching.money import parse_amount as _to_amount
 from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_place import compatible_symbol, literal_currency
-from matching.payments import payment_is_reserved, separate_card_payments
+from matching.payments import is_paired_payment, payment_is_reserved, separate_card_payments, verified_pair_keys
 
 
 DEFAULT_AMOUNT_TOLERANCE = 0.50
@@ -229,6 +229,9 @@ def approved_merchant_aliases(
     for line_id, match in approved.items():
         merchant = merchants.get(line_id)
         vendor = vendors.get(str(match.get("source_file") or "").strip())
+        # Confirming that one ledger covers two charges does not establish a seller alias.
+        if is_paired_payment(match):
+            continue
         if match.get("approved") and merchant and vendor:
             seen.setdefault(merchant, set()).add(vendor)
 
@@ -247,6 +250,8 @@ def approved_merchant_aliases(
                 continue
             approval = expense.get("approval")
             if not isinstance(approval, dict) or approval.get("approved") is not True:
+                continue
+            if is_paired_payment(approval):
                 continue
             path = approval.get("source_file")
             merchant = _alias_key(expense.get("merchant"), expense.get("merchant_location"))
@@ -290,7 +295,7 @@ _COPY_EVIDENCE_FIELDS = (
     "receipt_date", "transaction_date", "currency", "matched_amount", "total_amount",
     "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
     "card_charge_conflict", "merchant_location", "photo_taken_date", "currency_inferred", "total_reconciled",
-    "transaction_canceled", "date_month_day", "date_basis", "total_from_closeup",
+    "transaction_canceled", "date_month_day", "date_basis", "total_from_closeup", "equal_payment_hint", "verified_pair",
 )
 
 
@@ -576,6 +581,11 @@ def available_equal_payment(
     """Only an explicit manual match may reserve one of several equal settlements."""
     code = _txn_currency(txn)
     amount = _to_amount(txn.get("amount"), code)
+    if keys := verified_pair_keys(receipt):
+        hint = receipt["equal_payment_hint"]
+        if code != hint["currency"] or amount != hint["amount"]:
+            return ""
+        return next((key for key in keys if not payment_is_reserved(reservations, path, key)), "")
     return next((p.key for p in separate_card_payments(receipt)
                  if p.repeated_amount and p.currency == code and float(p.amount) == amount
                  and not payment_is_reserved(reservations, path, p.key)), "")
@@ -590,22 +600,28 @@ def amounts_indistinguishable(first: dict[str, Any], second: dict[str, Any]) -> 
 
 
 def _equal_charge_lines(
-    transactions: list[dict], scan: dict, window: int, unit: str, amount: float | None, *, allow_single: bool = False,
+    transactions: list[dict], scan: dict, window: int, unit: str, amount: float | None, *,
+    allow_single: bool = False, remaining_payment: bool = False,
 ) -> list[int]:
     if (scan.get("transaction_canceled") or not unit or not amount or amount <= 0
             or round(2 * amount, 6) != _to_amount(scan.get("total_amount"), unit)):
         return []
     if _currency(scan.get("currency")) not in ("", unit):
         return []
+    settlement_day = _to_date(scan["verified_pair"]["date"]) if verified_pair_keys(scan) else None
     members = []
     for i, txn in enumerate(transactions):
         if (txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit
                 or _to_amount(txn.get("amount"), unit) != amount):
             continue
+        if settlement_day:
+            if _to_date(txn.get("transaction_date")) == settlement_day:
+                members.append(i)
+            continue
         evidence = receipt_match_evidence(txn, scan)
         if (evidence.date_gap is not None and evidence.date_gap <= window) or evidence.photo_days_after is not None:
             members.append(i)
-    if allow_single and len(transactions) == 1:
+    if (allow_single and len(transactions) == 1) or (remaining_payment and len(members) == 1):
         return members
     if len(members) != 2:
         return []
@@ -616,9 +632,11 @@ def _equal_charge_lines(
 def should_recheck_split(transactions: list[dict], scan: dict) -> bool:
     """Only queue a reread. Arithmetic on its own is never payment evidence."""
     if any(scan.get(k) for k in (
-        "equal_payment_hint", "card_payments", "explicit_card_charge", "incomplete_pages",
+        "card_payments", "explicit_card_charge", "incomplete_pages",
         "currency_conflict", "total_amount_conflict", "card_charge_conflict",
     )):
+        return False
+    if scan.get("equal_payment_hint") and "verified_pair" in scan:
         return False
     unit = _currency(scan.get("currency"))
     total = _to_amount(scan.get("total_amount"), unit)
@@ -636,14 +654,17 @@ def _possible_split_groups(
     groups: dict[int, list[str]] = {}
     for scan in receipts:
         path = str(scan.get("source_file") or scan.get("receipt_id") or "").strip()
-        if not path or (reservations and path in reservations) or any(scan.get(k) for k in (
+        used = (reservations or {}).get(path)
+        partial = bool(used and used < set(verified_pair_keys(scan)))
+        if not path or (used and not partial) or any(scan.get(k) for k in (
             "card_payments", "explicit_card_charge", "card_charge_conflict", "total_amount_conflict", "currency_conflict",
         )):
             continue
         if isinstance(hint := scan.get("equal_payment_hint"), dict) and not scan.get("incomplete_pages"):
             unit = _currency(hint.get("currency"))
             for idx in _equal_charge_lines(
-                transactions, scan, window, unit, _to_amount(hint.get("amount"), unit), allow_single=allow_single,
+                transactions, scan, window, unit, _to_amount(hint.get("amount"), unit),
+                allow_single=allow_single, remaining_payment=partial,
             ):
                 groups.setdefault(idx, []).append(path)
             continue

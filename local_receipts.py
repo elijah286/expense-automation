@@ -8,7 +8,8 @@ import tempfile
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from classification.service import expense_family
 from local_qwen import (
     LOCAL_MODEL_NAME, LOCAL_WARNING_PREFIX, RECEIPT_MATCH_PROMPT, RECEIPT_MATCH_SCHEMA, LocalResourceError,
     LocalScanCancelled, local_reader, local_resource_message, retry_notice,
@@ -27,7 +29,7 @@ from matching.payments import (
     CARD_CHARGE_LABEL, MAX_CARD_PAYMENTS, is_explicit_card_label, normalize_card_payments, separate_card_payments,
 )
 from matching.receipt_dates import (
-    agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, conflicting_purchase_labels,
+    DateCells, agreeing_printed_day, can_recheck_payment_stamp, clean_date_text, conflicting_purchase_labels,
     contextual_date_fields, date_from_literal,
     has_explicit_locale, has_possible_printed_date, is_lodging_bill, lodging_bill_date,
     payment_stamp_day, printed_purchase_date, printed_seller_territory, read_printed_date,
@@ -189,14 +191,97 @@ def _recover_printed_payments(result: dict, text: str, totals: set[float]) -> No
 
 
 _FOLIO_CURRENCY = re.compile(
-    r"\b(?:total (?:charges|credits|cargos|abonos)|balance|saldo)[ \t]*\(([A-Z]{3})\)", re.I,
+    r"\b(?:total (?:charges|credits|payments|cargos|abonos)|balance|saldo)[ \t]*\(([A-Z]{3})\)", re.I,
 )
+_LEDGER_DAY = r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}"
+_LEDGER_CARD = r"(?:master[ ]?card|visa|amex)"
 _FOLIO_PAYMENT = re.compile(
     # OCR can place the date directly above the rest of the payment row.
-    rf"^[ \t]*\d{{1,4}}[./-]\d{{1,2}}[./-]\d{{2,4}}\.?(?:[ \t]+|[ \t]*\r?\n[ \t]*)(?:\d+_)?"
-    rf"(?:master[ ]?card|visa|amex)[ \t]+(?:[*x-]*\d{{4}}[ \t]+)?[$€]?({_PRINTED_MONEY})[ \t]*$",
-    re.I | re.M,
+    rf"^[ \t]*(?P<day>{_LEDGER_DAY})\.?(?:[ \t]+|[ \t]*\r?\n[ \t]*)(?:\d+_)?"
+    rf"(?P<card>{_LEDGER_CARD})[ \t]+(?:[*x-]*(?P<suffix>\d{{4}})[ \t]+)?"
+    rf"[$€]?(?P<amount>{_PRINTED_MONEY})[ \t]*$", re.I | re.M,
 )
+_LEDGER_ITEM = re.compile(
+    rf"^[ \t]*({_LEDGER_DAY})\.?[ \t]+(.+?)[ \t]+[$€]?({_PRINTED_MONEY})[ \t]*$", re.M,
+)
+_LEDGER_SUM = re.compile(
+    r"^total (charges|cargos|credits|payments|abonos)[ \t]*\([A-Z]{3}\)[ \t]*:?[ \t]*", re.I,
+)
+_LEDGER_BALANCE = re.compile(r"^(?:balance(?:/saldo)?|saldo)\b(?:[ \t]*\([A-Z]{3}\))?\s*:?\s*", re.I)
+_LEDGER_VALUE = r"(?:[$€S][ \t]*)?(\d+(?:[.,]\d{3})*[.,]\d{2})"
+
+
+def _ledger_totals_agree(text: str, code: str, total: float) -> bool:
+    """Read either two labeled rows or a charges/credits footer with amounts above or below."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    totals = []
+    for i, line in enumerate(lines):
+        if label := _LEDGER_SUM.match(line):
+            charges = label[1].lower() in ("charges", "cargos")
+            rest = line[label.end():]
+            if other := _LEDGER_SUM.fullmatch(rest):
+                if charges == (other[1].lower() in ("charges", "cargos")):
+                    return False
+                for neighbor in lines[max(0, i - 1):i] + lines[i + 1:i + 2]:
+                    if values := re.fullmatch(rf"{_LEDGER_VALUE}\s+{_LEDGER_VALUE}", neighbor):
+                        totals.extend([(charges, values[1]), (not charges, values[2])])
+            elif value := re.fullmatch(_LEDGER_VALUE, rest):
+                totals.append((charges, value[1]))
+            else:
+                return False
+        elif balance := _LEDGER_BALANCE.match(line):
+            rest = line[balance.end():]
+            cells = [rest] if rest else lines[max(0, i - 1):i] + lines[i + 1:i + 2]
+            values = [v[1] for cell in cells if (v := re.fullmatch(_LEDGER_VALUE, cell))]
+            if len(values) != 1 or parse_amount(values[0], code) != 0:
+                return False
+    return (len(totals) == 2 and totals[0][0] != totals[1][0]
+            and all(parse_amount(value, code) == total for _, value in totals))
+
+
+def _verified_pair(text: str, rows: list[re.Match], code: str, amount: float) -> dict:
+    """Independently reconcile the credits and the dated charges. Never retain card digits."""
+    if (len(rows) != 2 or not rows[0]["suffix"]
+            or len({(r["card"].lower().replace(" ", ""), r["suffix"]) for r in rows}) != 1
+            or len(re.findall(rf"{_LEDGER_CARD}\b", text, re.I)) != 2
+            or re.search(r"\b(?:pending|authorization|pre-?auth|estimate|quotation|refund|voided)\b", text, re.I)
+            or ("€" in text and code != "EUR") or ("$" in text and not compatible_symbol("$", code))
+            or not _ledger_totals_agree(text, code, round(amount * 2, 6))):
+        return {}
+    dates = DateCells(text)
+    payment_days = {dates.read(row["day"]) for row in rows}
+    if len(payment_days) != 1 or not (payment_day := payment_days.pop()):
+        return {}
+    paid = date.fromisoformat(payment_day)
+    lodging = is_lodging_bill(text)
+    stay = None
+    if lodging:
+        bill = lodging_bill_date(text)
+        if not bill:
+            return {}
+        checkout = date.fromisoformat(bill[0])
+        stay = {checkout - timedelta(days=n) for n in (1, 2)}
+        if paid not in stay and paid != checkout:
+            return {}
+    charges = Counter()
+    categories = set()
+    for raw_day, label, raw_amount in _LEDGER_ITEM.findall(_FOLIO_PAYMENT.sub("", text)):
+        day = dates.read(raw_day, within=stay)
+        value = parse_amount(raw_amount, code)
+        if not day or not value or value <= 0 or re.search(r"\b(?:refund|payment|credit|deposit|pending)\b", label, re.I):
+            return {}
+        charges[day] += Decimal(str(value))
+        if category := expense_family(label):
+            categories.add(category)
+    if len(charges) != 2 or any(v != Decimal(str(amount)) for v in charges.values()):
+        return {}
+    if lodging:
+        categories.add("hotel")
+    elif payment_day not in charges or (date.fromisoformat(max(charges)) - date.fromisoformat(min(charges))).days != 1:
+        return {}
+    if len(categories) != 1:
+        return {}
+    return {"date": payment_day, "category": categories.pop()}
 
 
 def _equal_payment_hint(result: dict, text: str) -> None:
@@ -206,7 +291,8 @@ def _equal_payment_hint(result: dict, text: str) -> None:
     units = {_currency(unit) for unit in _FOLIO_CURRENCY.findall(text)}
     if len(units) != 1 or not (code := _only(units)) or result.get("currency") not in (code, "", None):
         return
-    amounts = [parse_amount(value, code) for value in _FOLIO_PAYMENT.findall(text)]
+    rows = list(_FOLIO_PAYMENT.finditer(text))
+    amounts = [parse_amount(row["amount"], code) for row in rows]
     if not amounts:
         # OCR can merge adjacent folio rows into one line. Require two
         # card labels on that line and two identical monetary values.
@@ -222,6 +308,7 @@ def _equal_payment_hint(result: dict, text: str) -> None:
     if (len(amounts) == 2 and amounts[0] and amounts[0] == amounts[1] and amounts[0] > 0
             and round(2 * amounts[0], 6) == result.get("total_amount")):
         result["equal_payment_hint"] = {"currency": code, "amount": amounts[0]}
+        result["verified_pair"] = _verified_pair(text, rows, code, amounts[0])
 
 
 _SETTLEMENT = re.compile(
@@ -705,8 +792,10 @@ def recover_printed_match_fields(path: Path, receipt: dict, *, needs_date: bool,
         return update
     if money := _verified_tipped_total(receipt, text) or _settled_pdf_total(path, receipt, text):
         update = {**update, **money}
-    if not update.get("equal_payment_hint"):
+    if "verified_pair" not in update:
         update = dict(update)
+        if update.get("equal_payment_hint"):
+            update["verified_pair"] = {}  # An older review hint gets one upgrade attempt.
         _equal_payment_hint(update, text)
     return update
 

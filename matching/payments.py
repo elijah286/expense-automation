@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -143,6 +144,32 @@ def normalize_card_payments(receipt: dict[str, Any]) -> None:
     ]
 
 
+def is_paired_payment(match: dict) -> bool:
+    return str(match.get("receipt_payment", "")).startswith("pair:")
+
+
+def verified_pair_keys(scan: dict) -> tuple[str, ...]:
+    """Two units of capacity for one verified ledger. Their order does not identify individual nights."""
+    pair = scan.get("verified_pair")
+    hint = scan.get("equal_payment_hint")
+    if not isinstance(pair, dict) or not pair or not isinstance(hint, dict) or any(scan.get(k) for k in (
+        "transaction_canceled", "incomplete_pages", "card_charge_conflict", "card_payments", "explicit_card_charge",
+        "currency_conflict", "currency_unrecognized", "total_amount_conflict", "vendor_conflict", "date_conflict",
+    )):
+        return ()
+    unit = literal_currency(hint.get("currency"))
+    amount = _number(hint.get("amount"))
+    if (not unit or scan.get("currency") not in (unit, "", None) or not amount or amount <= 0
+            or _number(scan.get("total_amount")) != 2 * amount or scan.get("card_charged_amount") is not None
+            or not pair.get("category")):
+        return ()
+    try:
+        day = date.fromisoformat(pair["date"])
+    except (KeyError, TypeError, ValueError):
+        return ()
+    return tuple(f"pair:{day}:{unit}:{amount.normalize():f}:{i}" for i in (1, 2))
+
+
 def payment_is_reserved(reservations: Mapping[str, Set[str]], path: str, payment: str) -> bool:
     used = reservations.get(path)
     return bool(used and (not payment or "" in used or payment in used))
@@ -179,6 +206,7 @@ def receipt_reservations(
                     available_payments[path] = (
                         set() if scan.get("card_charge_conflict") else {p.key for p in separate_card_payments(scan)}
                     )
+                    available_payments[path].update(verified_pair_keys(scan))
                 if payment not in available_payments[path]:
                     payment = ""
             reserved.setdefault(path, set()).add(payment)

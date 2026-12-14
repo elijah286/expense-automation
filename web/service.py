@@ -58,7 +58,10 @@ from browser.runtime import BrowserWindow
 from expense_match_normalize import parse_transaction_amount
 from classification.service import vendor_expense_type
 from matching.location import photo_taken_date
-from matching.payments import payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments
+from matching.payments import (
+    is_paired_payment, payment_is_reserved, payment_reference, receipt_reservations, separate_card_payments,
+    verified_pair_keys,
+)
 from matching.pipeline import (
     DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence,
     should_recheck_split,
@@ -66,7 +69,7 @@ from matching.pipeline import (
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
-from matching.recommendations import rank_suggestions, review_payment
+from matching.recommendations import rank_suggestions, review_payment, verified_pair_proposals
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
 from local_qwen import LocalResourceError, local_resource_message
@@ -322,6 +325,7 @@ class ReportReadiness:
     needs_fix: int = 0
     needs_fix_line_ids: list[str] = field(default_factory=list)
     no_receipt_line_ids: list[str] = field(default_factory=list)
+    pending_payment_line_ids: list[str] = field(default_factory=list)
     missing_justification: int = 0
     missing_justification_line_ids: list[str] = field(default_factory=list)
     attention_items: list[AttentionItem] = field(default_factory=list)
@@ -850,6 +854,11 @@ class ExpenseService:
             lid: match for lid, match in load_approved_matches(self.app_dir).items()
             if not inactive(str(match.get("source_file") or ""))
         }
+        # An unapproved pair must compete for its slots again on every read.
+        for lid, match in matches.items():
+            if lid not in approved and match.get("auto_matched") and is_paired_payment(match):
+                match.pop("receipt_payment")
+                match.update(best_receipt=None, confidence=0.0)
         return matches, approved
 
     def _resolved_receipt_links(
@@ -867,6 +876,7 @@ class ExpenseService:
         scans = [row for row in library.values() if row is not None]
         reserved = receipt_reservations(scans, approved, matches, include_low_confidence=True)
         rejected = state.get("rejected_receipts") or {}
+        pair_candidates = {}
         for line in lines:
             lid = str(line.get("line_id") or "").strip()
             match = matches.get(lid, {})
@@ -897,6 +907,8 @@ class ExpenseService:
                 and (other := library.get(p)) and _receipt_file_exists(p)
                 and _pair_identity(line, other) not in rejected.get(lid, ())
             )
+            if scan.get("verified_pair") and not alternatives:
+                pair_candidates[lid] = {**match, **details}
             payment, issue = review_payment(line, scan, match, alternatives=alternatives)
             if issue:
                 issues[lid] = issue
@@ -924,6 +936,15 @@ class ExpenseService:
                 issues[lid] = "Multiple transactions suggest the same payment. Choose the correct link."
             else:
                 matches[lid] = proposal
+        if pair_candidates:
+            # Give the pair resolver only reviewed, active candidates and their approved siblings.
+            eligible = {**pair_candidates, **{lid: matches[lid] for lid in approved if lid in matches}}
+            paired = verified_pair_proposals(
+                lines, scans, eligible, approved, reserved, self.get_grouped_line_ids(), options,
+            )
+            for lid, proposal in paired.items():
+                matches[lid] = {**pair_candidates[lid], **proposal}
+                issues.pop(lid, None)
         return matches, approved, issues
 
     def _read_receipt_library(self) -> dict[str, Any]:
@@ -1152,7 +1173,8 @@ class ExpenseService:
             options = self.get_portal_expense_types()
             matches, approved, _ = self._resolved_receipt_links(lines, options)
             if line_ids is None:
-                matches = {lid: row for lid, row in matches.items() if _float_safe(row.get("confidence")) >= 0.85}
+                matches = {lid: row for lid, row in matches.items()
+                           if not is_paired_payment(row) and _float_safe(row.get("confidence")) >= 0.85}
             if line_ids is None or displayed_receipts is not None:
                 scans = load_analyses_snapshot(self.app_dir)
             library: dict[str, dict[str, Any] | None] | None = None
@@ -1406,11 +1428,16 @@ class ExpenseService:
             reservations = receipt_reservations(
                 analyses, approved, resolved, excluding=line_id, include_low_confidence=True,
             )
-            if separate_card_payments(receipt):
+            paired = verified_pair_keys(receipt)
+            if paired or separate_card_payments(receipt):
                 line = next((row for row in lines if row.get("line_id") == line_id), {})
                 payment = receipt_match_evidence(line, receipt).receipt_payment
                 if not payment:
                     payment = available_equal_payment(line, receipt, reservations, receipt_path)
+                if paired and payment and reservations.get(receipt_path) and not allow_shared:
+                    current = resolved.get(line_id, {})
+                    if current.get("best_receipt") != receipt_path or current.get("receipt_payment") != payment:
+                        raise ReceiptAlreadyLinked("One of the two card payments is already linked.")
                 if payment_is_reserved(reservations, receipt_path, payment):
                     raise ValueError("That card payment is already linked to another transaction.")
                 if payment:
@@ -1569,7 +1596,13 @@ class ExpenseService:
                 report.approved += 1
             elif _receipt_file_exists(best):
                 report.with_receipt += 1
-                report.approved += approved.get(lid, {}).get("source_file") == best
+                confirmed = approved.get(lid, {}).get("source_file") == best
+                report.approved += confirmed
+                if is_paired_payment(match) and not confirmed:
+                    report.matched += 1
+                    report.needs_fix_line_ids.append(lid)
+                    report.pending_payment_line_ids.append(lid)
+                    issue = "Approve this separate payment in Matching after checking both charges."
             else:
                 report.needs_fix_line_ids.append(lid)
                 if best:
@@ -1781,6 +1814,8 @@ class ExpenseService:
             if report.missing_justification:
                 return {"error": f"{report.missing_justification} transaction(s) still need an expense type."}
             if not staged:
+                if report.pending_payment_line_ids:
+                    return {"error": "Approve the separate payments in Matching before submitting."}
                 return {"error": "Report has no transactions ready to submit"}
 
             matches = load_receipt_line_matches(self.app_dir)
@@ -1794,8 +1829,11 @@ class ExpenseService:
             save_receipt_line_matches(self.app_dir, matches)
             save_approved_matches(self.app_dir, approved)
             return {
-                "approved": report.with_receipt, "receipt_missing_marked": report.receipt_missing_marked,
-                "skipped_missing_receipt": report.needs_fix, "classified": len(staged),
+                "approved": report.with_receipt - len(report.pending_payment_line_ids),
+                "receipt_missing_marked": report.receipt_missing_marked,
+                "skipped_missing_receipt": report.needs_fix - len(report.pending_payment_line_ids),
+                **({"skipped_pending_payments": len(report.pending_payment_line_ids)} if report.pending_payment_line_ids else {}),
+                "classified": len(staged),
                 "ready_total": len(staged), "total": report.total_lines,
             }
 
@@ -1923,6 +1961,17 @@ class ExpenseService:
             distinct = checked
         return analyses, distinct
 
+    def _pending_pair_count(self, lines: list[dict], scans: list[dict]) -> int:
+        """Count only links the user can actually review, including after a targeted rescan."""
+        if not any(scan.get("verified_pair") for scan in scans):
+            return 0
+        all_lines, _ = load_expense_lines_cache(self.app_dir)
+        matches, approved, _ = self._resolved_receipt_links(all_lines, self.get_portal_expense_types())
+        return sum(
+            lid not in approved and is_paired_payment(matches.get(lid, {}))
+            for line in lines if (lid := line.get("line_id"))
+        )
+
     def run_matching_pipeline(self, on_status=None) -> dict[str, Any]:
         """Run deterministic + LLM matching. Returns summary dict."""
         from matching.pipeline import match_transactions_to_receipts
@@ -1969,8 +2018,9 @@ class ExpenseService:
 
         rank_suggestions(targets, available, existing_matches, approved, aliases)
         self._save_matches_with_details(lines, analyses, existing_matches, ai)
-        log(f"Updated {len(updated_ids)} matches")
-        return {"updated": len(updated_ids), "total": len(lines)}
+        updated = len(updated_ids) + self._pending_pair_count(targets, analyses)
+        log(f"Updated {updated} matches")
+        return {"updated": updated, "total": len(lines)}
 
     def _save_matching_results(
         self, matches: dict[str, dict[str, Any]], analyses: list[dict], *, target_ids: set[str],
@@ -2264,6 +2314,8 @@ class ExpenseService:
         else:
             self._save_matching_results(existing_matches, analyses, target_ids=scope)
         det_updated = len(deterministic_ids)
+        if ai.mode == "openai" and not ai.api_key:
+            det_updated += self._pending_pair_count(targets, analyses)
         activity_log.emit("match", f"Deterministic complete: {det_updated} matched")
 
         # -- Phase 2: LLM for remaining --
@@ -2392,6 +2444,11 @@ class ExpenseService:
         if not activity_log.is_cancel_requested():
             rank_suggestions(unmatched, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(lines, analyses, matches, ai)
+        paired = self._pending_pair_count(unmatched, analyses)
+        det_updated += paired
+        if paired:
+            noun = "payment" if paired == 1 else "payments"
+            activity_log.emit("match", f"Review {paired} low-confidence split {noun} in Matching.")
         llm_updated = len(llm_ids)
         summary = {
             "deterministic_updated": det_updated,
@@ -2604,16 +2661,24 @@ class ExpenseService:
         if not cancelled:
             rank_suggestions(target_lines, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
+        paired = self._pending_pair_count(target_lines, analyses) if not cancelled else 0
         checked = det_updated + len(reviewed_ids)
+        if paired and not reviewed_ids and not failed:
+            checked = total_to_check
         activity_log.set_progress(checked / total_to_check, f"{checked}/{total_to_check} transactions checked")
         llm_updated = len(llm_ids)
         provider = "Qwen" if ai.mode == "local" else ai.label
         state = "complete" if checked == total_to_check else "incomplete"
-        report = (
-            f"Rescan {state}: {checked}/{total_to_check} transactions checked. "
-            f"{det_updated} linked by rules; {provider} scored {model_scored} ({llm_updated} linked); "
-            f"{len(reviewed_ids) - model_scored} had no qualifying receipt candidates."
-        )
+        report = f"Rescan {state}: {checked}/{total_to_check} transactions checked. "
+        if paired:
+            det_updated += paired
+            noun = "payment" if paired == 1 else "payments"
+            report += f"{det_updated + llm_updated} linked. Review {paired} low-confidence split {noun} in Matching."
+        else:
+            report += (
+                f"{det_updated} linked by rules; {provider} scored {model_scored} ({llm_updated} linked); "
+                f"{len(reviewed_ids) - model_scored} had no qualifying receipt candidates."
+            )
         if kept := len(selected_lines) - total_to_check:
             report += f" Kept {kept} approved or marked receipt missing."
         if failed:

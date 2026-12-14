@@ -5,8 +5,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from classification.service import expense_family, vendor_expense_type
 from matching.money import parse_amount
-from matching.payments import payment_is_reserved, receipt_reservations
+from matching.payments import payment_is_reserved, receipt_reservations, verified_pair_keys
 from matching.pipeline import (
     DEFAULT_DATE_WINDOW_DAYS, _possible_split_groups, _to_date, _txn_currency,
     merchant_name_similarity, receipt_match_evidence, seller_identity,
@@ -58,6 +59,83 @@ def review_payment(line: dict, scan: dict, match: dict, *, alternatives: tuple[d
         if not issue:
             return "", "Different sellers have similar evidence for this payment. Choose the correct receipt."
     return evidence.receipt_payment, ""
+
+
+def verified_pair_proposals(
+    lines: list[dict], scans: list[dict], matches: dict[str, dict], approved: dict[str, dict],
+    reserved: dict[str, set[str]], owners: dict[str, str], options: list[str],
+) -> dict[str, dict]:
+    """Resolve both sides together from the entire cache, including rows outside a selected rescan."""
+    proposals = {}
+    for scan in scans:
+        keys = verified_pair_keys(scan)
+        if not keys or shows_cancellation("", scan.get("purchase_facts")):
+            continue
+        path = scan["source_file"]
+        used = reserved.get(path, set())
+        if not used.issubset(keys) or len(used) >= len(keys):
+            continue
+        hint, proof = scan["equal_payment_hint"], scan["verified_pair"]
+        unit, amount = hint["currency"], hint["amount"]
+        day = _to_date(proof["date"])
+        category = proof["category"]
+        printed = _to_date(scan.get("receipt_date") or scan.get("transaction_date"))
+        if (not day or (printed and abs((printed - day).days) > DEFAULT_DATE_WINDOW_DAYS)
+                or (scan.get("date_edited") and printed != day)):
+            continue
+        nearby = [line for line in lines if _txn_currency(line) == unit
+                  and (d := _to_date(line.get("transaction_date"))) and abs((d - day).days) <= DEFAULT_DATE_WINDOW_DAYS]
+        if any(parse_amount(line.get("amount"), unit) == scan["total_amount"] for line in nearby):
+            continue
+        pair = [line for line in nearby if parse_amount(line.get("amount"), unit) == amount
+                and _to_date(line.get("transaction_date")) == day]
+        ids = sorted(str(line.get("line_id") or "").strip() for line in pair)
+        if len(ids) != 2 or not ids[0] or ids[0] == ids[1] or owners.get(ids[0]) != owners.get(ids[1]):
+            continue
+        sellers = {seller_identity(line.get("merchant_name")) for line in pair}
+        if len(sellers) != 1 or "" in sellers or any(
+            line.get("scrape_issue") or expense_family(line.get("expense_type_override") or line["merchant_name"]) != category
+            for line in pair
+        ):
+            continue
+        # A newly imported alternative must invalidate a stale proposal, even
+        # when the old shortlist still contains just this file.
+        if any(
+            other["source_file"] != path
+            and not (scan.get("document_text_hash") and scan["document_text_hash"] == other.get("document_text_hash"))
+            and literal_currency(other.get("currency")) == unit
+            and parse_amount(other.get("total_amount"), unit) in (amount, scan["total_amount"])
+            and (other_day := _to_date(other.get("receipt_date") or other.get("transaction_date")))
+            and abs((other_day - day).days) <= DEFAULT_DATE_WINDOW_DAYS
+            and Path(other["source_file"]).is_file() for other in scans
+        ):
+            continue
+        pending = {}
+        for lid, key in zip(ids, keys):
+            match = matches.get(lid, {})
+            if lid in approved:
+                if (approved[lid].get("source_file") == path and approved[lid].get("receipt_payment") == key
+                        and match.get("best_receipt") == path and match.get("receipt_payment") == key):
+                    continue
+                break
+            if (key in used or match.get("best_receipt") or match.get("decision") != "review"
+                    or match.get("review_receipts") != [path] or path not in (match.get("suggestion_scores") or {})):
+                break
+            label = match.get("suggested_expense_type")
+            if label in options and expense_family(label) not in ("", category):
+                break
+            if label not in options:
+                label = vendor_expense_type(category, options, {}, fallback=False)
+            pending[lid] = {
+                "best_receipt": path, "receipt_payment": key, "confidence": 0.55, "auto_matched": True,
+                "reason": (f"Two printed payments of {amount:,.2f} {unit} on {day} match two card charges "
+                           f"and the itemized total of {scan['total_amount']:,.2f} {unit}. Check the seller and both charges."),
+                "suggested_expense_type": label,
+            }
+        else:
+            if len(pending) + len(used) == 2:
+                proposals.update(pending)
+    return proposals
 
 
 def _billing_hint(line: dict, scan: dict, unit: str, charge: float | None) -> str:
@@ -119,9 +197,12 @@ def rank_suggestions(
             if not path or lid in scan.get("_rejected_lines", ()):
                 continue
             e = receipt_match_evidence(line, scan, aliases)
-            if payment_is_reserved(reservations, path, e.receipt_payment):
+            split = path in splits.get(index, ())
+            if not split and payment_is_reserved(reservations, path, e.receipt_payment):
                 continue
             delta, gap, photo = e.amount_delta, e.date_gap, e.photo_days_after
+            if split and verified_pair_keys(scan):
+                gap = 0  # The split group already required the printed payment day.
             stated = scan.get("card_charged_amount") if scan.get("explicit_card_charge") else scan.get("total_amount")
             paid = parse_amount(stated, str(scan.get("currency") or ""))
             if charge and paid and not e.separate_payments and (charge < 0) != (paid < 0):
@@ -144,7 +225,6 @@ def rank_suggestions(
                 partial_gap = min((abs(i) for i in range(-3, 4)
                                    if (day + timedelta(days=i)).isoformat()[5:] == key), default=None)
             billing = _billing_hint(line, scan, unit, charge) if near and delta is None and e.merchant_matches else ""
-            split = path in splits.get(index, ())
             if path not in existing and not split and not billing and not (delta is not None and delta <= .05):
                 continue
             # A year can be badly transcribed. Require the same printed

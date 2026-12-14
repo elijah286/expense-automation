@@ -345,12 +345,14 @@ class DateCells:
         self.conflict = len(declared) > 1
         self.order = next(iter(declared), "")
 
-    def read(self, value: str, month_language: str = "") -> str | None:
+    def read(self, value: str, month_language: str = "", *, within: set[date] | None = None) -> str | None:
         """Return None for non-date cells, blank for an ambiguous or invalid date."""
         dates = _date_candidates(_normalized(value.strip()), declared=self.order, region=self.region,
                                  locale=self.locale, language=month_language)
         if dates is None:
             return None
+        if within is not None:
+            dates = dates.intersection(within)
         return "" if self.conflict else _plausible_purchase_day(dates)
 
 
