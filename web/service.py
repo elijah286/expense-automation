@@ -1793,12 +1793,24 @@ class ExpenseService:
         """
         return delete_report_with_data(self.app_dir, report_id)
 
+    def excluded_report_line_count(self, report_id: str) -> int:
+        report = load_expense_report_groups(self.app_dir).get(report_id, {})
+        return len(set(report.get("line_ids", [])) & set(report.get("excluded_card_line_ids", [])))
+
     def mark_report_submitted(self, report_id: str, *, keep_documents: bool = False) -> dict[str, Any]:
         """Preserve a read-only snapshot before hiding the active report."""
         with self._state_lock:
             report = load_expense_report_groups(self.app_dir).get(report_id)
             if not report:
                 return {"error": "Report not found", "report_id": report_id}
+            excluded = set(report.get("excluded_card_line_ids", [])) & set(report.get("line_ids", []))
+            if excluded:
+                included = [lid for lid in report["line_ids"] if lid not in excluded]
+                if not included:
+                    return {"error": "No charges from this Oracle draft remain in the report.", "report_id": report_id}
+                # The skipped charges may share receipts with the prepared ones.
+                keep_documents = True
+                report = {**report, "line_ids": included}
             lines, _ = load_expense_lines_cache(self.app_dir)
             inactive = inactive_receipt_filter(self.app_dir)
             matches, approved = self._active_receipt_links(inactive)
@@ -1808,7 +1820,7 @@ class ExpenseService:
             )
             result = soft_delete_report(
                 self.app_dir, report_id, countdown_days=5, keep_documents=keep_documents,
-                inactive_receipt=inactive, history_id=submission_id,
+                inactive_receipt=inactive, history_id=submission_id, excluded_line_ids=excluded,
             )
             result["history_id"] = submission_id
             return result
@@ -1864,9 +1876,11 @@ class ExpenseService:
                 "receipt_sources": sources, "raw_line": line,
                 "match": match, "approval": approval,
             })
-        for source, assigned_report in self.get_receipt_report_assignments().items():
-            if assigned_report == report_id:
-                receipt_lines.setdefault(source, [])
+        # For partial drafts only archive documents tied to included charges.
+        if not report.get("excluded_card_line_ids"):
+            for source, assigned_report in self.get_receipt_report_assignments().items():
+                if assigned_report == report_id:
+                    receipt_lines.setdefault(source, [])
         for source in report.get("receipt_files", []):
             receipt_lines.setdefault(source, [])
         for source, record in load_submitted_receipts(self.app_dir).items():
@@ -3805,7 +3819,7 @@ class ExpenseService:
 
         # On reconnect Oracle may already be past Step 2. Keep the original
         # selection for the resume guard, and the confirmed subset for edits.
-        excluded = set(pending.get("excluded_card_line_ids", [])) if pending and not named_report else set()
+        excluded = set(pending.get("excluded_card_line_ids", [])) if pending else set()
         draft_lines = [line for line in submission_lines if line.line_id not in excluded]
         if not draft_lines or not excluded.issubset(line_ids):
             raise RuntimeError("Could not verify the previous card selection. Use Discard & Start Fresh.")
@@ -3833,7 +3847,8 @@ class ExpenseService:
                 payload,
                 resume_cdp_url=resume_cdp_url,
             )
-            if omitted := excluded_ids():
+            omitted = excluded_ids()
+            if omitted:
                 result["excluded_card_line_ids"] = omitted
             result.setdefault("manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}})
             result["manual_expenses"]["warnings"].extend(manual_warnings)
@@ -3844,6 +3859,14 @@ class ExpenseService:
                 "result": result,
             })
             if named_report:
+                # Retain per-report exclusions even when another draft replaces
+                # submission_state.json before the user marks this one submitted.
+                with self._state_lock:
+                    groups = load_expense_report_groups(self.app_dir)
+                    group = groups.get(report_id)
+                    if group is not None and group.get("excluded_card_line_ids", []) != omitted:
+                        group["excluded_card_line_ids"] = omitted
+                        save_expense_report_groups(self.app_dir, groups)
                 try:
                     self._record_report_autofill(report_id, assisted_receipts, set(result.get("card_expense_details", {})))
                 except OSError as exc:

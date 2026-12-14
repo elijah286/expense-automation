@@ -71,6 +71,43 @@ class ReportHistoryTests(unittest.TestCase):
             entry["delete_after"] = "2000-01-01T00:00:00+00:00"
         save_pending_deletions(self.root, pending)
 
+    def test_named_draft_skips_missing_charges_in_history_and_deferred_cleanup(self):
+        atomic_write_json(self.svc._settings_path(), {
+            "legacy_url": "https://oracle.example.test", "approver": "Manager",
+            "portal_expense_types": ["Hotel"],
+        })
+        lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [*lines, dict(lines[0], line_id="missing", amount="95.00")])
+        self.svc.assign_transactions_to_report(["missing"], self.report.id)
+        save_receipt_line_matches(self.root, {
+            **load_receipt_line_matches(self.root),
+            "missing": {"best_receipt": str(self.pdf), "confidence": 0.99, "suggested_expense_type": "Hotel"},
+        })
+        self.svc.approve_matches(["one", "missing"])
+
+        def prepare(url, payload, **kwargs):
+            self.assertCountEqual([line.line_id for line in payload.lines], ["one", "missing"])
+            payload.lines = [line for line in payload.lines if line.line_id != "missing"]
+            return {"transactions_selected": 1}
+
+        submitter = Mock(_cdp_http_url=None, scraped_expense_type_options=[])
+        submitter.submit.side_effect = prepare
+        with patch("browser.submitter.ReportSubmitter", return_value=submitter):
+            result = self.svc.run_submission(self.report.id)
+        self.assertEqual(result["excluded_card_line_ids"], ["missing"])
+        self.svc._save_submission_state({"completed": True, "report_id": "another-report"})
+        self.assertEqual(self.svc.excluded_report_line_count(self.report.id), 1)
+        saved = self.svc.mark_report_submitted(self.report.id)
+        history = self.svc.history.get(saved["history_id"])
+        self.assertEqual([row["id"] for row in history["expenses"]], ["one"])
+        self.assertEqual([row["filename"] for row in history["receipts"]], ["receipt.png"])
+        self.assertEqual(saved["line_count"], 1)
+        self.expire()
+        self.svc.purge_expired()
+        self.assertEqual([row["line_id"] for row in load_expense_lines_cache(self.root)[0]], ["missing"])
+        self.assertTrue(self.svc.get_transactions()[0].approved)
+        self.assertTrue(self.pdf.exists())
+
     def test_snapshot_survives_original_edits_purge_and_restart(self):
         self.assertCountEqual([doc.source_file for doc in self.svc.get_receipts()], [str(self.receipt), str(self.pdf)])
         result = self.svc.mark_report_submitted(self.report.id)

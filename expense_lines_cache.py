@@ -865,6 +865,7 @@ def soft_delete_report(
     keep_documents: bool = False,
     inactive_receipt: Callable[[str], bool] | None = None,
     history_id: str | None = None,
+    excluded_line_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Mark a report and its data for deferred deletion.
 
@@ -883,6 +884,8 @@ def soft_delete_report(
 
     line_ids = report.get("line_ids", [])
     line_id_set = {str(lid).strip() for lid in line_ids if str(lid).strip()}
+    if excluded_line_ids:
+        line_id_set.difference_update(excluded_line_ids)
     report_name = str(report.get("name", "")).strip() or "Untitled"
 
     receipt_files: list[str] = []

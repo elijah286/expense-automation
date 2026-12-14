@@ -388,29 +388,34 @@ class ReportSubmitter(TransactionScraper):
         reasons = {}
         for key, group in groups.items():
             if not counts[key]:
-                reasons[key] = "Missing from this Oracle account or draft"
+                reasons[key] = "Unavailable in Oracle Step 2"
             elif counts[key] != len(group) or not _interchangeable(group):
                 reasons[key] = "Cannot distinguish identical charges"
         included = [line for key, line in requested if key not in reasons]
-        if reasons:
-            excluded = [(key, line) for key, line in requested if key in reasons]
+        excluded = [(key, line) for key, line in requested if key in reasons]
+        if excluded:
             review = CardSelectionReview(len(included), len(snapshot), tuple(
                 f"{line.transaction_date} · {line.merchant_name} · {key[2]} {key[3]} — {reasons[key]}"
                 for key, line in excluded
             ))
             details = "\n".join(review.excluded)
-            if not included or payload.confirm_partial is None:
+            # Only a complete scan can establish absence. An available row
+            # with ambiguous ownership still needs an explicit decision.
+            ambiguous = any(counts[key] for key in reasons)
+            if not included or (ambiguous and payload.confirm_partial is None):
                 raise RuntimeError(
                     f"Step 2: {review.message} Check the card account and saved drafts in Oracle. "
                     "Cancel and refresh Transactions to review these charges before retrying.\n" + details
                 )
-            self.set_status(f"REVIEW REQUIRED: {review.message}\n{details}")
-            if not payload.confirm_partial(review):
-                raise OracleOperationCancelled("Card selection cancelled.")
-            self.set_status(f"Step 2: continuing with {len(included)} confirmed transactions.")
-            summary.setdefault("excluded_card_line_ids", []).extend(line.line_id for _, line in excluded)
-            # Keep retries, expense details and uploads scoped to this draft.
-            payload.lines = included
+            if ambiguous and payload.confirm_partial is not None:
+                self.set_status(f"REVIEW REQUIRED: {review.message}\n{details}")
+                if not payload.confirm_partial(review):
+                    raise OracleOperationCancelled("Card selection cancelled.")
+            else:
+                self.set_status(
+                    f"Step 2: {review.message} Skipping {len(excluded)} unavailable charge(s). "
+                    f"They remain in the app.\n{details}"
+                )
 
         wanted = set(groups).difference(reasons)
         cleared = 0
@@ -432,6 +437,11 @@ class ReportSubmitter(TransactionScraper):
         self._scrape_credit_card_transactions(on_page=apply_page)
         if self._scraped_expense_lines != snapshot:
             raise RuntimeError("Oracle changed the transaction list. Retry Step 2 to verify the new list.")
+        # Commit the subset only once both passes agree. A retry after a
+        # changed page must reconcile the entire request again.
+        if excluded:
+            summary.setdefault("excluded_card_line_ids", []).extend(line.line_id for _, line in excluded)
+            payload.lines = included
         summary.update(transactions_selected=len(included), transactions_deselected=cleared)
         self.set_status(f"Step 2: selected {len(included)} transactions and cleared {cleared} extra selections.")
 

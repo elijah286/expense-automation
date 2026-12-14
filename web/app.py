@@ -8562,7 +8562,8 @@ def page_submit(request: Request):
             )
 
         def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
-            keep_docs = {"value": False}
+            excluded = svc.excluded_report_line_count(report_id)
+            keep_docs = {"value": bool(excluded)}
             with ui.dialog() as dlg, ui.card().style(
                 "min-width:450px;border-radius:16px;padding:28px"
             ):
@@ -8585,9 +8586,14 @@ def page_submit(request: Request):
                                 "will be saved in History"
                             ).classes("text-xs text-amber-700")
                             ui.label(
-                                f"• {n_lines} transaction(s) will be removed from this view"
+                                f"• {n_lines - excluded} transaction(s) will be removed from this view"
                             ).classes("text-xs text-amber-700")
-                            if keep_docs["value"]:
+                            if excluded:
+                                ui.label(
+                                    f"• {excluded} charge(s) skipped by Oracle will stay in Uncategorized. "
+                                    "Receipt documents will be kept in case they are shared."
+                                ).classes("text-xs text-amber-700")
+                            elif keep_docs["value"]:
                                 ui.label(
                                     "• Receipt documents will be KEPT and stay available "
                                     "for other expenses"
@@ -8611,10 +8617,11 @@ def page_submit(request: Request):
                         keep_docs["value"] = bool(e.value)
                         _outcome_bullets.refresh()
 
-                    ui.checkbox(
-                        "Keep receipt documents (some expenses reuse the same receipt)",
-                        on_change=_on_keep_toggle,
-                    ).props("dense").classes("text-sm text-slate-700")
+                    if not excluded:
+                        ui.checkbox(
+                            "Keep receipt documents (some expenses reuse the same receipt)",
+                            on_change=_on_keep_toggle,
+                        ).props("dense").classes("text-sm text-slate-700")
 
                     ui.label(
                         "You can restore the report from Settings before the 5-day window expires."

@@ -56,17 +56,14 @@ class OracleCardSelectionTests(unittest.TestCase):
             amounts = values; selected = values.map((_,i) => checked.includes(i)); show(0);
         }""", [amounts, list(checked)])
 
-    def test_confirmed_45_of_48_across_46_rows_limits_details_and_attachments(self):
+    def test_automatic_45_of_48_across_46_rows_limits_details_and_attachments(self):
         self.table([f"{n}.00 USD" for n in range(45, 0, -1)] + ["50.17 USD"], checked=[45])
         lines = [charge(n) for n in range(1, 49)]
 
-        def approve(review):
-            self.assertEqual((review.matched, review.available, len(review.excluded)), (45, 46, 3))
-            self.assertIn("48 USD", review.excluded[-1])
-            self.assertEqual(self.page.evaluate("changes"), [])
-            return True
-
-        payload = SubmissionPayload("Draft", "Manager", lines, confirm_partial=approve)
+        confirm = Mock(return_value=False)
+        messages = []
+        self.submitter._on_status = messages.append
+        payload = SubmissionPayload("Draft", "Manager", lines, confirm_partial=confirm)
         s = self.submitter
         for method in ("_wizard_any_frame_on_step", "wait_for_wizard_next_enabled_and_click",
                        "_wait_for_step3_business_expenses", "_step3_mark_receipt_missing_lines",
@@ -76,6 +73,11 @@ class OracleCardSelectionTests(unittest.TestCase):
         s._apply_expense_types_step3 = Mock(return_value=({}, {}))
         result = {}
         s._execute_wizard_steps(2, "Draft", payload, result)
+        confirm.assert_not_called()
+        log = "\n".join(messages)
+        self.assertIn("45 of 48 requested", log)
+        self.assertIn("Skipping 3 unavailable", log)
+        self.assertIn("48 USD", log)
         self.assertEqual(result["transactions_selected"], 45)
         self.assertEqual(result["transactions_deselected"], 1)
         self.assertEqual(result["excluded_card_line_ids"], ["46", "47", "48"])
@@ -84,8 +86,17 @@ class OracleCardSelectionTests(unittest.TestCase):
         s._apply_expense_types_step3.assert_called_once_with(lines[:45])
         s._attach_receipts_step6.assert_called_once_with(lines[:45])
 
-    def test_cancel_and_strict_mode_leave_all_checkboxes_untouched(self):
+    def test_unavailable_charges_do_not_require_a_callback_for_named_reports(self):
         self.table(["1 USD", "3 USD"])
+        payload = SubmissionPayload("Conference", "Manager", [charge(1), charge(2)])
+        result = {}
+        self.submitter._select_step2(payload, result)
+        self.assertEqual(result["excluded_card_line_ids"], ["2"])
+        self.assertEqual(payload.lines, [charge(1)])
+        self.assertEqual(self.page.evaluate("selected"), [True, False])
+
+    def test_ambiguous_duplicates_still_require_review(self):
+        self.table(["1 USD", "2 USD", "2 USD"])
         payload = SubmissionPayload("Draft", "Manager", [charge(1), charge(2)])
         with self.assertRaisesRegex(RuntimeError, "1 of 2 requested"):
             self.submitter._select_step2(payload, {})
@@ -124,15 +135,18 @@ class OracleCardSelectionTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("changes"), [])
         confirm.assert_not_called()
 
-    def test_changed_table_after_confirmation_stops_before_clicking(self):
+    def test_changed_table_after_scan_stops_without_shrinking_retry(self):
         self.table(["1 USD"])
 
-        def confirm(review):
-            self.page.evaluate("amounts[0] = '2 USD'; show(0)")
-            return True
+        def change_on_second_pass(message):
+            if "applying the verified" in message:
+                self.page.evaluate("amounts[0] = '2 USD'; show(0)")
 
+        self.submitter._on_status = change_on_second_pass
+        payload = SubmissionPayload("Draft", "Manager", [charge(1), charge(2)])
+        result = {}
         with self.assertRaisesRegex(RuntimeError, "changed the transaction list"):
-            self.submitter._select_step2(SubmissionPayload(
-                "Draft", "Manager", [charge(1), charge(2)], confirm_partial=confirm,
-            ), {})
+            self.submitter._select_step2(payload, result)
+        self.assertEqual(payload.lines, [charge(1), charge(2)])
+        self.assertEqual(result, {})
         self.assertEqual(self.page.evaluate("changes"), [])
