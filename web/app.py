@@ -86,7 +86,7 @@ from web.service import (
     confidence_level,
     purchase_date_review_message,
 )
-from web.activity_log import LogEntry, ReceiptScanState, activity_log
+from web.activity_log import ActivitySummary, LogEntry, ReceiptScanState, activity_log, summarize_activity
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
 from web.history_ui import history_screen
 
@@ -474,7 +474,7 @@ def _ensure_update_check() -> None:
 # Background task tracking
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
-_oracle_pause: tuple[str, str, Future[bool], CardSelectionReview | None] | None = None
+_oracle_pause: tuple[str, ActivitySummary | CardSelectionReview, Future[bool]] | None = None
 _documents_mutation_lock = asyncio.Lock()
 _RECEIPT_SCAN_TASKS = ("Receipt Analysis", "Receipt Rescan", "Scan & Match")
 
@@ -579,8 +579,9 @@ def _run_background(
     def _on_recovery(step: str, exc: Exception) -> bool:
         message = f"{task_name} paused — {step}: {exc}"
         status_lines.append(message)
-        activity_log.emit("error", message)
-        if _await_oracle_decision(task_name, step):
+        issue = summarize_activity("error", str(exc), task_name, oracle_step=step)
+        activity_log.emit("error", message, summary=issue)
+        if _await_oracle_decision(task_name, issue):
             _on_status(f"Retry requested: {step}")
             return True
         return False
@@ -632,15 +633,17 @@ def _run_background(
         except Exception as exc:
             message = (local_resource_message(exc) or str(exc)) if cancel_event is not None else str(exc)
             status_lines.append(f"Error: {message}")
-            activity_log.emit("error", f"{task_name} failed: {message}")
+            failure = f"{task_name} failed: {message}"
+            issue = summarize_activity("error", failure, task_name)
+            activity_log.emit("error", failure, summary=issue)
             _write_run_log("failed")
             if cancel_event is not None:
                 _call_on_ui(_show_local_issue, f"{task_name} stopped", [message, *local_warnings])
             elif receipt_job:
                 if _is_llm_connection_error(exc):
-                    _call_on_ui(_open_llm_connection_dialog, str(exc))
+                    _call_on_ui(_open_llm_connection_dialog, "See Activity for details.")
                 else:
-                    _call_on_ui(ui.notify, str(exc), type="negative", timeout=8000)
+                    _call_on_ui(ui.notify, issue.headline, type="negative", timeout=8000)
         finally:
             activity_log.clear_active_task()
             with _task_lock:
@@ -653,7 +656,8 @@ def _run_background(
     activity_log.set_active_task(task_name, target, worker=worker, cancel_event=cancel_event)
     activity_log.emit("step", f"Starting {task_name}\u2026")
     activity_log.emit("info", f"Run log: {log_path}")
-    ui.notify(f"Started {task_name}...", type="info")
+    if not oracle:  # Oracle already shows a progress banner and its own startup notice.
+        ui.notify(f"Started {task_name}...", type="info")
     worker.start()
     return worker
 
@@ -935,7 +939,7 @@ _TERMINAL_HTML = """\
         <span class="terminal-action-label">Latest updates</span>
       </button>
       <button type="button" class="terminal-action" id="terminal-copy-all" disabled
-              aria-label="Copy log" title="Copy activity log">
+              aria-label="Copy log" title="Copy the full log, including collapsed details">
         <span class="material-icons" aria-hidden="true">content_copy</span>
         <span class="terminal-action-label">Copy log</span>
       </button>
@@ -1034,7 +1038,7 @@ _TERMINAL_JS = """\
 
     function logText(row) {
         const time = row.querySelector(".terminal-time").textContent;
-        const message = row.querySelector(".terminal-msg").textContent;
+        const message = (row.querySelector(".terminal-original") || row.querySelector(".terminal-msg")).textContent;
         return `${time}  ${row.dataset.category.toUpperCase()}  ${message}`;
     }
 
@@ -1054,6 +1058,15 @@ _TERMINAL_JS = """\
         const button = event.target.closest(".terminal-copy");
         if (button) copy(logText(button.closest(".terminal-line")));
     });
+    entries.addEventListener("toggle", event => {
+        if (!event.target.open) return;
+        const row = event.target.closest(".terminal-line");
+        if (!row) return;
+        // Show the first diagnostic lines below the headline, even at the bottom of the log.
+        const panel = content.getBoundingClientRect();
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > panel.bottom) content.scrollTop += rect.top - panel.top - 4;
+    }, true);
     stop.addEventListener("click", async () => {
         stop.disabled = true;
         try {
@@ -1146,7 +1159,7 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
             shown_pause = decision
             if pause and decision is not None:
                 js.append("if(window.__termExpand)window.__termExpand();")
-                recovery_dialog = _show_oracle_recovery(*pause)
+                recovery_dialog = _show_oracle_recovery(pause[1], decision)
 
         if new_entries:
             for entry in new_entries:
@@ -1171,10 +1184,11 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
         js.append(f"window.__termTask({json.dumps(badge_text)}, {json.dumps(bool(active) and not stopping)});")
 
         if update_activity:
-            update_activity(
-                state,
-                f"Paused: {pause[1]}" if pause and decision is not None else " · ".join(details),
-            )
+            status = " · ".join(details)
+            if pause and decision is not None:
+                issue = pause[1]
+                status = "Paused: " + (issue.headline if isinstance(issue, ActivitySummary) else "Review card selection")
+            update_activity(state, status)
 
         processing_items = state["processing_items"]
         processing_items.update(
@@ -1199,11 +1213,11 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
     ui.timer(0.5, _poll)
 
 
-def _await_oracle_decision(task_name: str, step: str, review: CardSelectionReview | None = None) -> bool:
+def _await_oracle_decision(task_name: str, issue: ActivitySummary | CardSelectionReview) -> bool:
     global _oracle_pause
     decision: Future[bool] = Future()
     with _task_lock:
-        _oracle_pause = (task_name, step, decision, review)
+        _oracle_pause = (task_name, issue, decision)
     try:
         while not activity_log.is_cancel_requested():
             try:
@@ -1216,31 +1230,30 @@ def _await_oracle_decision(task_name: str, step: str, review: CardSelectionRevie
             _oracle_pause = None
 
 
-def _show_oracle_recovery(
-    task_name: str, step: str, decision: Future[bool], review: CardSelectionReview | None = None,
-):
+def _show_oracle_recovery(issue: ActivitySummary | CardSelectionReview, decision: Future[bool]):
     def respond(retry: bool) -> None:
         if not decision.done():
             decision.set_result(retry)
         dialog.close()
 
-    heading = "Review card selection" if review else "Oracle automation paused"
+    heading = "Review card selection" if isinstance(issue, CardSelectionReview) else "Oracle automation paused"
     with ui.dialog().props(f'persistent seamless position=top aria-label="{heading}"') as dialog:
         with ui.card().classes("w-full max-w-lg gap-3"):
             ui.label(heading).classes("text-lg font-bold")
-            if review:
-                ui.label(review.message).classes("font-semibold")
+            if isinstance(issue, CardSelectionReview):
+                ui.label(issue.message).classes("font-semibold")
                 ui.label("These charges will stay in the app and be left out of this draft.")
                 with ui.column().classes("w-full gap-2 overflow-auto text-sm").style("max-height:35vh"):
-                    for charge in review.excluded:
+                    for charge in issue.excluded:
                         ui.label(charge)
                 ui.label("Check the card account in Oracle. To refresh the list, cancel and use Scrape Transactions.")
-                action = f"Continue with {review.matched} matched"
+                action = f"Continue with {issue.matched} matched"
             else:
-                ui.label(f"{task_name} — {step}").classes("font-semibold")
-                ui.label(
-                    "Review the error in Activity below. Correct it in Chromium or Settings, "
-                    "then choose Try Again to resume, or Cancel Operation to stop."
+                ui.label(issue.headline).classes("font-semibold break-words")
+                if issue.guidance:
+                    ui.label(issue.guidance).classes("break-words")
+                ui.label("Choose Try Again when ready. Details are in Activity.").classes("text-sm").style(
+                    "color:var(--text-muted)"
                 )
                 action = "Try Again"
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1269,22 +1282,30 @@ def _format_terminal_entries(entries: list[LogEntry]) -> str:
         ts = time.strftime("%H:%M:%S", time.localtime(e.timestamp))
         cat = escape(e.category)
         label = escape(_ACTIVITY_CATEGORY_LABELS.get(e.category, e.category.capitalize()))
-        msg = escape(e.message)
+        summary = e.summary or summarize_activity(e.category, e.message, e.task_name)
+        headline = escape(summary.headline)
         if e.receipt_path is not None:
             target = _activity_target("/documents", receipt=_receipt_activity_key(e.receipt_path), terminal="open")
-            message_html = (
-                f'<a class="terminal-msg terminal-link" href="{escape(target)}" '
-                f'title="Open receipt in Documents">{msg}</a>'
+            headline = (
+                f'<a class="terminal-link" href="{escape(target)}" '
+                f'title="Open receipt in Documents">{headline}</a>'
             )
+        if summary.headline == e.message and not summary.guidance:
+            message_html = f'<span class="terminal-msg">{headline}</span>'
         else:
-            message_html = f'<span class="terminal-msg">{msg}</span>'
+            guidance = f'<div class="terminal-guidance">{escape(summary.guidance)}</div>' if summary.guidance else ""
+            message_html = (
+                f'<div class="terminal-msg terminal-summary"><strong>{headline}</strong>{guidance}'
+                f'<details><summary>{escape(summary.details_label)}</summary>'
+                f'<div class="terminal-original">{escape(e.message)}</div></details></div>'
+            )
         parts.append(
             f'<div class="terminal-line terminal-{cat}" data-category="{cat}">'
             f'<span class="terminal-time">{ts}</span>'
             f'<span class="terminal-cat">{label}</span>'
             f'{message_html}'
             '<button type="button" class="terminal-action terminal-copy" '
-            'aria-label="Copy activity update" title="Copy this update">'
+            'aria-label="Copy activity update" title="Copy this update, including collapsed details">'
             '<span class="material-icons" aria-hidden="true">content_copy</span></button>'
             f'</div>'
         )
@@ -2397,6 +2418,42 @@ html.ea-dark .activity-footer { --activity-accent: #93c5fd; }
     font-size: 0.72rem;
 }
 .terminal-msg { overflow-wrap: anywhere; white-space: pre-wrap; }
+.terminal-error .terminal-msg, .terminal-summary strong { font-weight: 600; color: var(--text-primary); }
+.terminal-line:has(.terminal-summary) { align-items: start; padding-block: 8px; }
+.terminal-line:has(.terminal-summary) .terminal-time { padding-top: 2px; }
+.terminal-guidance, .terminal-summary details { font-weight: 400; color: var(--text-body); }
+.terminal-summary summary {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: fit-content;
+    cursor: pointer;
+    color: var(--activity-accent);
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 3px 0;
+}
+.terminal-summary summary::-webkit-details-marker { display: none; }
+.terminal-summary summary::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    margin-left: 2px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(-45deg);
+}
+.terminal-summary details[open] summary::before { transform: rotate(45deg); }
+.terminal-summary summary:hover { text-decoration: underline; }
+.terminal-original {
+    margin: 2px 0 6px;
+    padding: 8px 12px;
+    border-left: 2px solid var(--border-default);
+    background: var(--bg-page);
+    font: 0.78rem/1.5 ui-monospace, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
 .terminal-link { color: var(--activity-accent); text-decoration: underline; text-underline-offset: 2px; }
 .terminal-action.terminal-copy { color: var(--text-muted); min-height: 30px; }
 @media (hover: hover) {
@@ -8507,9 +8564,9 @@ def page_submit(request: Request):
             ui.notify(
                 f"{report_name}: {ready_n}/{total_n} transactions ready "
                 f"({', '.join(detail_bits)}). "
-                "Launching browser automation\u2026",
-                type="positive",
-                timeout=6000,
+                "Opening Oracle…",
+                type="positive", position="right",
+                timeout=4000,
             )
             _trigger_submission_automation(
                 report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
@@ -8520,17 +8577,11 @@ def page_submit(request: Request):
             include_mileage: bool = False,
         ):
             activity_log.emit("step", f"Preparing Oracle report: {report_name}")
-            ui.notify(
-                "Browser automation triggered. The Chromium browser will open and "
-                "navigate through the Oracle wizard. Check Activity for progress.",
-                type="info",
-                timeout=8000,
-            )
 
             def _do_submission(on_status, on_recovery):
                 result = svc.run_submission(
                     report_id, on_status=on_status, on_recovery=on_recovery,
-                    confirm_partial=lambda review: _await_oracle_decision("Report Submission", "Card selection", review),
+                    confirm_partial=lambda review: _await_oracle_decision("Report Submission", review),
                     include_cash=include_cash, include_mileage=include_mileage,
                 )
                 manual = result.get("manual_expenses", {})

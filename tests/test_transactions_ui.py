@@ -97,7 +97,7 @@ def submission_fixture():
     return group.id
 
 @module.app.post("/test/unassigned-submission")
-def unassigned_submission_fixture(review: bool = False):
+def unassigned_submission_fixture(review: bool = False, pause: bool = False):
     from browser.submitter import ReportSubmitter
     from persistence.atomic_json import atomic_write_json
 
@@ -112,6 +112,11 @@ def unassigned_submission_fixture(review: bool = False):
     svc.get_settings = lambda: {"oracle_login_saved": True}
 
     def submit(self, url, payload, **kwargs):
+        if pause:
+            self._request_recovery("Report wizard", RuntimeError(
+                "Step 2: selected 45/48 transactions; expected all report lines to be selected before proceeding.\\n"
+                "Step 2 diagnostics:\\ntargets_total=48\\n" + "row_sample=<sample>\\n" * 40
+            ))
         if review:
             from browser.reliability import CardSelectionReview, OracleOperationCancelled
             if not payload.confirm_partial(CardSelectionReview(1, 2, ("Alpha Cafe · 10.00 USD",))):
@@ -409,6 +414,58 @@ class TransactionsBrowserTests(unittest.TestCase):
             page.keyboard.press("Escape")
             page.get_by_role("cell", name="Bravo Trip", exact=True).click()
             expect(page).to_have_url(re.compile(r"/matching\?.*line=1"))
+
+    def test_oracle_pause_summarizes_errors_and_keeps_the_full_log(self):
+        with self._transactions_page() as page:
+            self.assertTrue(page.request.post("/test/unassigned-submission?pause=true").ok)
+            page.goto("/submit")
+            page.get_by_role("button", name="Submit 2 Ready", exact=True).click()
+            page.get_by_role("button", name="VPN is on", exact=True).click()
+            panel = page.get_by_role("region", name="Activity updates")
+            dialog = page.get_by_role("dialog", name="Oracle automation paused")
+            title = "Oracle matched 45 of 48 requested charges."
+            expect(dialog.get_by_text(title, exact=True)).to_be_visible()
+            expect(dialog).not_to_contain_text("targets_total")
+            expect(page.get_by_role("region", name="Background activity")).to_contain_text(title)
+            row = panel.locator(".terminal-error")
+            expect(row.get_by_text(title, exact=True)).to_be_visible()
+            expect(row).to_contain_text("Check the card account")
+            details = row.locator(".terminal-original")
+            expect(details).to_be_hidden()
+            self.assertNotIn("targets_total", row.inner_text())
+            self.assertLess(row.bounding_box()["height"], 130)
+            page.evaluate("""Object.defineProperty(navigator, "clipboard", {
+                configurable: true, value: {writeText: async text => { window.copiedActivity = text; }},
+            })""")
+            copy = row.get_by_role("button", name="Copy activity update")
+            copy.press("Enter")
+            page.wait_for_function("window.copiedActivity?.includes('targets_total=48')")
+            original = details.text_content()
+            self.assertTrue(page.evaluate("window.copiedActivity").endswith("ERROR  " + original))
+            disclosure = row.get_by_text("Technical details", exact=True)
+            disclosure.press("Enter")
+            expect(details).to_be_visible()
+            expect(details).to_be_in_viewport()
+            expect(details).to_contain_text("<sample>")
+            expect(row.locator("sample")).to_have_count(0)
+            disclosure.press("Enter")
+            expect(details).to_be_hidden()
+            page.set_viewport_size({"width": 420, "height": 760})
+            page.goto("/history?terminal=open")
+            expect(dialog.get_by_text(title, exact=True)).to_be_visible()
+            expect(details).to_be_hidden()
+            expect(row.get_by_text(title, exact=True)).to_be_visible()
+            self.assertTrue(panel.evaluate("el => el.scrollWidth <= el.clientWidth"))
+            page.evaluate("""Object.defineProperty(navigator, "clipboard", {
+                configurable: true, value: {writeText: async text => { window.copiedActivity = text; }},
+            })""")
+            page.get_by_role("button", name="Copy log").press("Enter")
+            page.wait_for_function("window.copiedActivity?.includes('targets_total=48')")
+            copied = page.evaluate("window.copiedActivity")
+            self.assertIn(original, copied)
+            self.assertNotIn("Technical details", copied)
+            dialog.get_by_role("button", name="Try Again").click()
+            expect(panel).to_contain_text("Report Submission complete")
 
     def test_review_card_exclusions_before_continuing_with_a_partial_draft(self):
         with self._transactions_page() as page:

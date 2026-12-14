@@ -1,5 +1,6 @@
 # Unreleased
 
+- See a short explanation when Oracle pauses. Expand details in Activity or copy the full message for troubleshooting.
 - Show the ride provider on new and previously scanned PDFs when the fare, printed domain and rider and support links agree. Conflicting documents and manual vendor edits stay unchanged.
 
 # v1.17.8

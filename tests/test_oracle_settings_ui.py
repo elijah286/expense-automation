@@ -140,6 +140,9 @@ module.ui.run(host="127.0.0.1", port=int(sys.argv[2]), show=False, reload=False)
 
 class OracleSettingsBrowserTests(unittest.TestCase):
     def _check_about_dialog(self, page: Page) -> None:
+        # Let NiceGUI sync the desktop drawer after reload before crossing its mobile breakpoint.
+        page.wait_for_function("window.did_handshake === true")
+        expect(page.locator("#terminal-toggle")).to_be_enabled()
         page.set_viewport_size({"width": 390, "height": 640})
         page.get_by_role("button", name="Expense Automator", exact=True).click()
         about = page.get_by_role("dialog", name="About Expense Automator")
@@ -292,7 +295,10 @@ class OracleSettingsBrowserTests(unittest.TestCase):
 
                         page.goto(base + "/test/recovery")
                         page.get_by_role("button", name="Start test scrape").click()
-                        expect(page.get_by_text("Oracle automation paused", exact=True)).to_be_visible()
+                        dialog = page.get_by_role("dialog", name="Oracle automation paused")
+                        expect(dialog.get_by_text("Oracle automation paused", exact=True)).to_be_visible()
+                        expect(dialog).to_contain_text("Oracle approver 'Manager' could not be verified")
+                        expect(dialog).to_contain_text("Save the exact display name in Settings")
                         expect(page.locator("#terminal-wrapper")).not_to_have_class("terminal-wrapper terminal-collapsed")
                         expect(page.locator("#terminal-content")).to_contain_text("Oracle approver 'Manager' could not be verified")
 

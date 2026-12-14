@@ -288,7 +288,7 @@ Changing providers keeps existing receipt analyses and matches. To reprocess rec
 
 An activity banner stays at the top while Expense Automator scrapes transactions, scans or matches receipts, prepares a submission in Oracle, or sets up local Qwen. It shows the current step and a percentage when progress can be measured. You can keep using the app; **View activity** returns to the active page or item with **Activity** expanded. **Cancel** requests a stop. The banner stays visible until the operation ends, then switches to any work still running. Completed scans are kept.
 
-Open **Activity** at the bottom of any page to see recent updates. It follows your light or dark theme and scrolls to new updates unless you scroll back to read older ones. Choose **Latest updates** to resume following, **Copy log** to copy the displayed updates, or **Clear view** to empty the panel without deleting saved run logs.
+Open **Activity** at the bottom of any page to see recent updates. It follows your light or dark theme and scrolls to new updates unless you scroll back to read older ones. Choose **Latest updates** to resume following. Open **Technical details** under an error to see the full message. **Copy log** and the copy button on each row include collapsed details, so check for private information before sharing. **Clear view** empties the panel without deleting saved run logs.
 
 After cancelling a receipt rescan, use **Resume Rescan** in **Documents** to finish the interrupted rescans in the current view. Previous results are kept until each receipt is successfully rescanned. Receipts that have never been scanned are still picked up by **Scan Unreviewed**.
 
