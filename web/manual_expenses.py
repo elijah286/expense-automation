@@ -6,12 +6,14 @@ import json
 import re
 import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
+from expense_lines_cache import MANUAL_MATCH_PREFIX
 from persistence.atomic_json import atomic_write_json
 
 ExpenseKind = Literal["cash", "mileage"]
@@ -73,6 +75,13 @@ class ManualExpense:
     rate: str = ""
     rate_source: str = ""
     exchange_rate: str = ""
+
+    @property
+    def matching_id(self) -> str:
+        """Retain links after report or description edits, not changes to receipt evidence."""
+        evidence = (self.kind, self.date, self.merchant, self.amount, self.currency, self.miles)
+        revision = sha256(json.dumps(evidence).encode()).hexdigest()[:16]
+        return f"{MANUAL_MATCH_PREFIX}{self.id}:{revision}"
 
 
 class ManualExpenseStore:
@@ -155,6 +164,18 @@ class ManualExpenseStore:
                 entries.append(entry)
             atomic_write_json(self.path, [asdict(row) for row in entries])
         return entry
+
+    def update_description(self, matching_id: str, description: str) -> None:
+        if not description.strip():
+            raise ValueError("Enter a description / business purpose.")
+        with self._lock:
+            entries = self._read()
+            for index, entry in enumerate(entries):
+                if entry.matching_id == matching_id:
+                    entries[index] = replace(entry, description=description.strip())
+                    atomic_write_json(self.path, [asdict(row) for row in entries])
+                    return
+        raise ValueError("This draft changed or no longer exists. Reload the page.")
 
     def delete(self, entry_id: str) -> None:
         with self._lock:

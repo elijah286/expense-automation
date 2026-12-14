@@ -29,7 +29,7 @@ from matching.location import PLACE_FIELDS, SELLER_PLACE_PROMPT
 from matching.payments import MAX_CARD_PAYMENTS
 from receipt_ai import (
     CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, PURCHASE_ITEMS_PROMPT, PURCHASE_ITEMS_SCHEMA,
-    SCAN_TRANSLATION_INSTRUCTIONS, json_object_schema,
+    SCAN_TRANSLATION_INSTRUCTIONS, TRIP_MILES_PROMPT, json_object_schema,
 )
 
 
@@ -88,6 +88,7 @@ _PAYMENT_PROPERTIES = {
 _FACTS = {"type": "array", "items": {"type": "string"}}
 RECEIPT_SCAN_SCHEMA = json_object_schema({
     **_PAYMENT_PROPERTIES,
+    "trip_miles": {"type": ["number", "null"]},
     "purchased_items": {**PURCHASE_ITEMS_SCHEMA, "maxItems": 16},
     "purchase_facts": {**_FACTS, "maxItems": 4},
 })
@@ -115,7 +116,7 @@ _PAYMENT_PROMPT = (
     f"{CARD_PAYMENTS_PROMPT}"
 )
 RECEIPT_SCAN_PROMPT = (
-    f"{_PAYMENT_PROMPT}{PURCHASE_ITEMS_PROMPT}Copy at most 16 purchased_items per page. "
+    f"{_PAYMENT_PROMPT}{TRIP_MILES_PROMPT}{PURCHASE_ITEMS_PROMPT}Copy at most 16 purchased_items per page. "
     "Use purchase_facts for up to four short, printed details about what was bought: item names, quantities, service "
     "time, lodging nights, or trip endpoints. Leave out personal names, addresses, card or account information, "
     "and document or transaction IDs. Do not infer a business purpose. Use [] if none, and null for unverified scalar fields."

@@ -10,7 +10,7 @@ from matching.money import parse_amount
 from matching.payments import payment_is_reserved, receipt_reservations, verified_pair_keys
 from matching.pipeline import (
     DEFAULT_DATE_WINDOW_DAYS, _possible_split_groups, _to_date, _txn_currency,
-    merchant_name_similarity, receipt_match_evidence, seller_identity,
+    has_card_payment_evidence, merchant_name_similarity, receipt_match_evidence, seller_identity,
 )
 from matching.receipt_place import compatible_symbol, literal_currency
 from matching.receipt_dates import shows_cancellation
@@ -99,7 +99,7 @@ def verified_pair_proposals(
         if (not day or (printed and abs((printed - day).days) > DEFAULT_DATE_WINDOW_DAYS)
                 or (scan.get("date_edited") and printed != day)):
             continue
-        nearby = [line for line in lines if _txn_currency(line) == unit
+        nearby = [line for line in lines if not line.get("manual_kind") and _txn_currency(line) == unit
                   and (d := _to_date(line.get("transaction_date"))) and abs((d - day).days) <= DEFAULT_DATE_WINDOW_DAYS]
         if any(parse_amount(line.get("amount"), unit) == scan["total_amount"] for line in nearby):
             continue
@@ -195,8 +195,12 @@ def rank_suggestions(
     # claim the other card line or create a second payment identity.
     splits = _possible_split_groups(
         lines, scans, aliases, reservations, DEFAULT_DATE_WINDOW_DAYS, allow_single=True,
-    ) if len(lines) == 1 or any(m.get("possible_split") for m in matches.values()) else {}
+    ) if sum(not line.get("manual_kind") for line in lines) == 1 or any(
+        m.get("possible_split") for m in matches.values()
+    ) else {}
     for index, line in enumerate(lines):
+        if line.get("manual_kind") == "mileage":
+            continue
         lid = str(line.get("line_id") or "").strip()
         match = matches.get(lid)
         if not match or match.get("best_receipt") or match.get("decision") not in ("review", "no_match"):
@@ -211,6 +215,8 @@ def rank_suggestions(
         for scan in scans:
             path = scan.get("source_file")
             if not path or lid in scan.get("_rejected_lines", ()):
+                continue
+            if line.get("manual_kind") == "cash" and has_card_payment_evidence(scan):
                 continue
             e = receipt_match_evidence(line, scan, aliases)
             split = path in splits.get(index, ())

@@ -507,8 +507,18 @@ inaccurate, its indicator clears; click a column heading to sort again.
   IRS estimate, **not yet a verified employer/Oracle reimbursement rate**.
 - Either type can be assigned to an existing report or left unassigned. Create a
   report from Transactions if needed. Drafts persist locally in
-  `~/.expense-automator/manual_expenses.json`, separate from scraped transactions,
-  receipt matching, and credit-card submission data.
+  `~/.expense-automator/manual_expenses.json`, separate from scraped transactions
+  and credit-card submission data.
+- **Matching** includes both kinds of drafts. Use **All (no filter)** or
+  **Uncategorized** for drafts without an available report. **Auto-Match** and
+  **Rescan** compare cash receipts by merchant, date, and amount in the same currency.
+  For mileage, a record with the same printed trip date and miles is a possible
+  match for you to confirm. The IRS estimate is not a receipt amount. Rescan older
+  trip records in **Documents** to extract the printed distance.
+- **Match details** suggests descriptions from the draft details and, when
+  available, the linked receipt. Review and save a suggestion to update the
+  draft's business purpose; matching never replaces it automatically. Draft
+  receipt links are local and are not uploaded by the Oracle cash/mileage workflow.
 - The Submit screen lets you independently opt into **cash** and **mileage** for
   the report. Both default to off; **Submit credit-card items only** preserves the
   existing workflow without reading or entering manual drafts.

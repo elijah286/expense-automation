@@ -12,6 +12,7 @@ from expense_lines_cache import (
     load_analyses_snapshot,
     load_approved_matches,
     load_receipt_line_matches,
+    reconcile_scraped_transactions,
     save_analyses_snapshot,
     save_approved_matches,
     save_expense_lines_cache,
@@ -79,6 +80,66 @@ class ReceiptMatchingTests(unittest.TestCase):
             ai=ReceiptAIConfig("gpt-4.1-mini", "test-key"), line=LINE, analyses=analyses,
             transactions=transactions,
         )
+
+    def test_manual_drafts_are_checked_by_scoped_auto_match_and_rescan_without_card_lines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = ExpenseService(root)
+            store = service.manual_expenses
+            report = service.create_expense_report_group("Travel").id
+            day = "2026-07-12"
+            cash = store.save(
+                kind="cash", transaction_date=day, merchant="Lakeside Garage", expense_type="Parking",
+                description="Client parking", amount="15.00", report_id=report,
+            )
+            mileage = store.save(
+                kind="mileage", transaction_date=day, description="Client visit", miles="10.125",
+                report_id="unavailable",
+            )
+            cash_receipt = _available_receipt(
+                root, "cash.pdf", vendor=cash.merchant, receipt_date=day, total_amount=15,
+            )
+            trip = _available_receipt(
+                root, "trip.pdf", receipt_date=day, total_amount=None, trip_miles=10.125,
+            )
+            save_analyses_snapshot(root, [
+                cash_receipt, trip,
+                _available_receipt(
+                    root, "card.pdf", vendor=cash.merchant, receipt_date=day, total_amount=15,
+                    explicit_card_charge=True, card_charged_amount=15, card_charged_currency="USD",
+                ),
+                _available_receipt(root, "other-trip.pdf", receipt_date="2026-07-13", trip_miles=10.125),
+                _available_receipt(root, "fuel.pdf", receipt_date=day, total_amount=float(mileage.amount)),
+            ])
+            ai = ReceiptAIConfig("fixture", "")
+            cash_id, trip_id = cash.matching_id, mileage.matching_id
+            result = service.run_full_matching_pipeline(report_id=report, ai=ai)
+            self.assertEqual((result["total"], result["deterministic_updated"]), (1, 1))
+            self.assertNotIn(trip_id, load_receipt_line_matches(root))
+            result = service.run_full_matching_pipeline(report_id="__uncategorized__", ai=ai)
+            self.assertEqual((result["total"], result["deterministic_updated"]), (1, 0))
+            self.assertEqual(load_receipt_line_matches(root)[trip_id]["review_receipts"], [trip["source_file"]])
+
+            result = service.rescan_lines_for_match([cash_id, trip_id], ai=ai)
+            self.assertEqual(result["deterministic_updated"], 1)
+            self.assertEqual(service.get_transactions(), [])
+            rows = {q.transaction.line_id: q for q in service.get_match_review_queue()}
+            self.assertEqual(rows[cash_id].receipt.source_file, cash_receipt["source_file"])
+            self.assertIsNone(rows[trip_id].receipt)
+            self.assertEqual([doc.source_file for doc in rows[trip_id].alternatives], [trip["source_file"]])
+            self.assertEqual(service.approve_matches([trip_id], displayed_receipts={trip_id: trip["source_file"]}), 1)
+
+            reconcile_scraped_transactions(root, [LINE], oracle_scope="synthetic", confirm_legacy_scope=True)
+            self.assertIn(cash_id, load_receipt_line_matches(root))
+            self.assertIn(trip_id, load_approved_matches(root))
+            self.assertTrue(service.get_receipt_by_path(trip["source_file"]).matched)
+            store.save(
+                kind="cash", entry_id=cash.id, transaction_date=day, merchant=cash.merchant,
+                expense_type=cash.expense_type, description=cash.description, amount="16.00",
+            )
+            self.assertFalse(service.get_receipt_by_path(cash_receipt["source_file"]).matched)
+            store.delete(mileage.id)
+            self.assertFalse(service.get_receipt_by_path(trip["source_file"]).matched)
 
     def test_explicit_abstention_never_links_a_receipt_mentioned_in_prose(self):
         for decision in ("review", "no_match"):
@@ -1363,6 +1424,64 @@ class MatchedExpenseDetailsTests(unittest.TestCase):
         self.assertEqual(read.call_args.args[0], Path(receipt["source_file"]))
         self.assertIn("description", read.call_args.args[3]["properties"])
         self.assertEqual(details, {"suggested_expense_type": "Employee meals", "rich_description": "Two coffees"})
+
+    def test_manual_descriptions_use_linked_receipts_without_replacing_the_business_purpose(self):
+        store = self.service.manual_expenses
+        cash = store.save(
+            kind="cash", transaction_date="2026-07-12", description="Conference errand",
+            merchant="Sample Garage", expense_type="Parking", amount="12.00",
+        )
+        mileage = store.save(
+            kind="mileage", transaction_date=cash.date, description="Appointment", miles="10.5",
+        )
+        entries = {"cash": cash, "mileage": mileage}
+        descriptions = {"cash": "Parking at Sample Garage", "mileage": "10.5-mile trip to Riverside"}
+        scans = [
+            _available_receipt(
+                self.root, "parking.pdf", vendor=cash.merchant, receipt_date=cash.date,
+                total_amount=12, purchase_facts=["Covered parking"],
+            ),
+            _available_receipt(
+                self.root, "trip.pdf", receipt_date=mileage.date, trip_miles=10.5,
+                purchase_facts=["Destination: Riverside"],
+            ),
+        ]
+        save_analyses_snapshot(self.root, scans)
+        self.service.set_manual_match(mileage.matching_id, scans[1]["source_file"])
+
+        def describe(**request):
+            inputs = json.loads(request["input"])
+            transaction = inputs["transaction"]
+            kind = transaction["manual_kind"]
+            self.assertNotIn(entries[kind].description, request["input"])
+            self.assertNotIn(str(self.root), request["input"])
+            if kind == "mileage":
+                self.assertEqual(transaction["miles"], "10.5")
+                self.assertEqual(inputs["printed_trip_miles"], 10.5)
+                self.assertNotIn("amount", transaction)
+            else:
+                self.assertEqual(transaction["expense_type"], "Parking")
+            return SimpleNamespace(output_text=json.dumps({
+                "expense_type": None, "description": descriptions[kind],
+            }))
+
+        self.responses.create.side_effect = describe
+        ai = ReceiptAIConfig("fixture", "test-key")
+        self.service.run_full_matching_pipeline(ai=ai)
+        reopened = ExpenseService(self.root)
+        for row in reopened.get_transactions(include_manual=True):
+            draft = row.manual_draft
+            self.assertEqual(draft, entries[draft.kind])
+            self.assertEqual(row.rich_description, descriptions[draft.kind])
+        self.assertEqual(self.responses.create.call_count, 2)
+        generated = reopened.generate_match_description(
+            mileage.matching_id, scans[1]["source_file"], ai, cancel_check=lambda: False, on_warning=self.fail,
+        )
+        self.assertEqual(generated, descriptions["mileage"])
+        self.assertEqual(store.list(), [cash, mileage])
+        reopened.update_transaction_details(cash.matching_id, description=descriptions["cash"])
+        self.assertEqual(store.list()[0].description, descriptions["cash"])
+        self.assertTrue(reopened.get_receipt_by_path(scans[0]["source_file"]).matched)
 
     def test_preview_details_follow_the_receipt_and_respect_settings_and_manual_choice(self):
         save_expense_lines_cache(self.root, [LINE])

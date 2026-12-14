@@ -24,9 +24,10 @@ import portal_expense_types
 portal_expense_types.get_expense_type_options = lambda: ["Parking", "Meals"]
 import web.app as module
 from web.service import ExpenseService, ReportReadiness
-from web.manual_expenses import ManualExpenseStore
+from web.exchange_rates import UsdReferenceRates
 module.svc = ExpenseService(Path(sys.argv[1]))
-module.manual_expenses = ManualExpenseStore(Path(sys.argv[1]))
+module.manual_expenses = module.svc.manual_expenses
+module.load_usd_reference_rates = lambda day: UsdReferenceRates({})
 module.svc.create_expense_report_group("Travel")
 module.svc.credentials_ready = lambda: True
 module.svc.get_report_readiness = lambda rid: ReportReadiness(
@@ -156,6 +157,15 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         expect(dialog.get_by_text("USD 0.76 / mile x 10 miles = USD 7.60", exact=True)).to_be_visible()
                         dialog.get_by_role("button", name="Save draft").click()
                         expect(page.get_by_text("10 miles x USD 0.76 / mile (IRS estimate)", exact=True)).to_be_visible()
+
+                        page.goto(base + "/matching")
+                        table = page.get_by_role("region", name="Matches table")
+                        expect(table.get_by_text("Cash draft", exact=True)).to_be_visible()
+                        table.get_by_text("Mileage draft", exact=True).click()
+                        expect(page.get_by_text("Mileage draft · Unassigned", exact=True)).to_be_visible()
+                        expect(page.get_by_text(
+                            "Suggested description: Client visit (10 miles)", exact=True,
+                        )).to_be_visible()
 
                         page.goto(base + "/submit")
                         expect(page.get_by_text("1 manual draft(s) - optional Oracle entry", exact=True)).to_be_visible()

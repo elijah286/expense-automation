@@ -21,6 +21,16 @@ SCAN_TRANSLATION_INSTRUCTIONS = (
     "Do not change numbers or currency codes. Use null when the original is missing, already in English, "
     "or cannot be reliably translated."
 )
+TRIP_MILES_PROMPT = (
+    "For a single-trip mileage record, copy the printed trip date and put the distance in trip_miles only if "
+    "explicitly stated in miles. Do not infer distance from an odometer, rate, or cost. Otherwise use null. "
+)
+
+
+def recorded_trip_miles(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 999999999:
+        return float(value)
+    return None
 
 
 def english_translation(original: object, english: object) -> str:

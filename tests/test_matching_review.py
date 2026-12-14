@@ -124,6 +124,38 @@ class MatchingReviewTests(unittest.IsolatedAsyncioTestCase):
         with self.client:
             await callback()
 
+    async def test_matching_shows_manual_drafts_and_saves_a_suggestion_without_a_receipt(self):
+        save_expense_lines_cache(self.data_dir, [])
+        group = self.service.create_expense_report_group("Travel")
+        store = self.service.manual_expenses
+        cash = store.save(
+            kind="cash", transaction_date="2026-07-01", merchant="City Garage", expense_type="Parking",
+            amount="12.50", description="Parking tip", report_id=group.id,
+        )
+        mileage = store.save(
+            kind="mileage", transaction_date=cash.date, miles="10",
+            description="Client visit", report_id="unavailable",
+        )
+        self.build_page(f"line={mileage.matching_id}".encode())
+        self.assertIn("Cash draft", self.labels())
+        self.assertIn("Mileage draft", self.labels())
+        self.assertIn("· Estimated USD total: $20.10", self.labels())
+        self.assertIn("Mileage draft · Unavailable report", self.labels())
+        self.assertIn("Suggested description: Client visit (10 miles)", self.labels())
+        self.assertEqual(store.list(), [cash, mileage])
+        self.click(self.button("Use suggestion"))
+        self.click(self.button("Save details"))
+        self.assertEqual(store.list()[1].description, "Client visit (10 miles)")
+        self.assertIn("Client visit (10 miles)", self.labels())
+
+        self.build_page(f"report={group.id}&line={cash.matching_id}".encode())
+        self.assertIn("Cash draft · Travel", self.labels())
+        self.assertNotIn("Mileage draft", self.labels())
+        self.assertIn("Suggested description: Parking tip (City Garage)", self.labels())
+        self.build_page(b"report=__uncategorized__")
+        self.assertIn("Mileage draft", self.labels())
+        self.assertNotIn("Cash draft", self.labels())
+
     async def test_usd_total_follows_the_displayed_report_status_and_search(self):
         lines = [
             {"line_id": "one", "merchant_name": "Domestic Cafe", "amount": "USD 1,000.30", "currency": "USD"},

@@ -21,7 +21,8 @@ from matching.receipt_dates import read_printed_date
 from matching.receipt_details import purchase_facts
 from receipt_ai import (
     CARD_PAYMENTS_PROMPT, CARD_PAYMENTS_SCHEMA, PURCHASE_ITEMS_PROMPT, PURCHASE_ITEMS_SCHEMA, SCAN_TRANSLATION_INSTRUCTIONS,
-    english_translation, json_object_schema, purchased_items, structured_json_format,
+    TRIP_MILES_PROMPT, english_translation, json_object_schema, purchased_items, recorded_trip_miles,
+    structured_json_format,
 )
 from receipt_html import HTML_RECEIPT_EXTENSIONS, HtmlReceiptError, render_html_receipt_pdf
 from receipt_previews import PDF_RENDERER
@@ -560,6 +561,7 @@ _RECEIPT_SCAN_FORMAT = structured_json_format("receipt_scan", {
     "card_charged_currency": {"type": ["string", "null"]},
     "card_charge_label": {"type": ["string", "null"]},
     "card_payments": CARD_PAYMENTS_SCHEMA,
+    "trip_miles": {"type": ["number", "null"]},
     "purchased_items": PURCHASE_ITEMS_SCHEMA,
     "line_items": {"type": "array", "items": json_object_schema({
         "amount": {"type": "number"},
@@ -646,6 +648,7 @@ def analyze_receipts_with_llm(
             "a print, receipt-generation, stay, or expiry date. For parking or lodging, prefer the actual "
             "payment or checkout charge timestamp to an entry or arrival date. If the printed purchase date "
             "is unreadable or absent, return null. "
+            f"{TRIP_MILES_PROMPT}"
             "For total_amount use the final payable or paid amount in the receipt's native currency, not the "
             "subtotal, tax, change, or a zero remaining balance after payment. Copy its printed label into "
             "payable_total_label if present. Copy the printed ISO code associated with this total, including "
@@ -688,6 +691,8 @@ def analyze_receipts_with_llm(
             (on_status or print)(f"REVIEW REQUIRED: Could not scan {path_obj.name} ({type(exc).__name__}).")
             continue
         parsed["receipt_date"] = read_printed_date(parsed.get("printed_date"))
+        if (miles := recorded_trip_miles(parsed.pop("trip_miles", None))) is not None:
+            parsed["trip_miles"] = miles
         parsed["purchased_items"] = purchased_items(parsed.get("purchased_items"))
         parsed.update(analysis_source="openai", analysis_model=model)
         _normalize_receipt_currency_root(parsed)

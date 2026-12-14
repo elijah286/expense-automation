@@ -18,6 +18,7 @@ from matching.money import parse_amount as _to_amount
 from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_place import compatible_symbol, literal_currency
 from matching.payments import is_paired_payment, payment_is_reserved, separate_card_payments, verified_pair_keys
+from receipt_ai import receipt_scan_conflicts, recorded_trip_miles
 
 
 DEFAULT_AMOUNT_TOLERANCE = 0.50
@@ -219,7 +220,7 @@ def approved_merchant_aliases(
 ) -> dict[str, str]:
     merchants = {
         str(txn.get("line_id") or "").strip(): _alias_key(txn.get("merchant_name") or txn.get("merchant"), txn.get("merchant_location"))
-        for txn in transactions
+        for txn in transactions if not txn.get("manual_kind")
     }
     vendors = {
         str(receipt.get("source_file") or "").strip(): _merchant_key(_merchant_tokens(receipt.get("vendor")))
@@ -296,6 +297,7 @@ _COPY_EVIDENCE_FIELDS = (
     "subtotal", "card_charged_amount", "card_charged_currency", "explicit_card_charge",
     "card_charge_conflict", "merchant_location", "photo_taken_date", "currency_inferred", "total_reconciled",
     "transaction_canceled", "date_month_day", "date_basis", "total_from_closeup", "equal_payment_hint", "verified_pair",
+    "trip_miles",
 )
 
 
@@ -343,6 +345,8 @@ def representative_receipt_copy(scans: list[dict[str, Any]]) -> int | None:
     evidence = [_receipt_copy_evidence(scan) for scan in scans]
     if all(fields == evidence[0][0] for fields, _ in evidence[1:]):
         return next((i for i, (_, pre_tip) in enumerate(evidence) if not pre_tip), 0)
+    if any(fields["trip_miles"] != evidence[0][0]["trip_miles"] for fields, _ in evidence[1:]):
+        return None
 
     # The same photo can be scanned with different item descriptions, tax,
     # tip breakdown or venue spelling. Compare the actual settlement instead.
@@ -388,6 +392,24 @@ def charge_printed_in_receipt(txn: dict[str, Any], text: str) -> bool:
     return bool(re.search(rf"(?<![\d.,(-]){re.escape(whole)}[.,]{cents}(?![\d.,])", text))
 
 
+def has_card_payment_evidence(receipt: dict) -> bool:
+    return any(receipt.get(field) for field in (
+        "explicit_card_charge", "card_payments", "equal_payment_hint", "same_card_payment_total",
+    ))
+
+
+def mileage_evidence_agrees(txn: dict, receipt: dict) -> bool:
+    """Check printed trip evidence, never the USD reimbursement estimate."""
+    day = _to_date(txn.get("transaction_date"))
+    miles = recorded_trip_miles(receipt.get("trip_miles"))
+    return bool(
+        day and miles is not None and day == _to_date(receipt.get("receipt_date"))
+        and miles == txn.get("miles")
+        and not (receipt.get("date_basis") or receipt.get("transaction_canceled")
+                 or receipt_scan_conflicts(receipt) or has_card_payment_evidence(receipt))
+    )
+
+
 def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | None:
     """Compare only stated amounts in the transaction's currency, not FX estimates."""
     t_cur = _txn_currency(txn)
@@ -397,6 +419,13 @@ def _best_amount_delta(txn: dict[str, Any], receipt: dict[str, Any]) -> float | 
     deltas: list[float] = []
 
     nat_cur = _currency(receipt.get("currency"))
+    if txn.get("manual_kind") == "cash":
+        if nat_cur != t_cur or has_card_payment_evidence(receipt):
+            return None
+        native = _to_amount(receipt.get("total_amount"), nat_cur)
+        if native is None:
+            native = _to_amount(receipt.get("matched_amount"), nat_cur)
+        return round(abs(t_amt - native), 6) if native is not None else None
     cc_cur = _currency(receipt.get("card_charged_currency"))
     cc_amt = _to_amount(receipt.get("card_charged_amount"), cc_cur)
     total = _to_amount(receipt.get("total_amount"), nat_cur)
@@ -541,7 +570,7 @@ def receipt_match_evidence(
         or (receipt.get("card_payments") and not payments)
     ):
         delta = None
-    elif payments:
+    elif payments and not txn.get("manual_kind"):
         currency = _txn_currency(txn)
         amount = _to_amount(txn.get("amount"), currency)
         options = [
@@ -554,7 +583,7 @@ def receipt_match_evidence(
             payment_key = closest
     else:
         delta = _best_amount_delta(txn, receipt)
-    if (t_date and (not r_date or not (same or variant) or delta is None)
+    if (not txn.get("manual_kind") and t_date and (not r_date or not (same or variant) or delta is None)
             and (reason := _filename_match(txn, receipt, descriptor, same or variant, t_date, delta, known_vendor))):
         return ReceiptMatchEvidence(
             amount_delta=0, date_gap=0, merchant_matches=True, merchant_variant=True,
@@ -579,6 +608,8 @@ def available_equal_payment(
     txn: dict, receipt: dict, reservations: Mapping[str, Set[str]], path: str,
 ) -> str:
     """Only an explicit manual match may reserve one of several equal settlements."""
+    if txn.get("manual_kind"):
+        return ""
     code = _txn_currency(txn)
     amount = _to_amount(txn.get("amount"), code)
     if keys := verified_pair_keys(receipt):
@@ -611,7 +642,7 @@ def _equal_charge_lines(
     settlement_day = _to_date(scan["verified_pair"]["date"]) if verified_pair_keys(scan) else None
     members = []
     for i, txn in enumerate(transactions):
-        if (txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit
+        if (txn.get("manual_kind") or txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != unit
                 or _to_amount(txn.get("amount"), unit) != amount):
             continue
         if settlement_day:
@@ -621,7 +652,9 @@ def _equal_charge_lines(
         evidence = receipt_match_evidence(txn, scan)
         if (evidence.date_gap is not None and evidence.date_gap <= window) or evidence.photo_days_after is not None:
             members.append(i)
-    if (allow_single and len(transactions) == 1) or (remaining_payment and len(members) == 1):
+    if (allow_single and sum(not txn.get("manual_kind") for txn in transactions) == 1) or (
+        remaining_payment and len(members) == 1
+    ):
         return members
     if len(members) != 2:
         return []
@@ -676,7 +709,7 @@ def _possible_split_groups(
             continue
         members = {tip: [], base: [], total: []}
         for i, txn in enumerate(transactions):
-            if txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != code:
+            if txn.get("manual_kind") or txn.get("line_id") in scan.get("_rejected_lines", ()) or _txn_currency(txn) != code:
                 continue
             amount = _to_amount(txn.get("amount"), code)
             if amount not in members:
@@ -736,6 +769,14 @@ def match_transactions_to_receipts(
     for ti, txn in enumerate(transactions):
         txn_id = str(txn.get("line_id") or txn.get("transaction_id") or "").strip()
         txn_ids.append(txn_id)
+        if txn.get("manual_kind") == "mileage":
+            review_paths[ti] = list(dict.fromkeys(
+                path for receipt in receipts
+                if mileage_evidence_agrees(txn, receipt) and txn_id not in receipt.get("_rejected_lines", ())
+                and (path := str(receipt.get("source_file") or receipt.get("receipt_id") or "").strip())
+                and not payment_is_reserved(reservations or {}, path, "")
+            ))[:_MAX_REVIEW_RECEIPTS]
+            continue
         line_candidates: dict[tuple[str, str], tuple[float, bool]] = {}
         filename_paths = set()
         sellers = {}
@@ -744,6 +785,8 @@ def match_transactions_to_receipts(
         for receipt in receipts:
             r_key = str(receipt.get("source_file") or receipt.get("receipt_id") or "").strip()
             if not r_key or txn_id in receipt.get("_rejected_lines", ()):
+                continue
+            if txn.get("manual_kind") == "cash" and has_card_payment_evidence(receipt):
                 continue
             evidence = receipt_match_evidence(txn, receipt, merchant_aliases)
             payment = evidence.receipt_payment
@@ -816,6 +859,17 @@ def match_transactions_to_receipts(
     output: list[dict[str, Any]] = []
     for ti in range(len(transactions)):
         txn_id = txn_ids[ti]
+        if transactions[ti].get("manual_kind") == "mileage":
+            paths = review_paths[ti]
+            output.append({
+                "transaction_id": txn_id, "receipt_id": None, "confidence": 0.0,
+                "confidence_level": "low", "review_receipts": paths,
+                "reasoning": (
+                    "Printed trip date and miles agree. Review the original before linking it."
+                    if paths else "No available scanned receipt states the same trip date and miles."
+                ),
+            })
+            continue
         if ti not in assigned:
             if ti in groups:
                 review_paths[ti] = list(dict.fromkeys(groups[ti] + review_paths[ti]))[:_MAX_REVIEW_RECEIPTS]

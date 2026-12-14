@@ -30,6 +30,7 @@ _PHOTOS_EXPORT_UUID_RE = re.compile(
 EXPENSE_LINES_FILENAME = "expense_lines_cache.json"
 RECEIPT_MATCH_FILENAME = "receipt_line_match.json"
 APPROVED_MATCH_FILENAME = "receipt_match_approved.json"
+MANUAL_MATCH_PREFIX = "manual:"
 ANALYSES_SNAPSHOT_FILENAME = "receipt_analyses_snapshot.json"
 EXPENSE_REPORT_GROUPS_FILENAME = "expense_report_groups.json"
 SUBMITTED_RECEIPTS_FILENAME = "submitted_receipts.json"
@@ -60,10 +61,7 @@ def prune_receipt_sidecars_after_step2_scrape(
     app_dir: Path,
     new_lines: list[dict[str, Any]],
 ) -> list[Path]:
-    """After rewriting expense_lines_cache.json, drop match/approve entries for line_ids that no longer exist.
-
-    Receipt LLM parses (`receipt_analyses_snapshot.json`) are keyed by source file, not portal line_id — they are
-    not removed here so document analysis and line→receipt matching survive Step 2 re-runs and app restarts.
+    """Drop removed Oracle line IDs; manual draft IDs and receipt scans have their own lifetimes.
     """
     valid_ids = {
         str(line.get("line_id", "") or "").strip()
@@ -73,14 +71,14 @@ def prune_receipt_sidecars_after_step2_scrape(
     touched: list[Path] = []
 
     matches = load_receipt_line_matches(app_dir)
-    stale_m = set(matches.keys()) - valid_ids
+    stale_m = {lid for lid in matches.keys() - valid_ids if not lid.startswith(MANUAL_MATCH_PREFIX)}
     if stale_m:
         for lid in stale_m:
             matches.pop(lid, None)
         touched.append(save_receipt_line_matches(app_dir, matches))
 
     approved = load_approved_matches(app_dir)
-    stale_a = set(approved.keys()) - valid_ids
+    stale_a = {lid for lid in approved.keys() - valid_ids if not lid.startswith(MANUAL_MATCH_PREFIX)}
     if stale_a:
         for lid in stale_a:
             approved.pop(lid, None)

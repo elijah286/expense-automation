@@ -229,6 +229,12 @@ class LocalReceiptTests(unittest.TestCase):
         self.assertEqual(merged["currency"], "")
         self.assertIn("verify", merged["notes"])
 
+    def test_trip_distance_is_preserved_to_three_decimals_unless_pages_disagree(self):
+        trip = {"receipt_date": "2026-07-12", "trip_miles": 10.125}
+        merged = _merge_pages([{}, trip])
+        self.assertEqual((merged["receipt_date"], merged["trip_miles"]), ("2026-07-12", 10.125))
+        self.assertNotIn("trip_miles", _merge_pages([trip, {**trip, "trip_miles": 12}]))
+
     def test_local_scan_keeps_unambiguous_printed_dates_from_qwen(self):
         for raw, expected in (
             ("19.03.26 14:20", "2026-03-19"),

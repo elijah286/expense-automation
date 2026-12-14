@@ -68,7 +68,7 @@ class MatchAmount:
     usd: Decimal | None
     currency: str
     original: str
-    status: Literal["posted", "estimated", "pending", "unavailable"]
+    status: Literal["posted", "estimated", "mileage_estimate", "pending", "unavailable"]
 
 
 def matching_amount(

@@ -42,7 +42,7 @@ from matching.pipeline import seller_identity
 from matching.receipt_place import (
     compatible_symbol, contextual_currency, currency_marker, literal_currency, seller_context, transcribed_territory,
 )
-from receipt_ai import english_translation, json_object_schema, purchased_items, receipt_scan_conflicts
+from receipt_ai import english_translation, json_object_schema, purchased_items, receipt_scan_conflicts, recorded_trip_miles
 from receipt_html import HTML_RECEIPT_EXTENSIONS, RECEIPT_DOCUMENT_EXTENSIONS, HtmlReceiptError, read_html_receipt_text
 from receipt_previews import PDF_RENDERER, open_receipt_pdf
 from receipt_orientation import document_turns, payment_stamp_views, photo_turns, rotate, sharpened_bands
@@ -843,6 +843,9 @@ def _merge_pages(pages: list[dict]) -> dict:
     printed = {_text(page.get("receipt_date")) for page in pages} - {""}
     if len(printed) == 1:
         result["printed_date"] = printed.pop()
+    trip_miles = {miles for page in pages if (miles := recorded_trip_miles(page.get("trip_miles"))) is not None}
+    if len(dates) <= 1 and (miles := _only(trip_miles)) is not None:
+        result["trip_miles"] = miles
     result["purchased_items"] = [item for page in pages for item in purchased_items(page.get("purchased_items"))][:100]
     symbols = {cur for _, cur in totals if cur in ambiguous_symbols}
     if total is not None and len(symbols) == 1:

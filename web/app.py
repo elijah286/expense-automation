@@ -17,6 +17,7 @@ import time
 import threading
 import urllib.parse
 import webbrowser
+from collections import Counter
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -85,12 +86,11 @@ from web.service import (
     purchase_date_review_message,
 )
 from web.activity_log import LogEntry, ReceiptScanState, activity_log
-from web.manual_expenses import ManualExpenseStore
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
 from web.history_ui import history_screen
 
 svc = ExpenseService()
-manual_expenses = ManualExpenseStore(svc.app_dir)
+manual_expenses = svc.manual_expenses
 
 
 def _is_llm_connection_error(exc: BaseException) -> bool:
@@ -219,6 +219,9 @@ def _receipt_ai_notice(mode: ReceiptMode, *, use: _ReceiptAIUse | None = "scan-a
                 "For a matched receipt, OpenAI uses extracted purchase details and the available Oracle "
                 "expense types to suggest a category and a short description when supported by the receipt."
             )
+        if use in ("description", "match", "scan-and-match"):
+            ui.label("For cash and mileage drafts, descriptions can also use the selected expense type or trip distance, "
+                     "but not the saved business purpose.")
         ui.label(
             "Do not send confidential or proprietary company information, details of confidential purchases, "
             "or other sensitive data. Only continue if your organization allows you to share the data with OpenAI."
@@ -2905,13 +2908,12 @@ def _detail_row(label: str, value: str):
 
 
 def _report_header_options(
-    groups: list[ExpenseReportGroup], total_txns: int,
+    groups: list[ExpenseReportGroup], rows: list[TransactionRow],
 ) -> dict[str, str]:
-    assigned_count = sum(len(g.line_ids) for g in groups)
-    uncategorized_count = max(0, total_txns - assigned_count)
-    options = {"": "All (no filter)", "__uncategorized__": f"Uncategorized ({uncategorized_count} items)"}
+    counts = Counter(row.report_id for row in rows)
+    options = {"": "All (no filter)", "__uncategorized__": f"Uncategorized ({counts['']} items)"}
     for g in sorted(groups, key=lambda g: g.name):
-        options[g.id] = f"{g.name} ({len(g.line_ids)} items)"
+        options[g.id] = f"{g.name} ({counts[g.id]} items)"
     return options
 
 
@@ -2922,7 +2924,7 @@ def report_header_bar(active_page: str, report_id: str = "") -> ui.select:
     Navigates to the same page with ?report=<id> on selection change.
     """
     groups = svc.get_expense_report_groups()
-    report_options = _report_header_options(groups, len(svc.get_transactions()))
+    report_options = _report_header_options(groups, svc.get_transactions(include_manual=active_page == "matching"))
 
     with ui.element("div").classes("report-header-bar"):
         ui.label("Report").style(
@@ -6194,7 +6196,7 @@ def page_transactions(request: Request):
             all_txns = svc.get_transactions()
             groups = svc.get_expense_report_groups()
             if report_select is not None:
-                report_select.set_options(_report_header_options(groups, len(all_txns)))
+                report_select.set_options(_report_header_options(groups, all_txns))
             _clear_selection()
 
         def _filtered_txns() -> list[TransactionRow]:
@@ -6767,9 +6769,6 @@ def page_matching(request: Request):
         pass
     if initial_filter not in {"all", "review", "not_scanned", "missing", "unmatched", "high", "approved"}:
         initial_filter = "all"
-    report_select = page_frame("Matching", report_filter_id)
-    ui.add_head_html(_CARD_ZOOM_JS)
-
     report_filter_name: str = ""
     if report_filter_id == "__uncategorized__":
         report_filter_name = "Uncategorized"
@@ -6778,6 +6777,10 @@ def page_matching(request: Request):
             if g.id == report_filter_id:
                 report_filter_name = g.name
                 break
+        else:
+            report_filter_id = ""
+    report_select = page_frame("Matching", report_filter_id)
+    ui.add_head_html(_CARD_ZOOM_JS)
 
     def _report_queue() -> list[MatchReviewItem]:
         items = svc.get_match_review_queue()
@@ -6959,7 +6962,7 @@ def page_matching(request: Request):
             nonlocal rates_status
             amounts = [display_amounts[item.transaction.line_id] for item in items]
             total_amt = sum((amount.usd for amount in amounts if amount.usd is not None), Decimal(0))
-            estimated = any(amount.status == "estimated" for amount in amounts)
+            estimated = any(amount.status in ("estimated", "mileage_estimate") for amount in amounts)
             missing = sum(amount.status == "unavailable" for amount in amounts)
             waiting = sum(amount.status == "pending" for amount in amounts)
             if waiting and rates_status == "idle":
@@ -7033,6 +7036,7 @@ def page_matching(request: Request):
                     haystack = " ".join([
                         t.merchant, t.date, t.amount, t.currency,
                         t.expense_type or "", t.rich_description, item.display_status.replace("_", " "),
+                        f"{t.manual_draft.kind} {t.manual_draft.description}" if t.manual_draft else "",
                         "suggested" if item.alternatives else "",
                         " ".join((r.vendor, r.vendor_english, r.filename)) if r else "",
                     ]).lower()
@@ -7049,7 +7053,9 @@ def page_matching(request: Request):
                 q.display_status,
             ),
             "type": lambda q: (q.transaction.expense_type or "").lower(),
-            "description": lambda q: q.transaction.rich_description.lower(),
+            "description": lambda q: (
+                draft.description if (draft := q.transaction.manual_draft) else q.transaction.rich_description
+            ).lower(),
             "receipt": lambda q: (r.display_vendor or r.filename).lower() if (r := q.display_receipt) else "",
         }
 
@@ -7089,10 +7095,13 @@ def page_matching(request: Request):
             display_amounts.clear()
             for item in queue:
                 t = item.transaction
-                display_amounts[t.line_id] = matching_amount(
+                amount = matching_amount(
                     t.amount, t.currency, t.date, today=today, rates=reference_rates,
                     rates_unavailable=rates_status == "unavailable",
                 )
+                if t.manual_draft and t.manual_draft.kind == "mileage" and amount.status == "posted":
+                    amount = replace(amount, status="mileage_estimate")
+                display_amounts[t.line_id] = amount
             items = _filtered_queue()
             if (col := state["sort_col"]) is not None and items != _sorted_matches(items, col, state["sort_asc"]):
                 state["sort_col"] = None
@@ -7247,12 +7256,19 @@ def page_matching(request: Request):
             if report_filter_id in ("", "__uncategorized__"):
                 ui.notify("Select a specific report first", type="warning")
                 return
-            svc.assign_transactions_to_report(line_ids, None)
+            selected_ids = set(line_ids)
+            drafts = {q.transaction.line_id for q in queue if q.transaction.manual_draft}
+            card_ids = [lid for lid in line_ids if lid not in drafts]
+            if selected_ids & drafts:
+                ui.notify("Change draft report assignments on the Cash or Mileage page.", type="info")
+            if not card_ids:
+                return
+            svc.assign_transactions_to_report(card_ids, None)
             if report_select is not None:
                 report_select.set_options(
-                    _report_header_options(svc.get_expense_report_groups(), len(svc.get_transactions()))
+                    _report_header_options(svc.get_expense_report_groups(), svc.get_transactions(include_manual=True))
                 )
-            ui.notify(f"Removed {len(line_ids)} item(s) from report", type="positive")
+            ui.notify(f"Removed {len(card_ids)} item(s) from report", type="positive")
             _refresh_matches()
 
         def _do_bulk_approve_selected():
@@ -7353,11 +7369,12 @@ def page_matching(request: Request):
                 usd_text = "\u2026" if amount.status == "pending" else "\u2014"
             else:
                 usd_text = format_usd(amount.usd)
-                if amount.status == "estimated":
+                if amount.status in ("estimated", "mileage_estimate"):
                     usd_text = "\u2248" + usd_text
             usd_cell.set_text(usd_text)
             hint = {
                 "estimated": "Estimated using an ECB reference rate; may differ from the amount billed.",
+                "mileage_estimate": "Estimated at the IRS mileage rate; Oracle's reimbursement may differ.",
                 "pending": "Loading historical exchange rates.",
                 "unavailable": "USD amount unavailable.",
             }.get(amount.status)
@@ -7463,6 +7480,8 @@ def page_matching(request: Request):
                             merchant_lbl = ui.label(t.merchant).classes("font-semibold text-slate-800 text-sm")
                             if t.translated_merchant_name:
                                 merchant_lbl.tooltip(t.translated_merchant_name)
+                            if t.manual_draft:
+                                ui.label(f"{t.manual_draft.kind.title()} draft").classes("text-xs text-slate-500")
 
                         ui.label(t.date).props("data-ea-column=date").classes("text-slate-500 text-sm")
 
@@ -7487,13 +7506,16 @@ def page_matching(request: Request):
                                 "text-slate-500" if t.expense_type else "text-slate-300"
                             )
 
-                        description = ui.label(t.rich_description or "\u2014").classes(
+                        saved_description = t.manual_draft.description if t.manual_draft else t.rich_description
+                        description = ui.label(saved_description or "\u2014").classes(
                             "min-w-0 truncate px-1.5 text-xs"
-                        ).classes("text-slate-500" if t.rich_description else "text-slate-300").props(
+                        ).classes("text-slate-500" if saved_description else "text-slate-300").props(
                             "data-ea-column=description"
                         )
-                        if t.rich_description:
-                            description.tooltip(t.rich_description)
+                        if t.manual_draft and t.rich_description != saved_description:
+                            description.tooltip(f"Suggested description: {t.rich_description}")
+                        elif saved_description:
+                            description.tooltip(saved_description)
 
                         with ui.element("div").classes("match-receipt-cell").props("data-ea-column=receipt"):
                             if doc := item.display_receipt:
@@ -7532,6 +7554,7 @@ def page_matching(request: Request):
         def _render_detail(item: MatchReviewItem) -> Callable[[bool], None] | None:
             update_approval = None
             t = item.transaction
+            manual = t.manual_draft
             status_color = {
                 "high": "#16a34a", "medium": "#d97706", "low": "#dc2626", "unmatched": "#6b7280"
             }.get(item.display_status, "#6b7280")
@@ -7545,9 +7568,14 @@ def page_matching(request: Request):
                     if t.translated_merchant_name:
                         ui.label(t.translated_merchant_name).classes("text-sm text-slate-500 -mt-1 italic")
                     with ui.row().classes("items-center gap-3 mt-1"):
-                        ui.label(f"${t.amount}").classes("text-xl font-bold text-slate-900")
-                        if t.currency and t.currency != "USD":
-                            ui.label(f"({t.currency} {t.amount})").classes("text-sm text-slate-500")
+                        if manual:
+                            ui.label(f"{t.currency} {t.amount}").classes("text-xl font-bold text-slate-900")
+                            if manual.kind == "mileage":
+                                ui.label(f"{manual.miles} miles · IRS estimate").classes("text-sm text-slate-500")
+                        else:
+                            ui.label(f"${t.amount}").classes("text-xl font-bold text-slate-900")
+                            if t.currency and t.currency != "USD":
+                                ui.label(f"({t.currency} {t.amount})").classes("text-sm text-slate-500")
                         ui.label(t.date).classes("text-sm text-slate-500")
                     with ui.row().classes("items-center gap-2 mt-3"):
                         ui.html(_review_badge_html(item))
@@ -7579,18 +7607,32 @@ def page_matching(request: Request):
                         save_details.set_enabled(bool(draft))
 
                     with ui.column().classes("w-full gap-2 mb-4"):
-                        options = svc.get_portal_expense_types()
-                        expense_type = draft.get("expense_type", t.expense_type)
-                        type_select = ui.select(
-                            options, label="Expense type", value=expense_type if expense_type in options else None,
-                            with_input=True,
-                        ).props("outlined dense").classes("w-full")
-                        if not options:
-                            type_select.disable()
-                            ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-xs")
+                        original_description = manual.description if manual else t.rich_description
+                        if manual:
+                            report = t.report_name or ("Unavailable report" if manual.report_id else "Unassigned")
+                            ui.label(f"{manual.kind.title()} draft · {report}").classes("text-xs text-slate-500")
+                            draft_url = f"/{manual.kind}"
+                            if t.report_id:
+                                draft_url += "?" + urllib.parse.urlencode({"report": t.report_id})
+                            ui.link(f"Edit {manual.kind} draft details", draft_url).classes("text-xs")
+                            ui.label(f"Expense type: {t.expense_type}").classes("text-sm")
+                        else:
+                            options = svc.get_portal_expense_types()
+                            expense_type = draft.get("expense_type", t.expense_type)
+                            type_select = ui.select(
+                                options, label="Expense type", value=expense_type if expense_type in options else None,
+                                with_input=True,
+                            ).props("outlined dense").classes("w-full")
+                            if not options:
+                                type_select.disable()
+                                ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-xs")
+                            type_select.on_value_change(lambda e: _edit_detail("expense_type", e.value or "", t.expense_type))
                         description = ui.input(
-                            "Description", value=draft.get("description", t.rich_description),
+                            "Description", value=draft.get("description", original_description),
                         ).props(f"outlined dense maxlength={MAX_DESCRIPTION_LENGTH}").classes("w-full")
+                        if manual and t.rich_description != original_description:
+                            ui.label(f"Suggested description: {t.rich_description}").classes("text-xs text-slate-500")
+
                         async def _generate_description(displayed_default: ReceiptMode | None):
                             ai = await _confirm_receipt_ai(
                                 "generate a description for this transaction", use="description",
@@ -7617,7 +7659,7 @@ def page_matching(request: Request):
                                     ui.notify("Selection or description changed. No draft applied.", type="info")
                                     return
                                 description.set_value(generated)
-                                _edit_detail("description", generated, t.rich_description)
+                                _edit_detail("description", generated, original_description)
                                 description.run_method("focus")
 
                             _run_background(
@@ -7627,6 +7669,10 @@ def page_matching(request: Request):
                             )
 
                         with ui.row().classes("w-full items-center justify-end gap-2"):
+                            if manual and t.rich_description != original_description:
+                                ui.button("Use suggestion", on_click=lambda: description.set_value(t.rich_description)).props(
+                                    "flat no-caps size=sm",
+                                )
                             if item.receipt:
                                 generate = ui.button("Generate description", icon="auto_awesome").props(
                                     "no-caps outline size=sm",
@@ -7635,11 +7681,8 @@ def page_matching(request: Request):
                             save_details = ui.button("Save details", on_click=_save_details).props(
                                 "no-caps outline size=sm",
                             ).classes("action-btn").set_enabled(bool(draft))
-                        type_select.on_value_change(
-                            lambda e: _edit_detail("expense_type", e.value or "", t.expense_type),
-                        )
                         description.on_value_change(
-                            lambda e: _edit_detail("description", e.value or "", t.rich_description),
+                            lambda e: _edit_detail("description", e.value or "", original_description),
                         )
 
                     # Receipt preview
@@ -7804,7 +7847,7 @@ def page_matching(request: Request):
                         ).classes("action-btn")
                         _bind_receipt_ai_action(rescan, "this transaction", _rescan_single)
 
-                        if report_filter_id not in ("", "__uncategorized__"):
+                        if not manual and report_filter_id not in ("", "__uncategorized__"):
                             ui.button("Remove from report", icon="remove_circle_outline",
                                       on_click=lambda: _remove_from_report([lid])).props(
                                 "no-caps outline size=sm color=negative"

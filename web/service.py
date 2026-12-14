@@ -8,6 +8,7 @@ Tk app and automation modules use, so both UIs stay in sync.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ from typing import Any
 
 from expense_lines_cache import (
     KEPT_HISTORY_DOCUMENTS,
+    MANUAL_MATCH_PREFIX,
     approval_matches_receipt,
     credit_transaction_key,
     delete_report_with_data,
@@ -64,8 +66,8 @@ from matching.payments import (
     verified_pair_keys,
 )
 from matching.pipeline import (
-    DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, receipt_match_evidence,
-    should_recheck_split,
+    DEFAULT_DATE_WINDOW_DAYS, approved_merchant_aliases, available_equal_payment, has_card_payment_evidence,
+    mileage_evidence_agrees, receipt_match_evidence, should_recheck_split,
 )
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_filename import filename_fields, missing_seller
@@ -78,6 +80,7 @@ from receipt_ai import (
     DEFAULT_OPENAI_MODEL, DEFAULT_RECEIPT_MODE, ReceiptAIConfig, ReceiptAIPreferences, ReceiptMode,
     english_translation, receipt_scan_conflicts,
 )
+from web.manual_expenses import ManualExpense, ManualExpenseStore
 from web.usage_reporting import report_submission_start
 
 APP_DIR = Path.home() / ".expense-automator"
@@ -133,6 +136,25 @@ def _transaction_type(line: dict, match: dict, options: list[str], memory: dict[
 def _transaction_description(line: dict, receipt_description: object) -> str:
     override = line.get("description_override")
     return valid_rich_description(override if isinstance(override, str) else receipt_description)
+
+
+def _manual_match_line(entry: ManualExpense) -> dict[str, Any]:
+    return {
+        "line_id": entry.matching_id, "transaction_date": entry.date, "merchant_name": entry.merchant,
+        "manual_kind": entry.kind, "manual_report_id": entry.report_id,
+        "expense_type": entry.expense_type,
+        # Mileage's reimbursement estimate is not a receipt amount.
+        **({"amount": entry.amount, "currency": entry.currency} if entry.kind == "cash"
+           else {"miles": float(entry.miles)}),
+    }
+
+
+def _manual_description(entry: ManualExpense) -> str:
+    purpose = " ".join(entry.description.split())
+    detail = f"{entry.miles} miles" if entry.kind == "mileage" else entry.merchant
+    if detail and detail.casefold() not in purpose.casefold():
+        return valid_rich_description(f"{purpose} ({detail})") or entry.description
+    return entry.description
 
 
 def _suggestion_details(match: dict, options: list[str]) -> dict[str, str]:
@@ -213,6 +235,7 @@ class TransactionRow:
     suggestion_scores: dict[str, int] = field(default_factory=dict)
     suggestion_reasons: dict[str, str] = field(default_factory=dict)
     suggestion_details: dict[str, str] = field(default_factory=dict)
+    manual_draft: ManualExpense | None = None
 
 
 @dataclass
@@ -546,7 +569,7 @@ def _scan_identity(receipt: dict) -> str:
     )
     # Preserve existing rejection identities for unaltered scans.
     fields += tuple(k for k in ("currency_inferred", "total_reconciled", "equal_payment_hint", "same_card_payment_total",
-                                "transaction_canceled", "date_month_day") if receipt.get(k))
+                                "transaction_canceled", "date_month_day", "trip_miles") if receipt.get(k))
     return _receipt_assessment_key([{key: receipt.get(key) for key in fields}])
 
 
@@ -695,6 +718,7 @@ class ExpenseService:
         self._state_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self.history = ReportHistoryStore(self.app_dir)
+        self.manual_expenses = ManualExpenseStore(self.app_dir)
 
     def _update_state_json(self, updater: Callable[[dict], None]) -> None:
         """Thread-safe read-modify-write of state.json using atomic writes."""
@@ -708,8 +732,23 @@ class ExpenseService:
     # Reads
     # ------------------------------------------------------------------
 
-    def get_transactions(self) -> list[TransactionRow]:
+    def _matching_lines(self) -> list[dict[str, Any]]:
         lines, _ = load_expense_lines_cache(self.app_dir)
+        lines.extend(map(_manual_match_line, self.manual_expenses.list()))
+        return lines
+
+    def _transaction_line(self, lines: list[dict[str, Any]], line_id: str) -> dict[str, Any] | None:
+        if line_id.startswith(MANUAL_MATCH_PREFIX):
+            for draft in self.manual_expenses.list():
+                if draft.matching_id == line_id:
+                    return _manual_match_line(draft)
+            return None
+        return next((row for row in lines if row.get("line_id") == line_id), None)
+
+    def get_transactions(self, *, include_manual: bool = False) -> list[TransactionRow]:
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        drafts = {entry.matching_id: entry for entry in self.manual_expenses.list()} if include_manual else {}
+        lines.extend(map(_manual_match_line, drafts.values()))
         inactive = inactive_receipt_filter(self.app_dir)
         settings = self._load_settings_raw()
         rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
@@ -738,8 +777,16 @@ class ExpenseService:
 
             merchant = str(line.get("merchant_name", "")).strip()
             etype = _transaction_type(line, m, options, vendor_types)
+            if best and not has_file:
+                etype = _expense_type_override(line, options)
+            description = _transaction_description(line, m.get("rich_description") if has_file else "")
 
             rid = grouped_map.get(lid, "")
+            draft = drafts.get(lid)
+            if draft:
+                rid = draft.report_id if draft.report_id in report_groups else ""
+                etype = "Mileage" if draft.kind == "mileage" else draft.expense_type
+                description = description or _manual_description(draft)
             rname = report_groups.get(rid, "") if rid else ""
             raw_candidates = m.get("review_receipts")
             candidates = tuple(p for p in raw_candidates if isinstance(p, str)) if isinstance(raw_candidates, list) else ()
@@ -753,10 +800,10 @@ class ExpenseService:
             hints = m.get("suggestion_reasons")
             rows.append(TransactionRow(
                 line_id=lid,
-                merchant=merchant,
+                merchant=(draft.merchant or "Mileage") if draft else merchant,
                 date=str(line.get("transaction_date", "")).strip(),
-                amount=str(line.get("amount", "")).strip(),
-                currency=str(line.get("currency") or "").strip(),
+                amount=draft.amount if draft else str(line.get("amount", "")).strip(),
+                currency=draft.currency if draft else str(line.get("currency") or "").strip(),
                 scrape_issue=line.get("scrape_issue", ""),
                 match_status=status,
                 match_confidence=conf if has_file else 0.0,
@@ -766,10 +813,8 @@ class ExpenseService:
                 has_rejections=lid in rejected,
                 receipt_unavailable=bool(best and not has_file),
                 receipt_missing=_receipt_missing_marked(m.get("reason")),
-                expense_type=etype if has_file or not best else _expense_type_override(line, options),
-                rich_description=_transaction_description(
-                    line, m.get("rich_description") if has_file else "",
-                ),
+                expense_type=etype,
+                rich_description=description,
                 description_overridden=isinstance(line.get("description_override"), str),
                 approved=has_file and approval_matches_receipt(m, approved.get(lid, {})),
                 report_id=rid,
@@ -781,6 +826,7 @@ class ExpenseService:
                 suggestion_reasons={p: s for p in candidates if isinstance(s := hints.get(p), str)}
                 if isinstance(hints, dict) and not best else {},
                 suggestion_details=_suggestion_details(m, options),
+                manual_draft=draft,
             ))
         return rows
 
@@ -830,15 +876,14 @@ class ExpenseService:
     def _get_matched_receipt_map(self, inactive: Callable[[str], bool]) -> dict[str, list[str]]:
         """Return {receipt_source_file: [line_id, ...]} for receipts matched to expense lines.
 
-        Only includes line_ids that still exist in the transaction cache so
-        that deleting a transaction immediately un-matches its receipt.
+        Only includes active Oracle lines and manual drafts.
         """
         lines, _ = load_expense_lines_cache(self.app_dir)
         matches, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
         valid_ids = {str(line.get("line_id") or "").strip() for line in lines}
         match_map: dict[str, list[str]] = {}
         for lid, block in matches.items():
-            if lid not in valid_ids:
+            if lid not in valid_ids and not lid.startswith(MANUAL_MATCH_PREFIX):
                 continue
             best = str((block or {}).get("best_receipt") or "").strip()
             if best:
@@ -847,6 +892,7 @@ class ExpenseService:
 
     def _active_receipt_links(
         self, inactive: Callable[[str], bool] | None = None, *, checking: set[str] | None = None,
+        include_manual: bool = True,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         inactive = inactive or inactive_receipt_filter(self.app_dir)
         matches = load_receipt_line_matches(self.app_dir, inactive_receipt=inactive)
@@ -858,6 +904,17 @@ class ExpenseService:
             if not inactive(str(approval.get("source_file") or ""))
             and (not checking or lid not in checking or approval_matches_receipt(matches.get(lid, {}), approval))
         }
+        draft_keys = {lid for lid in matches.keys() | approved.keys() if lid.startswith(MANUAL_MATCH_PREFIX)}
+        if draft_keys:
+            try:
+                current = {draft.matching_id for draft in self.manual_expenses.list()} if include_manual else set()
+            except (OSError, ValueError) as exc:
+                # Keep reservations if the draft store cannot be verified.
+                logging.getLogger(__name__).warning("Could not verify manual receipt links: %s", exc)
+            else:
+                for lid in draft_keys - current:
+                    matches.pop(lid, None)
+                    approved.pop(lid, None)
         # An unapproved pair must compete for its slots again on every read.
         for lid, match in matches.items():
             if (match.get("auto_matched") and is_paired_payment(match)
@@ -883,6 +940,8 @@ class ExpenseService:
         rejected = state.get("rejected_receipts") or {}
         pair_candidates = {}
         for line in lines:
+            if line.get("manual_kind"):
+                continue  # A draft's unresolved suggestions are review only.
             lid = str(line.get("line_id") or "").strip()
             match = matches.get(lid, {})
             paths = match.get("review_receipts")
@@ -1138,7 +1197,7 @@ class ExpenseService:
 
     def get_match_review_queue(self) -> list[MatchReviewItem]:
         """Items sorted: unmatched first, then low confidence, then medium, then high."""
-        txns = self.get_transactions()
+        txns = self.get_transactions(include_manual=True)
         receipts_by_path = {r.source_file: r for r in self.get_receipts() if r.available}
 
         items: list[MatchReviewItem] = []
@@ -1148,7 +1207,7 @@ class ExpenseService:
                 receipts_by_path[path] for path in t.review_receipts
                 if path in receipts_by_path and receipts_by_path[path].scannable
             ] if not (receipt or t.receipt_missing or t.receipt_unavailable) else []
-            if alternatives and alternatives[0].source_file == t.suggestion_details.get("source_file"):
+            if not t.manual_draft and alternatives and alternatives[0].source_file == t.suggestion_details.get("source_file"):
                 if not t.description_overridden:
                     t.rich_description = t.suggestion_details.get("rich_description", "")
                 if not t.expense_type:
@@ -1174,7 +1233,7 @@ class ExpenseService:
     ) -> int:
         """Approve selected matches, or only high-confidence ones when no selection is supplied."""
         with self._state_lock:
-            lines, _ = load_expense_lines_cache(self.app_dir)
+            lines = self._matching_lines()
             options = self.get_portal_expense_types()
             matches, approved, _ = self._resolved_receipt_links(lines, options)
             if line_ids is None:
@@ -1211,6 +1270,11 @@ class ExpenseService:
                         receipt = library.get(shown)
                         if not receipt or _pair_identity(line, receipt) in rejected.get(lid, ()):
                             continue
+                        manual = line.get("manual_kind")
+                        if manual and has_card_payment_evidence(receipt):
+                            continue
+                        if manual == "mileage" and not mileage_evidence_agrees(line, receipt):
+                            continue
                         if (match.get("possible_split") or receipt.get("equal_payment_hint")
                                 or receipt.get("card_charge_conflict") or receipt.get("transaction_canceled")
                                 or shows_cancellation("", receipt.get("purchase_facts"))):
@@ -1228,7 +1292,7 @@ class ExpenseService:
                         best = shown
                         match = {
                             "best_receipt": shown,
-                            "confidence": score / 100 if type(score) is int and 0 <= score <= 100 else 0.0,
+                            "confidence": score / 100 if type(score) is int and 0 <= score <= 100 else 0.99 if manual else 0.0,
                             "reason": "Approved from the displayed receipt suggestion.",
                             "user_selected": True,
                             **details,
@@ -1280,7 +1344,7 @@ class ExpenseService:
                 lines, _ = load_expense_lines_cache(self.app_dir)
                 resolved, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types())
                 path = resolved.get(line_id, {}).get("best_receipt")
-                line = next((row for row in lines if row.get("line_id") == line_id), None)
+                line = self._transaction_line(lines, line_id)
                 scan = next((row for row in load_analyses_snapshot(self.app_dir)
                              if row.get("source_file") == path), None)
                 if path and line and scan:
@@ -1368,6 +1432,11 @@ class ExpenseService:
                     raise ValueError(
                         f"Enter a single-line description of at most {MAX_DESCRIPTION_LENGTH} characters."
                     )
+            if line_id.startswith(MANUAL_MATCH_PREFIX):
+                if expense_type is not None or description is None:
+                    raise ValueError("Edit other cash or mileage details on the draft's own page.")
+                self.manual_expenses.update_description(line_id, description)
+                return
             lines, meta = load_expense_lines_cache(self.app_dir)
             for line in lines:
                 if str(line.get("line_id") or "").strip() != line_id:
@@ -1391,7 +1460,7 @@ class ExpenseService:
         def current_link() -> tuple[dict[str, Any], dict[str, Any]]:
             with self._state_lock:
                 lines, _ = load_expense_lines_cache(self.app_dir)
-                line = next((row for row in lines if row.get("line_id") == line_id), None)
+                line = self._transaction_line(lines, line_id)
                 inactive = inactive_receipt_filter(self.app_dir)
                 matches, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
                 library = self._receipt_library(inactive, for_work=True)
@@ -1430,13 +1499,20 @@ class ExpenseService:
             # Include links already displayed by Matching even when the leading
             # suggestion hasn't been materialized in the saved matches yet.
             lines, _ = load_expense_lines_cache(self.app_dir)
-            resolved, _, _ = self._resolved_receipt_links(lines, self.get_portal_expense_types(), inactive=inactive)
+            resolved, active_approvals, _ = self._resolved_receipt_links(
+                lines, self.get_portal_expense_types(), inactive=inactive,
+            )
+            line = self._transaction_line(lines, line_id)
+            if line is None and line_id.startswith(MANUAL_MATCH_PREFIX):
+                raise ValueError("This draft changed or no longer exists. Reload the page.")
             reservations = receipt_reservations(
-                analyses, approved, resolved, excluding=line_id, include_low_confidence=True,
+                analyses, active_approvals, resolved, excluding=line_id, include_low_confidence=True,
             )
             paired = verified_pair_keys(receipt)
             if paired or separate_card_payments(receipt):
-                line = next((row for row in lines if row.get("line_id") == line_id), {})
+                if line and line.get("manual_kind"):
+                    raise ValueError("This receipt documents separate card payments. Choose another receipt for this draft.")
+                line = line or {}
                 payment = receipt_match_evidence(line, receipt).receipt_payment
                 if not payment:
                     payment = available_equal_payment(line, receipt, reservations, receipt_path)
@@ -1741,9 +1817,8 @@ class ExpenseService:
         entered = set(manual_result.get("entered", []))
         if entered:
             from dataclasses import asdict
-            from web.manual_expenses import ManualExpenseStore
 
-            for entry in ManualExpenseStore(self.app_dir).list():
+            for entry in self.manual_expenses.list():
                 if entry.report_id == report_id and entry.id in entered:
                     expense = asdict(entry)
                     expense["oracle_amount"] = manual_result.get("oracle_amounts", {}).get(entry.id, "")
@@ -2039,7 +2114,11 @@ class ExpenseService:
             current = {r.get("source_file"): _scan_identity(r) for r in load_analyses_snapshot(self.app_dir)}
             original = {r.get("source_file"): _scan_identity(r) for r in analyses}
             rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
-            lines = {line.get("line_id"): line for line in load_expense_lines_cache(self.app_dir)[0]}
+            current_lines = (
+                self._matching_lines() if any(lid.startswith(MANUAL_MATCH_PREFIX) for lid in matches.keys() | target_ids)
+                else load_expense_lines_cache(self.app_dir)[0]
+            )
+            lines = {str(line.get("line_id") or "").strip(): line for line in current_lines}
             by_path = {r.get("source_file"): r for r in analyses}
             protected = _protected_receipt_lines(previous, approved)
             for lid, row in list(matches.items()):
@@ -2067,7 +2146,7 @@ class ExpenseService:
                     else:
                         del matches[lid]
             _exclude_archived_matches(matches, inactive)
-            for lid in matches.keys() - self._get_valid_line_ids():
+            for lid in matches.keys() - lines.keys():
                 matches.pop(lid)
             # Other reports can change while this job is running. Publish only
             # the requested lines against the latest saved links.
@@ -2105,8 +2184,12 @@ class ExpenseService:
         pending = []
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
+            manual = bool(line.get("manual_kind"))
+            detail_options = [] if manual else options
             path = str(match.get("best_receipt") or "")
             preview = None
+            if manual and not path:
+                continue
             if not path and not _receipt_missing_marked(match.get("reason")) and match.get("review_receipts"):
                 paths = match.get("review_receipts")
                 if not isinstance(paths, list):
@@ -2122,7 +2205,7 @@ class ExpenseService:
             elif not path and (not match or not line.get("merchant_name")):
                 continue
             details = preview if preview is not None else match
-            needs_type = bool(options) and details.get("suggested_expense_type") not in options
+            needs_type = bool(detail_options) and details.get("suggested_expense_type") not in detail_options
             if needs_type and not path and (guess := vendor_expense_type(
                 line.get("merchant_name"), options, memory, fallback=ai.mode == "openai" and not ai.api_key,
             )):
@@ -2134,7 +2217,7 @@ class ExpenseService:
             )
             if needs_type or needs_description:
                 # Verified items remain useful even if the selected model is unavailable.
-                direct = document_details(line, by_source.get(path, {}), options, needs_description, memory)
+                direct = document_details(line, by_source.get(path, {}), detail_options, needs_description, memory)
                 if not needs_type:
                     direct.pop("suggested_expense_type", None)
                 if direct:
@@ -2147,7 +2230,7 @@ class ExpenseService:
                 pending.append((line, match, path, preview, needs_description))
         if not pending and not updates:
             return
-        if not options:
+        if not options and any(not line.get("manual_kind") for line in lines):
             activity_log.emit("warning", "Add your Oracle expense types in Settings to suggest categories.")
         if pending and ai.mode == "openai" and not ai.api_key:
             activity_log.emit("warning", ai.missing_key_message)
@@ -2161,17 +2244,18 @@ class ExpenseService:
             receipt = by_source.get(path, {"source_file": path}) if path else None
             activity_log.set_progress((i - 1) / len(pending), f"Generating expense details {i}/{len(pending)}")
             lid = str(line["line_id"]).strip()
+            detail_options = [] if line.get("manual_kind") else options
             activity_log.mark_item_processing(lid)
             try:
                 suggestion = suggest_receipt_details(
-                    line, receipt, options, ai, self.app_dir,
+                    line, receipt, detail_options, ai, self.app_dir,
                     provisional=preview is not None,
                     cancel_check=activity_log.is_cancel_requested,
                     on_warning=lambda message: activity_log.emit("warning", message),
                 )
-                if details.get("suggested_expense_type") in options:
+                if not detail_options or details.get("suggested_expense_type") in detail_options:
                     suggestion.pop("suggested_expense_type", None)
-                elif options and "suggested_expense_type" not in suggestion:
+                elif "suggested_expense_type" not in suggestion:
                     activity_log.emit("warning", "The model could not identify an expense type from the available details.")
                 if not needs_description:
                     suggestion.pop("rich_description", None)
@@ -2212,7 +2296,7 @@ class ExpenseService:
     def _classify_without_receipts(self, lines: list[dict], matches: dict, ai: ReceiptAIConfig) -> bool:
         """Categorize unlinked charges without replacing existing receipt decisions."""
         candidates = [
-            line for line in lines if line.get("merchant_name") and line.get("line_id")
+            line for line in lines if not line.get("manual_kind") and line.get("merchant_name") and line.get("line_id")
             and not matches.get(line["line_id"], {}).get("best_receipt")
         ]
         if not candidates or not self.get_portal_expense_types():
@@ -2231,10 +2315,15 @@ class ExpenseService:
         from web.activity_log import activity_log
         from matching.pipeline import match_transactions_to_receipts
 
-        all_lines, _ = load_expense_lines_cache(self.app_dir)
+        all_lines = self._matching_lines()
         lines = all_lines
         if report_id:
             owners = self.get_grouped_line_ids()
+            report_ids = {group.id for group in self.get_expense_report_groups()}
+            owners.update({
+                line["line_id"]: assigned for line in lines
+                if line.get("manual_kind") and (assigned := line["manual_report_id"]) in report_ids
+            })
             owner = "" if report_id == "__uncategorized__" else report_id
             lines = [line for line in lines if owners.get(line["line_id"], "") == owner]
         if line_ids is not None:
@@ -2251,7 +2340,7 @@ class ExpenseService:
         input_warnings: list[str] = []
         if missing_paths:
             input_warnings.append(_missing_receipt_notice(len(missing_paths)))
-        archived_count = _history_receipt_overlap_count(lines, history)
+        archived_count = _history_receipt_overlap_count([line for line in lines if not line.get("manual_kind")], history)
         if archived_count:
             noun = "charge" if archived_count == 1 else "charges"
             input_warnings.append(
@@ -2269,7 +2358,16 @@ class ExpenseService:
             else:
                 activity_log.emit("warning", warning)
         if not analyses:
-            if self._classify_without_receipts(lines, existing_matches, ai or self.get_receipt_ai_config()):
+            classified = self._classify_without_receipts(lines, existing_matches, ai or self.get_receipt_ai_config())
+            if any(line.get("manual_kind") for line in lines):
+                notice = "No available receipts have been scanned. Manual drafts use their saved details."
+                if on_status:
+                    on_status(f"REVIEW REQUIRED: {notice}")
+                else:
+                    activity_log.emit("warning", notice)
+                input_notice["notice"] = " ".join(filter(None, (input_notice.get("notice"), notice)))
+                classified = True
+            if classified:
                 return {"deterministic_updated": 0, "llm_updated": 0, "total": len(lines), **input_notice}
             error = "No available receipts have been scanned."
             activity_log.emit("error", error)
@@ -2348,7 +2446,7 @@ class ExpenseService:
         unmatched: list[dict] = []
         for line in lines:
             lid = str(line.get("line_id", "")).strip()
-            if not lid or lid in protected:
+            if not lid or lid in protected or line.get("manual_kind") == "mileage":
                 continue
             m = matches.get(lid, {})
             conf = _float_safe(m.get("confidence"))
@@ -2357,7 +2455,10 @@ class ExpenseService:
 
         if not unmatched:
             self._save_matches_with_details(lines, analyses, matches, ai)
-            activity_log.emit("success", "All transactions already matched")
+            if any(line.get("manual_kind") == "mileage" for line in lines):
+                activity_log.emit("info", "Mileage drafts checked against printed trip dates and miles.")
+            else:
+                activity_log.emit("success", "All transactions already matched")
             return {
                 "deterministic_updated": det_updated,
                 "llm_updated": 0,
@@ -2538,7 +2639,7 @@ class ExpenseService:
         if not lid_set:
             return {"error": "No line IDs provided"}
 
-        lines, _ = load_expense_lines_cache(self.app_dir)
+        lines = self._matching_lines()
         history = self.history.list()
         inactive = inactive_receipt_filter(self.app_dir, history)
         analyses, missing_paths = self._matching_receipt_inputs(inactive)
@@ -2578,7 +2679,13 @@ class ExpenseService:
             log(f"{total_selected} selected. Kept {kept_summary}. No rows needed rescanning.")
             return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
         if not analyses:
-            if self._classify_without_receipts(selected_lines, matches, ai):
+            classified = self._classify_without_receipts(selected_lines, matches, ai)
+            if any(line.get("manual_kind") for line in target_lines):
+                notice = "No available receipts have been scanned. Existing matches were not changed."
+                log(f"REVIEW REQUIRED: {notice}")
+                input_notice["notice"] = " ".join(filter(None, (input_notice.get("notice"), notice)))
+                classified = True
+            if classified:
                 return {"deterministic_updated": 0, "llm_updated": 0, **input_notice}
             return {"error": "No available receipts have been scanned. Existing matches were not changed.", **input_notice}
         previous = {lid: matches.pop(lid) for lid in lid_set if lid in matches}
@@ -2600,6 +2707,7 @@ class ExpenseService:
             )
         assessment_key = _receipt_assessment_key(analyses)
         deterministic_ids: set[str] = set()
+        mileage_ids = {line["line_id"] for line in target_lines if line.get("manual_kind") == "mileage"}
         for row in det_results:
             tid = str(row.get("transaction_id", "")).strip()
             rid = str(row.get("receipt_id") or "").strip()
@@ -2622,12 +2730,13 @@ class ExpenseService:
         local_rereads: dict[tuple[str, str], dict[str, Any]] = {}
         printed_headers: dict[str, str] = {}
         det_updated = len(deterministic_ids)
-        progress(det_updated)
+        rules_checked = det_updated + len(mileage_ids)
+        progress(rules_checked)
         if ai.mode == "local" or ai.api_key:
             still_unmatched = [
                 l for l in target_lines
-                if str(l.get("line_id", "")).strip() not in matches
-                or not str(matches.get(str(l.get("line_id", "")).strip(), {}).get("best_receipt") or "").strip()
+                if l["line_id"] not in mileage_ids
+                and not str(matches.get(str(l.get("line_id", "")).strip(), {}).get("best_receipt") or "").strip()
             ]
             consecutive_connection_errors = 0
             for line in still_unmatched:
@@ -2681,13 +2790,13 @@ class ExpenseService:
                         ) from exc
                 finally:
                     activity_log.mark_item_done(lid)
-                    progress(det_updated + len(reviewed_ids))
+                    progress(rules_checked + len(reviewed_ids))
         else:
             activity_log.emit("warning", f"Skipping AI matching. {ai.missing_key_message}")
 
         cancelled = activity_log.is_cancel_requested()
         if ai.mode == "local" and cancelled:
-            for lid in lid_set - deterministic_ids - reviewed_ids:
+            for lid in lid_set - deterministic_ids - reviewed_ids - mileage_ids:
                 if lid in previous:
                     matches[lid] = previous[lid]
                 else:
@@ -2696,7 +2805,7 @@ class ExpenseService:
             rank_suggestions(target_lines, available_analyses, matches, approved, aliases)
         self._save_matches_with_details(selected_lines, analyses, matches, ai)
         paired = self._pending_pair_count(target_lines, analyses) if not cancelled else 0
-        checked = det_updated + len(reviewed_ids)
+        checked = rules_checked + len(reviewed_ids)
         if not cancelled and ai.mode == "openai" and not ai.api_key:
             checked = total_to_check
         progress(checked)
@@ -2716,6 +2825,8 @@ class ExpenseService:
             )
         if failed:
             report += f" {failed} could not be checked."
+        if mileage_ids:
+            report += f" Checked {len(mileage_ids)} mileage draft(s) against printed trip dates and miles."
         if on_status:
             log(f"REVIEW REQUIRED: {report}" if failed else report)
         else:
@@ -3454,7 +3565,6 @@ class ExpenseService:
         """
         from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
         from browser.manual_entry import ManualSubmissionLine
-        from web.manual_expenses import ManualExpenseStore
 
         raw = self._load_settings_raw()
         portal_url = (raw.get("legacy_url") or "").strip()
@@ -3482,7 +3592,7 @@ class ExpenseService:
             str(l.get("line_id", "")).strip(): l
             for l in lines_cache if isinstance(l, dict)
         }
-        matches, approved = self._active_receipt_links()
+        matches, approved = self._active_receipt_links(include_manual=False)
         options = _clean_expense_type_options(raw.get("portal_expense_types"))
         memory = load_vendor_expense_types_flat(self.app_dir)
 
@@ -3540,7 +3650,7 @@ class ExpenseService:
         manual_warnings: list[str] = []
         if include_cash or include_mileage:
             try:
-                entries = ManualExpenseStore(self.app_dir).list()
+                entries = self.manual_expenses.list()
             except (ValueError, OSError) as exc:
                 warning = f"Optional cash/mileage drafts could not be loaded and were omitted: {exc}"
                 manual_warnings.append(warning)

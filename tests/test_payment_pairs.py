@@ -118,6 +118,21 @@ class PaymentPairs(unittest.TestCase):
         self.assertEqual(len({a["receipt_payment"] for a in load_approved_matches(self.root).values()}), 2)
         self.ocr.assert_called_once()
 
+    def test_same_amount_cash_draft_does_not_claim_a_verified_card_payment(self):
+        cash = self.svc.manual_expenses.save(
+            kind="cash", transaction_date="2024-09-09", merchant=LINE["merchant_name"], expense_type="Hotel",
+            amount="120.50", currency="CAD", exchange_rate="0.75", description="Cash lodging", report_id=self.report,
+        )
+        self.rescan("a", "z", cash.matching_id)
+        rows = {row.line_id: row for row in self.svc.get_transactions(include_manual=True)}
+        self.assertEqual([rows[lid].matched_receipt for lid in ("a", "z")], [self.path] * 2)
+        self.assertFalse(rows[cash.matching_id].matched_receipt)
+        self.assertNotIn(self.path, rows[cash.matching_id].review_receipts)
+        with self.assertRaisesRegex(ValueError, "separate card payments"):
+            self.svc.set_manual_match(cash.matching_id, self.path, allow_shared=True)
+        self.assertEqual(self.svc.approve_matches(["a", "z"]), 2)
+        self.assertEqual(len({approval["receipt_payment"] for approval in load_approved_matches(self.root).values()}), 2)
+
     def test_one_line_alone_or_rows_in_separate_reports_cannot_claim_a_pair(self):
         self.rescan("a")
         self.assertFalse(any(t.matched_receipt for t in self.svc.get_transactions()))
