@@ -63,6 +63,7 @@ class SubmissionPayload:
     lines: list[SubmissionLine] = field(default_factory=list)
     manual_lines: list[ManualSubmissionLine] = field(default_factory=list)
     confirm_partial: Callable[[CardSelectionReview], bool] | None = None
+    require_existing_report: bool = False
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -2413,17 +2414,27 @@ class ReportSubmitter(TransactionScraper):
                     if not page or page.is_closed():
                         raise RuntimeError("The Oracle browser page is no longer open.")
                     if self._detect_wizard_step():
+                        if payload.require_existing_report and not summary["is_update"]:
+                            raise RuntimeError(f"Return to Oracle Expenses Home to reopen '{purpose}'.")
                         return
                     self.set_status("Expanding iExpenses in Navigator…")
                     self._oracle_expand_nic_iexpenses_menu()
                     self._wait_for_oracle_page_stable(settle_ms=600)
 
                     self.set_status(f"Checking for existing report '{purpose}'…")
-                    summary["is_update"] = self._find_and_click_existing_report(purpose)
-                    if summary["is_update"]:
+                    if self._find_and_click_existing_report(purpose):
                         self.set_status(f"Found existing report '{purpose}' — opening for update.")
-                        page.wait_for_timeout(2000)
-                    elif not self.click_text_in_any_frame("Create Expense Report"):
+                        self._wait_for_oracle_page_stable(settle_ms=600)
+                        if not payload.require_existing_report or self._detect_wizard_step():
+                            summary["is_update"] = True
+                            return
+                    if payload.require_existing_report:
+                        raise RuntimeError(
+                            f"Oracle could not reopen the saved report '{purpose}' for editing. "
+                            "Check Update Expense Reports in Chromium. If the report was already submitted, "
+                            "refresh Transactions before preparing a new report."
+                        )
+                    if not self.click_text_in_any_frame("Create Expense Report"):
                         raise RuntimeError("Could not open 'Create Expense Report'.")
 
                 self._oracle_checkpoint("Open expense report", open_report)

@@ -162,6 +162,42 @@ class ManualEntryBrowserTests(unittest.TestCase):
             status=self.status.append,
         )
 
+    def test_required_oracle_draft_opens_for_editing_without_creating_a_report(self):
+        for purpose, update, editable in (
+            ("Saved card report", "", True),
+            ("Saved card report", "disabled", False),
+            ("Unrelated report", "", False),
+        ):
+            with self.subTest(purpose=purpose, update=update):
+                self.page.set_content(f"""
+                    <button onclick="window.created = true">Create Expense Report</button>
+                    <h2>Update Expense Reports</h2>
+                    <table>
+                        <tr><th>Purpose</th><th>Update</th></tr>
+                        <tr><td>{purpose}</td>
+                            <td><button {update} onclick="document.body.innerText = 'Step 2 of 6'">Update</button></td>
+                        </tr>
+                    </table>
+                """)
+                submitter = ReportSubmitter()
+                submitter.browser_page = self.page
+                submitter._open_oracle_browser = Mock()
+                submitter.wait_for_oracle_login = Mock()
+                submitter._wait_for_oracle_page_stable = Mock()
+                submitter._detach_playwright = Mock()
+                submitter._execute_wizard_steps = Mock()
+                payload = SubmissionPayload("Saved card report", "Manager", require_existing_report=True)
+
+                if editable:
+                    result = submitter.submit("https://oracle.example.test", payload)
+                    self.assertTrue(result["is_update"])
+                    self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (2, "Saved card report"))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "could not reopen.*Saved card report"):
+                        submitter.submit("https://oracle.example.test", payload)
+                    submitter._execute_wizard_steps.assert_not_called()
+                self.assertFalse(self.page.evaluate("!!window.created"))
+
     def test_cash_mileage_saved_exactly_and_oracle_rate_is_authoritative(self):
         result = self.engine.enter([CASH, MILEAGE])
         self.assertEqual(result["entered"], [CASH.id, MILEAGE.id])
@@ -572,9 +608,10 @@ class SubmissionServiceTests(unittest.TestCase):
         self.assertIsNone(self.service.get_pending_submission("__uncategorized__"))
 
         lines, _ = load_expense_lines_cache(self.root)
-        save_expense_lines_cache(self.root, [
+        changed_lines = [
             *lines, {"line_id": "new", "merchant_name": "Inn", "expense_type_override": "Hotel"},
-        ])
+        ]
+        save_expense_lines_cache(self.root, changed_lines)
         self.service.mark_receipt_missing("new")
         self.submitter.submit.reset_mock(side_effect=True)
         with self.assertRaisesRegex(RuntimeError, "Discard & Start Fresh"):
@@ -586,8 +623,44 @@ class SubmissionServiceTests(unittest.TestCase):
         self.service.run_submission("")
         self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
         self.assertEqual(self.submitter.submit.call_args.kwargs["resume_cdp_url"], self.submitter._cdp_http_url)
+
+        save_expense_lines_cache(self.root, changed_lines)
         self.service.run_submission("")
-        self.assertNotEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
+        new_draft = self.submitter.submit.call_args.args[1]
+        self.assertNotEqual(new_draft.report_name, draft_name)
+        self.assertFalse(new_draft.require_existing_report)
+
+    def test_reopening_a_prepared_selection_uses_the_saved_purpose_and_cards(self):
+        lines, _ = load_expense_lines_cache(self.root)
+        save_expense_lines_cache(self.root, [
+            *lines, {"line_id": "unavailable", "merchant_name": "Inn", "expense_type_override": "Hotel"},
+        ])
+        self.service.mark_receipt_missing("unavailable")
+
+        def prepare(_url, payload, **_kwargs):
+            payload.lines = [line for line in payload.lines if line.line_id != "unavailable"]
+            return {"submitted": False}
+
+        self.submitter.submit.side_effect = prepare
+        self.service.run_submission("")
+        draft_name = self.submitter.submit.call_args.args[1].report_name
+        restarted = ExpenseService(self.root)
+
+        self.submitter.submit.side_effect = RuntimeError("Could not reopen draft")
+        with self.assertRaisesRegex(RuntimeError, "Could not reopen draft"):
+            restarted.run_submission("")
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertEqual(payload.report_name, draft_name)
+        self.assertTrue(payload.require_existing_report)
+        self.assertEqual([line.line_id for line in payload.lines], ["p0:r1"])
+        self.assertIsNone(self.submitter.submit.call_args.kwargs["resume_cdp_url"])
+        self.assertIsNone(restarted.get_pending_submission(""))
+
+        self.submitter.submit.side_effect = None
+        self.submitter.submit.return_value = {"submitted": False}
+        result = restarted.run_submission("")
+        self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
+        self.assertEqual(result["excluded_card_line_ids"], ["unavailable"])
 
     def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"

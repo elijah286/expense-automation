@@ -3652,16 +3652,14 @@ class ExpenseService:
         p = self._submission_state_path()
         p.unlink(missing_ok=True)
 
+    def _submission_state_for_report(self, report_id: str) -> dict[str, Any] | None:
+        state = self._load_submission_state()
+        return state if state and state.get("report_id") == report_id else None
+
     def get_pending_submission(self, report_id: str) -> dict[str, Any] | None:
         """Return the incomplete submission state for *report_id*, or None."""
-        state = self._load_submission_state()
-        if (
-            state
-            and state.get("report_id") == report_id
-            and not state.get("completed")
-        ):
-            return state
-        return None
+        state = self._submission_state_for_report(report_id)
+        return state if state and not state.get("completed") else None
 
     def discard_pending_submission(self, report_id: str) -> None:
         """Clear the pending submission state for *report_id*."""
@@ -3706,7 +3704,8 @@ class ExpenseService:
         window open, this method will attempt to reconnect and resume the
         wizard from where it stopped.  If reconnection fails or the wizard
         state cannot be determined, the browser is closed and the flow
-        restarts from scratch.
+        starts from Oracle's report list. A completed unnamed selection is
+        reopened there by its saved purpose instead of reconnecting at Review.
         """
         from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
         from browser.manual_entry import ManualSubmissionLine
@@ -3806,37 +3805,46 @@ class ExpenseService:
                     if (include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage")
                 ]
 
-        pending = self.get_pending_submission(report_id)
+        previous = self._submission_state_for_report(report_id)
+        pending = previous if previous and not previous.get("completed") else None
         resume_cdp_url = pending.get("cdp_url") if pending else None
         named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
         state: dict[str, Any] = {"report_id": report_id}
+        require_existing_report = False
+        selection_record = pending or {}
         if not named_report:
             line_selection = {
                 "card_line_ids": [line.line_id for line in submission_lines],
                 "manual_line_ids": sorted(line.id for line in manual_lines),
             }
-            if pending:
-                previous_name = pending.get("report_name")
-                if not isinstance(previous_name, str) or not previous_name or pending.get("line_selection") != line_selection:
+            if previous and (pending or previous.get("line_selection") == line_selection):
+                previous_name = previous.get("report_name")
+                if not isinstance(previous_name, str) or not previous_name.strip() or previous.get("line_selection") != line_selection:
+                    next_step = (
+                        "Use Discard & Start Fresh to prepare a new Oracle draft." if pending else
+                        "Check Update Expense Reports in Oracle before preparing another draft."
+                    )
                     raise RuntimeError(
-                        "The previous Oracle draft or its selected items could not be verified. "
-                        "Use Discard & Start Fresh to prepare a new Oracle draft."
+                        "The previous Oracle draft or its selected items could not be verified. " + next_step
                     )
                 report_name = previous_name
+                if pending is None:
+                    require_existing_report = True
+                    selection_record = previous.get("result", {})
             else:
                 # Oracle reopens drafts by purpose; don't reuse an unrelated draft.
                 report_name = f"Expense Report {date.today().isoformat()}-{_uuid.uuid4().hex[:12]}"
             state.update(report_name=report_name, line_selection=line_selection)
 
-        # On reconnect Oracle may already be past Step 2. Keep the original
-        # selection for the resume guard, and the confirmed subset for edits.
-        excluded = set(pending.get("excluded_card_line_ids", [])) if pending else set()
+        # Reuse the confirmed card subset when resuming or editing a prepared draft.
+        excluded = set(selection_record.get("excluded_card_line_ids", []))
         draft_lines = [line for line in submission_lines if line.line_id not in excluded]
         if not draft_lines or not excluded.issubset(line_ids):
             raise RuntimeError("Could not verify the previous card selection. Use Discard & Start Fresh.")
         payload = SubmissionPayload(
             report_name=report_name, approver=approver, lines=draft_lines, manual_lines=manual_lines,
             confirm_partial=None if named_report else confirm_partial,
+            require_existing_report=require_existing_report,
         )
 
         def excluded_ids() -> list[str]:
@@ -3847,7 +3855,7 @@ class ExpenseService:
             on_status=on_status, nav_menu_label=raw.get("nav_menu_label", ""),
             on_recovery=on_recovery, get_approver=self._get_oracle_approver,
         )
-        if pending is None and self.shares_anonymous_usage():
+        if pending is None and not require_existing_report and self.shares_anonymous_usage():
             report_submission_start(
                 self.app_dir, report_id if named_report else report_name,
                 estimated_minutes=_estimate_impact_minutes(len(assisted_receipts), int(bool(assisted_receipts))),
@@ -3889,7 +3897,8 @@ class ExpenseService:
             raise
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
-            if cdp_url:
+            # Keep the known draft identity if a later attempt could not reopen it.
+            if cdp_url and not require_existing_report:
                 self._save_submission_state({
                     **state,
                     "cdp_url": cdp_url,
