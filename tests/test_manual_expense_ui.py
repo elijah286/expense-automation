@@ -41,8 +41,10 @@ submission_released = Event()
 def release_submission():
     submission_released.set()
 
-def fake_submission(rid, *, on_status, include_cash, include_mileage, **kwargs):
+def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_report_number, **kwargs):
     on_status(f"Submission options: cash={include_cash}, mileage={include_mileage}")
+    if oracle_report_number:
+        on_status(f"Selected Oracle report: {oracle_report_number}")
     if not submission_released.wait(10):
         raise TimeoutError("Test did not release the report submission")
     return {"manual_expenses": {"entered": [], "warnings": []}}
@@ -179,10 +181,13 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         expect(dialog.get_by_role("checkbox", name="Include cash expenses", exact=True)).not_to_be_checked()
                         expect(dialog.get_by_role("checkbox", name="Include mileage expenses", exact=True)).not_to_be_checked()
                         dialog.get_by_role("button", name="Cancel", exact=True).click()
+                        page.get_by_text("Reopen a specific Oracle draft", exact=True).click()
+                        page.get_by_role("textbox", name="Oracle report number").fill("IE101")
                         page.get_by_role("button", name="Submit Report", exact=True).click()
                         dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
                         expect(credit_only).to_have_count(2)
+                        expect(terminal).to_contain_text("Selected Oracle report: IE101")
 
                         for cash, mileage in ((True, False), (False, True), (True, True)):
                             page.goto(named_submit_url)

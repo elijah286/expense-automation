@@ -162,6 +162,16 @@ class ManualEntryBrowserTests(unittest.TestCase):
             status=self.status.append,
         )
 
+    def report_submitter(self):
+        submitter = ReportSubmitter()
+        submitter.browser_page = self.page
+        submitter._open_oracle_browser = Mock()
+        submitter.wait_for_oracle_login = Mock()
+        submitter._wait_for_oracle_page_stable = Mock()
+        submitter._detach_playwright = Mock()
+        submitter._execute_wizard_steps = Mock()
+        return submitter
+
     def test_required_oracle_draft_opens_for_editing_without_creating_a_report(self):
         for purpose, update, editable in (
             ("Saved card report", "", True),
@@ -179,13 +189,7 @@ class ManualEntryBrowserTests(unittest.TestCase):
                         </tr>
                     </table>
                 """)
-                submitter = ReportSubmitter()
-                submitter.browser_page = self.page
-                submitter._open_oracle_browser = Mock()
-                submitter.wait_for_oracle_login = Mock()
-                submitter._wait_for_oracle_page_stable = Mock()
-                submitter._detach_playwright = Mock()
-                submitter._execute_wizard_steps = Mock()
+                submitter = self.report_submitter()
                 payload = SubmissionPayload("Saved card report", "Manager", require_existing_report=True)
 
                 if editable:
@@ -197,6 +201,137 @@ class ManualEntryBrowserTests(unittest.TestCase):
                         submitter.submit("https://oracle.example.test", payload)
                     submitter._execute_wizard_steps.assert_not_called()
                 self.assertFalse(self.page.evaluate("!!window.created"))
+
+    def test_report_number_disambiguates_two_clipped_purposes_and_opens_the_withdrawn_draft(self):
+        self.page.set_content("""
+            <button onclick="window.created = true">Create Expense Report</button>
+            <h2>Update Expense Reports</h2>
+            <table>
+                <tr>
+                    <th colheadertxt="Report Number">Report Number <img alt="Sort"></th>
+                    <th>Status</th><th>Purpose</th><th>Update</th>
+                </tr>
+                <tr><td><a href="#wrong">IE100</a></td><td>Saved</td><td>Expense Report 2026-...</td>
+                    <td><button onclick="window.wrong = true">Update</button></td></tr>
+                <tr><td><a href="#withdrawn">IE101</a></td><td>Withdrawn</td><td>Expense Report 2026-...</td>
+                    <td><a href="#" onclick="document.body.innerText = 'Step 1 of 6'; return false">
+                        <img alt="Go to Enter Expense Report: General Information page"></a></td></tr>
+            </table>
+        """)
+        submitter = self.report_submitter()
+        payload = SubmissionPayload("Expense Report 2026-12-10-original", "Manager", require_existing_report=True)
+        with self.assertRaisesRegex(RuntimeError, "report number"):
+            submitter.submit("https://oracle.example.test", payload)
+        self.assertFalse(self.page.evaluate("!!window.created || !!window.wrong"))
+
+        result = submitter.submit("https://oracle.example.test", replace(payload, oracle_report_number="IE101"))
+        self.assertTrue(result["is_update"])
+        self.assertEqual(result["oracle_report_number"], "IE101")
+        self.assertEqual(submitter._execute_wizard_steps.call_args.args[0], 1)
+        self.assertFalse(self.page.evaluate("!!window.created || !!window.wrong"))
+
+    def test_verified_submitted_report_allows_a_new_draft_but_not_unknown_status(self):
+        for portal_status, can_create in (("Pending Manager Approval", True), ("Withdrawn", False)):
+            with self.subTest(status=portal_status):
+                self.page.set_content(f"""
+                    <button onclick="window.created = true; document.body.innerText = 'Step 1 of 6'">
+                        Create Expense Report
+                    </button>
+                    <div>
+                        <button onclick="document.querySelector('#purpose').textContent = 'EA-Previous'; this.remove()">
+                            Next 5
+                        </button>
+                        <table>
+                            <tr><th>Report Number</th><th>Report Status</th><th>Purpose</th></tr>
+                            <tr><td>IE100</td><td>{portal_status}</td><td id="purpose">Another report</td></tr>
+                        </table>
+                    </div>
+                    <table><tr><th>Purpose</th><th>Update</th></tr></table>
+                """)
+                submitter = self.report_submitter()
+                payload = SubmissionPayload(
+                    "EA-Previous", "Manager", require_existing_report=True, new_report_name="EA-New",
+                )
+                if can_create:
+                    result = submitter.submit("https://oracle.example.test", payload)
+                    self.assertFalse(result["is_update"])
+                    self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (1, "EA-New"))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "could not reopen"):
+                        submitter.submit("https://oracle.example.test", payload)
+                    submitter._execute_wizard_steps.assert_not_called()
+                self.assertEqual(self.page.evaluate("!!window.created"), can_create)
+                self.page.evaluate("window.created = false")
+
+    def test_matching_a_purpose_across_pages_never_chooses_between_duplicates(self):
+        for second_purpose in ("Other trip", "Travel"):
+            with self.subTest(second_purpose=second_purpose):
+                self.page.set_content(f"""
+                    <div id="reports"></div>
+                    <script>
+                      window.opened = false;
+                      function show(second) {{
+                        reports.innerHTML = `
+                          <button onclick="show(${{!second}})">${{second ? 'Previous' : 'Next'}} 5</button>
+                          <table><tr><th>Report Number</th><th>Purpose</th><th>Update</th></tr>
+                          <tr><td>${{second ? 'IE102' : 'IE101'}}</td>
+                            <td>${{second ? `{second_purpose}` : 'Travel'}}</td>
+                            <td><button onclick="window.opened = true; document.body.innerText = 'Step 1 of 6'">
+                              Update</button></td></tr>
+                          </table>`;
+                      }}
+                      show(false);
+                    </script>
+                """)
+                submitter = self.report_submitter()
+                payload = SubmissionPayload("Travel", "Manager")
+                if second_purpose == "Travel":
+                    with self.assertRaisesRegex(RuntimeError, "exact Oracle report number"):
+                        submitter.submit("https://oracle.example.test", payload)
+                    self.assertFalse(self.page.evaluate("window.opened"))
+                else:
+                    self.assertTrue(submitter.submit("https://oracle.example.test", payload)["is_update"])
+                    self.assertTrue(self.page.evaluate("window.opened"))
+
+    def test_final_step_clicks_only_save_and_reports_missing_save(self):
+        for save_label in ("Save", "Save and Submit"):
+            with self.subTest(label=save_label):
+                self.page.set_content(f"""
+                    <div>Step 6 of 6</div>
+                    <button onclick="window.actions.push('submit')">Submit</button>
+                    <button onclick="window.actions.push('save')">{save_label}</button>
+                    <script>window.actions = [];</script>
+                """)
+                submitter = self.report_submitter()
+                submitter._attach_receipts_step6 = Mock(side_effect=lambda _: self.page.evaluate(
+                    "() => { window.actions.push('attach'); return 1; }"
+                ))
+                execute = ReportSubmitter._execute_wizard_steps
+                payload = SubmissionPayload("Travel", "Manager")
+                summary = {"submitted": False}
+                if save_label == "Save":
+                    execute(submitter, 6, "Travel", payload, summary)
+                    self.assertTrue(summary["saved"])
+                    self.assertFalse(summary["submitted"])
+                    self.assertEqual(self.page.evaluate("window.actions"), ["attach", "save"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Save"):
+                        execute(submitter, 6, "Travel", payload, summary)
+                    self.assertFalse(summary.get("saved"))
+                    self.assertEqual(self.page.evaluate("window.actions"), ["attach"])
+
+    def test_failed_save_does_not_claim_the_report_was_saved(self):
+        self.page.set_content("""
+            <div>Step 6 of 6</div>
+            <button onclick="document.querySelector('#error').hidden = false">Save</button>
+            <div id="error" hidden><h1>Error</h1><div role="alert">Save was rejected.</div></div>
+        """)
+        submitter = self.report_submitter()
+        submitter._attach_receipts_step6 = Mock(return_value=0)
+        summary = {}
+        with self.assertRaisesRegex(RuntimeError, "Save was rejected"):
+            ReportSubmitter._execute_wizard_steps(submitter, 6, "Travel", SubmissionPayload("Travel", "Manager"), summary)
+        self.assertFalse(summary.get("saved"))
 
     def test_cash_mileage_saved_exactly_and_oracle_rate_is_authoritative(self):
         result = self.engine.enter([CASH, MILEAGE])
@@ -626,6 +761,14 @@ class SubmissionServiceTests(unittest.TestCase):
 
         save_expense_lines_cache(self.root, changed_lines)
         self.service.run_submission("")
+        update = self.submitter.submit.call_args.args[1]
+        self.assertEqual(update.report_name, draft_name)
+        self.assertTrue(update.require_existing_report)
+        self.assertCountEqual([line.line_id for line in update.lines], ["new", "p0:r1"])
+        self.assertIsNone(self.submitter.submit.call_args.kwargs["resume_cdp_url"])
+
+        save_expense_lines_cache(self.root, changed_lines[1:])
+        self.service.run_submission("")
         new_draft = self.submitter.submit.call_args.args[1]
         self.assertNotEqual(new_draft.report_name, draft_name)
         self.assertFalse(new_draft.require_existing_report)
@@ -652,7 +795,7 @@ class SubmissionServiceTests(unittest.TestCase):
         payload = self.submitter.submit.call_args.args[1]
         self.assertEqual(payload.report_name, draft_name)
         self.assertTrue(payload.require_existing_report)
-        self.assertEqual([line.line_id for line in payload.lines], ["p0:r1"])
+        self.assertEqual([line.line_id for line in payload.lines], ["p0:r1", "unavailable"])
         self.assertIsNone(self.submitter.submit.call_args.kwargs["resume_cdp_url"])
         self.assertIsNone(restarted.get_pending_submission(""))
 
@@ -660,7 +803,20 @@ class SubmissionServiceTests(unittest.TestCase):
         self.submitter.submit.return_value = {"submitted": False}
         result = restarted.run_submission("")
         self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
-        self.assertEqual(result["excluded_card_line_ids"], ["unavailable"])
+        self.assertNotIn("excluded_card_line_ids", result)
+
+    def test_explicit_report_number_overrides_latest_draft_and_is_reused(self):
+        self.service.run_submission("")
+        self.submitter.submit.side_effect = None
+        self.submitter.submit.return_value = {"submitted": False, "oracle_report_number": "IE101"}
+        self.service.run_submission("", oracle_report_number=" ie101 ")
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertEqual(payload.oracle_report_number, "IE101")
+        self.assertTrue(payload.require_existing_report)
+        self.assertIsNone(self.submitter.submit.call_args.kwargs["resume_cdp_url"])
+
+        self.service.run_submission("")
+        self.assertEqual(self.submitter.submit.call_args.args[1].oracle_report_number, "IE101")
 
     def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"
@@ -740,6 +896,7 @@ class WizardIsolationTests(unittest.TestCase):
         submitter._wait_for_step6_attachments = Mock()
         submitter._attach_receipts_step6 = Mock(return_value=1)
         submitter._oracle_validation_errors = Mock(return_value=[])
+        submitter.click_save_button_wizard_in_any_frame = Mock(return_value=True)
         return submitter
 
     def test_html_receipt_is_staged_as_a_pdf_for_oracle(self):
@@ -799,7 +956,7 @@ class WizardIsolationTests(unittest.TestCase):
     def test_clicking_next_without_advancing_triggers_optional_cleanup(self):
         submitter = self.submitter()
         submitter._detect_wizard_step.side_effect = [4, 4, 5]
-        submitter._oracle_validation_errors.return_value = ["Please enter an Exchange Rate."]
+        submitter._oracle_validation_errors.side_effect = [["Please enter an Exchange Rate."], [], []]
         entry = Mock()
         entry.created = [CASH]
         entry.enter.return_value = {"entered": [CASH.id], "warnings": [], "oracle_amounts": {CASH.id: "12.50"}}
@@ -856,7 +1013,7 @@ class WizardIsolationTests(unittest.TestCase):
 
     def test_review_policy_errors_are_surfaced_in_result(self):
         submitter = self.submitter()
-        submitter._oracle_validation_errors.return_value = ["Employer policy rejected this report."]
+        submitter._oracle_validation_errors.side_effect = [["Employer policy rejected this report."], []]
         summary = {}
         submitter._execute_wizard_steps(
             6, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), summary,

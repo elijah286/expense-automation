@@ -68,7 +68,7 @@ class OracleCardSelectionTests(unittest.TestCase):
         for method in ("_wizard_any_frame_on_step", "wait_for_wizard_next_enabled_and_click",
                        "_wait_for_step3_business_expenses", "_step3_mark_receipt_missing_lines",
                        "_step3_advance_with_error_recovery", "_wait_for_step6_attachments",
-                       "_attach_receipts_step6"):
+                       "_attach_receipts_step6", "click_save_button_wizard_in_any_frame"):
             setattr(s, method, Mock(return_value=True))
         s._apply_expense_types_step3 = Mock(return_value=({}, {}))
         result = {}
@@ -85,6 +85,14 @@ class OracleCardSelectionTests(unittest.TestCase):
         self.assertEqual(len(lines), 48)
         s._apply_expense_types_step3.assert_called_once_with(lines[:45])
         s._attach_receipts_step6.assert_called_once_with(lines[:45])
+
+    def test_updating_selects_new_charges_without_clearing_saved_rows(self):
+        self.table(["1 USD", "2 USD", "3 USD", "4 USD"], checked=[0, 2])
+        payload = SubmissionPayload("Withdrawn report", "Manager", [charge(1), charge(2)])
+        result = {"is_update": True}
+        self.submitter._select_step2(payload, result)
+        self.assertEqual(self.page.evaluate("selected"), [True, True, True, False])
+        self.assertEqual(self.page.evaluate("changes"), [1])
 
     def test_unavailable_charges_do_not_require_a_callback_for_named_reports(self):
         self.table(["1 USD", "3 USD"])

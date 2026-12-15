@@ -1,4 +1,5 @@
-# v1.17.10
+# v1.17.11
 
-- Reopen the saved Oracle draft when preparing the same All or Uncategorized selection again, preserving its card selection.
-- Stop without creating a duplicate if Oracle no longer allows edits to the saved report.
+- Add charges to an existing editable Oracle draft, or reopen a specific withdrawn report by its Oracle report number.
+- Start a new draft with available charges only when Oracle confirms the previous report was already submitted.
+- Save the draft on the final review step without clicking Submit.

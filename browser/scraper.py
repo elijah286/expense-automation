@@ -1219,6 +1219,7 @@ class TransactionScraper:
         *,
         wizard_step: int | None = None,
         wizard_total: int = 6,
+        allow_unscoped: bool = True,
     ) -> bool:
         if not self.browser_page:
             return False
@@ -1272,7 +1273,7 @@ class TransactionScraper:
                     return True
             except Exception:
                 continue
-        if body_must_contain or wizard_step is not None:
+        if allow_unscoped and (body_must_contain or wizard_step is not None):
             return self.click_save_button_wizard_in_any_frame(
                 timeout_ms=timeout_ms, body_must_contain=None, wizard_step=None
             )

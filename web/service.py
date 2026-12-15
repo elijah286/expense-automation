@@ -3642,11 +3642,7 @@ class ExpenseService:
             return None
 
     def _save_submission_state(self, state: dict[str, Any]) -> None:
-        p = self._submission_state_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(
-            json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        atomic_write_json(self._submission_state_path(), state)
 
     def _clear_submission_state(self) -> None:
         p = self._submission_state_path()
@@ -3697,6 +3693,7 @@ class ExpenseService:
         confirm_partial: Callable[[CardSelectionReview], bool] | None = None,
         include_cash: bool = False,
         include_mileage: bool = False,
+        oracle_report_number: str = "",
     ) -> dict[str, Any]:
         """Prepare the selected transactions in Oracle for the user to submit.
 
@@ -3704,8 +3701,8 @@ class ExpenseService:
         window open, this method will attempt to reconnect and resume the
         wizard from where it stopped.  If reconnection fails or the wizard
         state cannot be determined, the browser is closed and the flow
-        starts from Oracle's report list. A completed unnamed selection is
-        reopened there by its saved purpose instead of reconnecting at Review.
+        starts from Oracle's report list. An earlier draft is matched by Oracle
+        report number when known, or by its exact purpose.
         """
         from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
         from browser.manual_entry import ManualSubmissionLine
@@ -3720,6 +3717,9 @@ class ExpenseService:
             raise RuntimeError(
                 "Oracle approver not configured. Set the approver display name in Settings."
             )
+        oracle_report_number = oracle_report_number.strip().upper()
+        if oracle_report_number and not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,39}", oracle_report_number):
+            raise RuntimeError("Enter the exact Oracle report number using only letters, numbers, and hyphens.")
 
         lines_cache, _ = load_expense_lines_cache(self.app_dir)
         scope = self._submission_scope(report_id, lines_cache)
@@ -3808,36 +3808,51 @@ class ExpenseService:
         previous = self._submission_state_for_report(report_id)
         pending = previous if previous and not previous.get("completed") else None
         resume_cdp_url = pending.get("cdp_url") if pending else None
+        previous_number = previous.get("oracle_report_number", "") if previous else ""
+        if pending and oracle_report_number and oracle_report_number != previous_number:
+            raise RuntimeError("Use Discard & Start Fresh before opening a different Oracle report.")
+
         named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
         state: dict[str, Any] = {"report_id": report_id}
-        require_existing_report = False
-        selection_record = pending or {}
+        new_report_name = report_name if named_report else f"Expense-{_uuid.uuid4().hex[:12]}"
+        target_number = oracle_report_number or (previous_number if named_report else "")
+        previous_result = previous.get("result", {}) if previous else {}
+        known_named_draft = (
+            named_report and previous is not None and previous.get("report_name") == report_name
+            and previous_result.get("saved") is True
+        )
+        require_existing_report = bool(target_number) or known_named_draft
         if not named_report:
             line_selection = {
                 "card_line_ids": [line.line_id for line in submission_lines],
                 "manual_line_ids": sorted(line.id for line in manual_lines),
             }
-            if previous and (pending or previous.get("line_selection") == line_selection):
+            previous_selection = previous.get("line_selection", {}) if previous else {}
+            saved_ids = set(previous_selection.get("card_line_ids", [])) - set(
+                previous_result.get("excluded_card_line_ids", [])
+            )
+            same_target = not oracle_report_number or oracle_report_number == previous_number
+            includes_saved_draft = bool(saved_ids) and saved_ids.issubset(line_selection["card_line_ids"])
+            if previous and same_target and (pending or includes_saved_draft):
                 previous_name = previous.get("report_name")
-                if not isinstance(previous_name, str) or not previous_name.strip() or previous.get("line_selection") != line_selection:
-                    next_step = (
-                        "Use Discard & Start Fresh to prepare a new Oracle draft." if pending else
-                        "Check Update Expense Reports in Oracle before preparing another draft."
-                    )
+                if not isinstance(previous_name, str) or not previous_name.strip() or (
+                    pending and previous_selection != line_selection
+                ):
                     raise RuntimeError(
-                        "The previous Oracle draft or its selected items could not be verified. " + next_step
+                        "The previous Oracle draft or its selected items could not be verified. "
+                        "Check Update Expense Reports in Oracle before preparing another draft."
+                        + (" Use Discard & Start Fresh to change the selection." if pending else "")
                     )
                 report_name = previous_name
-                if pending is None:
-                    require_existing_report = True
-                    selection_record = previous.get("result", {})
+                target_number = oracle_report_number or previous_number
+                require_existing_report = bool(target_number) or pending is None
             else:
-                # Oracle reopens drafts by purpose; don't reuse an unrelated draft.
-                report_name = f"Expense Report {date.today().isoformat()}-{_uuid.uuid4().hex[:12]}"
-            state.update(report_name=report_name, line_selection=line_selection)
+                report_name = new_report_name
+            state["line_selection"] = line_selection
 
-        # Reuse the confirmed card subset when resuming or editing a prepared draft.
-        excluded = set(selection_record.get("excluded_card_line_ids", []))
+        # A failed run can reconnect after Step 2. Reopening a saved draft
+        # starts earlier and rechecks availability for the whole selection.
+        excluded = set(pending.get("excluded_card_line_ids", [])) if pending else set()
         draft_lines = [line for line in submission_lines if line.line_id not in excluded]
         if not draft_lines or not excluded.issubset(line_ids):
             raise RuntimeError("Could not verify the previous card selection. Use Discard & Start Fresh.")
@@ -3845,7 +3860,15 @@ class ExpenseService:
             report_name=report_name, approver=approver, lines=draft_lines, manual_lines=manual_lines,
             confirm_partial=None if named_report else confirm_partial,
             require_existing_report=require_existing_report,
+            oracle_report_number=target_number,
+            new_report_name=new_report_name,
         )
+
+        def draft_identity() -> dict[str, str]:
+            identity = {"report_name": payload.report_name}
+            if payload.oracle_report_number:
+                identity["oracle_report_number"] = payload.oracle_report_number
+            return identity
 
         def excluded_ids() -> list[str]:
             kept = {line.line_id for line in payload.lines}
@@ -3873,6 +3896,7 @@ class ExpenseService:
             result["manual_expenses"]["warnings"].extend(manual_warnings)
             self._save_submission_state({
                 **state,
+                **draft_identity(),
                 "cdp_url": submitter._cdp_http_url,
                 "completed": True,
                 "result": result,
@@ -3898,9 +3922,10 @@ class ExpenseService:
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
             # Keep the known draft identity if a later attempt could not reopen it.
-            if cdp_url and not require_existing_report:
+            if cdp_url and not payload.require_existing_report:
                 self._save_submission_state({
                     **state,
+                    **draft_identity(),
                     "cdp_url": cdp_url,
                     "completed": False,
                     "excluded_card_line_ids": excluded_ids(),

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -64,6 +65,8 @@ class SubmissionPayload:
     manual_lines: list[ManualSubmissionLine] = field(default_factory=list)
     confirm_partial: Callable[[CardSelectionReview], bool] | None = None
     require_existing_report: bool = False
+    oracle_report_number: str = ""
+    new_report_name: str = ""
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -123,196 +126,166 @@ class ReportSubmitter(TransactionScraper):
     # Existing report detection (update-or-create flow)
     # ------------------------------------------------------------------
 
-    _FIND_EXISTING_REPORT_JS = """
-(reportName) => {
-  const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const wantName = norm(reportName);
-  if (!wantName) return false;
-  const isVisible = (el) => {
-    if (!el) return false;
-    const st = window.getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
+    _ORACLE_REPORT_TABLE_JS = r"""
+({purpose, number, kind, action}) => {
+  const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+  const norm = t => clean(t).toLowerCase();
+  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const usable = el => visible(el) && !el.closest(':disabled, [aria-disabled="true"], [disabled]');
+  const reports = Array.from(document.querySelectorAll('table')).filter(visible).flatMap(table => {
+    const headers = Array.from(table.rows[0]?.cells || [], cell => norm(cell.getAttribute('colheadertxt') || cell.innerText));
+    const name = headers.indexOf('purpose');
+    const id = headers.indexOf('report number');
+    const update = headers.indexOf('update');
+    const status = headers.indexOf('report status');
+    if (name < 0 || (update < 0 && (id < 0 || status < 0))) return [];
+    return [{table, name, id, update, status, kind: update >= 0 ? 'editable' : 'submitted'}];
+  });
+  const candidates = reports.filter(entry => entry.kind === kind);
+  if (!candidates.length) return null;
+  if (candidates.length > 1) return {state: 'blocked'};
+  const {table, name, id, update, status} = candidates[0];
+  const text = (row, column) => clean(row.cells[column]?.innerText);
+  const rows = Array.from(table.rows).slice(1).filter(row => visible(row) && row.cells.length > name);
+
+  let nav = {};
+  for (let parent = table; parent && parent !== document.body; parent = parent.parentElement) {
+    if (reports.some(entry => entry.table !== table && parent.contains(entry.table))) break;
+    const controls = Array.from(parent.querySelectorAll('a, button, [role="link"]')).filter(usable);
+    const control = label => controls.find(el => [el.innerText, el.getAttribute('aria-label'),
+      el.getAttribute('title'), el.querySelector('img')?.alt]
+      .some(value => new RegExp(`^${label}(?: \\d+)?$`, 'i').test(clean(value))));
+    nav = {next: control('next'), previous: control('previous')};
+    if (nav.next || nav.previous) break;
+  }
+  const page = {token: JSON.stringify(rows.map(row => [text(row, id), text(row, name), text(row, status)])),
+    next: !!nav.next, previous: !!nav.previous};
+  if (action === 'next' || action === 'previous') {
+    nav[action]?.click();
+    return page;
+  }
+  if (action === 'inspect') return page;
+
+  const wanted = norm(purpose);
+  // Oracle may send only the truncated Purpose, not the full value in a tooltip.
+  const clippedPrefix = row => {
+    const value = norm(text(row, name));
+    return /(?:\.{3}|\u2026)$/.test(value) ? value.replace(/(?:\.{3}|\u2026)$/, '').trimEnd() : '';
   };
-  const tables = Array.from(document.querySelectorAll('table'));
-  for (const table of tables) {
-    const headerRow = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!headerRow) continue;
-    const headers = Array.from(headerRow.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    const purposeIdx = headers.findIndex(h => h.includes('purpose'));
-    const updateIdx = headers.findIndex(h => h.includes('update'));
-    if (purposeIdx < 0) continue;
-    const bodyRows = table.tBodies && table.tBodies.length
-      ? Array.from(table.tBodies[0].querySelectorAll('tr'))
-      : Array.from(table.querySelectorAll('tr')).filter(tr => tr.querySelector('td'));
-    for (const tr of bodyRows) {
-      const cells = Array.from(tr.querySelectorAll('td'));
-      if (purposeIdx >= cells.length) continue;
-      const purpose = norm(cells[purposeIdx].innerText || cells[purposeIdx].textContent || '');
-      if (purpose !== wantName) continue;
-      if (updateIdx >= 0 && updateIdx < cells.length) {
-        const updateCell = cells[updateIdx];
-        const clickables = updateCell.querySelectorAll('a, button, img, [role="button"], input[type="image"]');
-        for (const el of clickables) {
-          if (isVisible(el)) { el.click(); return true; }
-        }
-      }
-      const allClickables = tr.querySelectorAll('img, a, button');
-      for (const el of allClickables) {
-        const blob = norm([el.getAttribute('alt') || '', el.getAttribute('title') || '',
-          el.getAttribute('src') || '', el.getAttribute('class') || ''].join(' '));
-        if ((blob.includes('update') || blob.includes('edit') || blob.includes('pencil'))
-            && isVisible(el)) {
-          el.click();
-          return true;
-        }
-      }
+  const matches = rows.filter(row => {
+    if (number) return norm(text(row, id)) === norm(number);
+    const prefix = clippedPrefix(row);
+    if (!prefix) return norm(text(row, name)) === wanted;
+    if (!wanted.startsWith(prefix)) return false;
+    const cell = row.cells[name];
+    return [cell, ...cell.querySelectorAll('[title], [aria-label]')].some(el =>
+      [el.getAttribute('title'), el.getAttribute('aria-label')].some(value => norm(value) === wanted));
+  });
+  if (matches.length > 1) return {...page, state: 'blocked'};
+  if (matches.length === 1) {
+    const row = matches[0];
+    const reportNumber = text(row, id);
+    if (kind === 'editable') {
+      const control = Array.from(row.cells[update]?.querySelectorAll('a, button, [role="button"], input[type="image"], img[onclick]') || [])
+        .find(usable);
+      if (!control) return {...page, state: 'blocked'};
+      if (action !== 'open') return {...page, state: 'match', number: reportNumber};
+      control.click();
+      return {...page, state: 'opened', number: reportNumber};
     }
+    const submitted = /^(submitted|pending .*approval|approved|payment in progress|pending payment|ready for payment|paid)$/i.test(text(row, status));
+    return {...page, state: submitted ? 'submitted' : 'blocked', number: reportNumber};
   }
-  return false;
+  const clipped = !number && rows.some(row => {
+    const prefix = clippedPrefix(row);
+    return prefix && wanted.startsWith(prefix);
+  });
+  return {...page, state: clipped ? 'clipped' : 'absent'};
 }
 """
 
-    _UPDATE_TABLE_VISIBLE_JS = """
-() => {
-  const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    if (ht.some(h => h.includes('purpose')) && ht.some(h => h.includes('update'))) return true;
-  }
-  return false;
-}
-"""
+    def _open_matching_report(
+        self, purpose: str, number: str, *, check_submitted: bool,
+    ) -> tuple[str, str]:
+        """Open an exact editable match or verify that the matching report was submitted."""
+        page = self.browser_page
+        if page is None:
+            raise RuntimeError("Browser page not available.")
 
-    _UPDATE_TABLE_PAGE_INFO_JS = """
-() => {
-  const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    if (!ht.some(h => h.includes('purpose')) || !ht.some(h => h.includes('update'))) continue;
-    // Walk up to find pagination text like "1-5 of 7"
-    let el = table;
-    for (let i = 0; i < 8 && el; i++) {
-      const blob = (el.innerText || el.textContent || '');
-      const m = blob.match(/(\\d+)\\s*[-\u2013]\\s*(\\d+)\\s+of\\s+(\\d+)/i);
-      if (m) return { start: Number(m[1]), end: Number(m[2]), total: Number(m[3]) };
-      el = el.parentElement;
-    }
-    return null;
-  }
-  return null;
-}
-"""
+        def find_table(kind: str) -> tuple[Frame | None, dict]:
+            for frame in page.frames:
+                if result := read(frame, kind, "inspect"):
+                    return frame, result
+            return None, {}
 
-    _UPDATE_TABLE_CLICK_NEXT_JS = """
-() => {
-  const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const isVisible = (el) => {
-    if (!el) return false;
-    const st = window.getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
-  };
-  for (const table of document.querySelectorAll('table')) {
-    const hr = table.querySelector('thead tr') || table.querySelector('tr');
-    if (!hr) continue;
-    const ht = Array.from(hr.querySelectorAll('th, td')).map(c => norm(c.textContent || ''));
-    if (!ht.some(h => h.includes('purpose')) || !ht.some(h => h.includes('update'))) continue;
-    // Walk up to find "Next" link near the table
-    let el = table;
-    for (let i = 0; i < 8 && el; i++) {
-      const links = el.querySelectorAll('a, span[role="link"]');
-      for (const a of links) {
-        const t = norm(a.textContent || '');
-        if (t === 'next' && isVisible(a)) { a.click(); return true; }
-      }
-      el = el.parentElement;
-    }
-    return false;
-  }
-  return false;
-}
-"""
+        def read(frame: Frame, kind: str, action: str) -> dict | None:
+            return frame.evaluate(self._ORACLE_REPORT_TABLE_JS, {
+                "purpose": purpose, "number": number, "kind": kind, "action": action,
+            })
 
-    def _find_and_click_existing_report(
-        self, report_name: str, *, timeout_s: float = 15.0,
-        max_pages: int = 10,
-    ) -> bool:
-        """Check for a saved/in-progress report with a matching Purpose.
-
-        Waits up to *timeout_s* for the 'Update Expense Reports' table to
-        render before scanning.  Paginates through all pages of the table
-        to find the report.
-
-        Returns True when an existing report was opened for editing.
-        """
-        if not self.browser_page:
-            return False
-
-        import time as _time
-        deadline = _time.monotonic() + timeout_s
-
-        table_seen = False
-        while _time.monotonic() < deadline:
-            for frame in self.browser_page.frames:
-                try:
-                    if frame.evaluate(self._UPDATE_TABLE_VISIBLE_JS):
-                        table_seen = True
-                        if frame.evaluate(self._FIND_EXISTING_REPORT_JS, report_name):
-                            return True
-                except Exception:
-                    continue
-            if table_seen:
-                break
-            self.browser_page.wait_for_timeout(400)
-
-        if not table_seen:
-            self.set_status(
-                "Update Expense Reports table did not appear — "
-                "assuming no existing report."
-            )
-            return False
-
-        remaining = deadline - _time.monotonic()
-        if remaining > 1.0:
-            self._wait_for_oracle_page_stable(
-                timeout_s=min(remaining, 8.0), settle_ms=600,
-            )
-            for frame in self.browser_page.frames:
-                try:
-                    if frame.evaluate(self._FIND_EXISTING_REPORT_JS, report_name):
-                        return True
-                except Exception:
-                    continue
-
-        # Paginate through the reports table to find the report on later pages
-        for _ in range(max_pages):
-            clicked_next = False
-            for frame in self.browser_page.frames:
-                try:
-                    page_info = frame.evaluate(self._UPDATE_TABLE_PAGE_INFO_JS)
-                    if page_info and page_info.get("end", 0) >= page_info.get("total", 0):
-                        break  # on last page already
-                    if frame.evaluate(self._UPDATE_TABLE_CLICK_NEXT_JS):
-                        clicked_next = True
-                        break
-                except Exception:
-                    continue
-            if not clicked_next:
-                break
+        def move(frame: Frame, kind: str, data: dict, direction: str) -> tuple[Frame, dict]:
+            read(frame, kind, direction)
             self._wait_for_oracle_page_stable(settle_ms=600)
-            for frame in self.browser_page.frames:
-                try:
-                    if frame.evaluate(self._FIND_EXISTING_REPORT_JS, report_name):
-                        return True
-                except Exception:
-                    continue
+            next_frame, next_page = find_table(kind)
+            if next_frame is None or next_page.get("token") == data["token"]:
+                raise RuntimeError("Oracle did not advance the expense report list. Retry from Expenses Home.")
+            return next_frame, next_page
 
-        return False
+        deadline = time.monotonic() + 15.0
+        while not (find_table("editable")[0] or find_table("submitted")[0]):
+            if time.monotonic() >= deadline:
+                self.set_status("Oracle's expense report tables did not appear.")
+                return "absent", ""
+            page.wait_for_timeout(300)
+
+        for kind in ("editable", "submitted") if check_submitted else ("editable",):
+            frame, data = find_table(kind)
+            if frame is None:
+                continue
+            for _ in range(10):
+                if not data.get("previous"):
+                    break
+                frame, data = move(frame, kind, data, "previous")
+            else:
+                raise RuntimeError("Could not reach the first page of Oracle's expense report list.")
+
+            match: dict = {}
+            clipped = False
+            for _ in range(10):
+                found = read(frame, kind, "open" if number else "find")
+                if found is None:
+                    raise RuntimeError("Oracle's expense report list disappeared. Retry from Expenses Home.")
+                data = found
+                state = data["state"]
+                if state in ("opened", "blocked") or (number and state == "submitted"):
+                    return state, data.get("number", "")
+                if state in ("match", "submitted"):
+                    if match:
+                        return "blocked", ""
+                    match = data
+                clipped |= state == "clipped"
+                if not data.get("next"):
+                    break
+                frame, data = move(frame, kind, data, "next")
+            else:
+                raise RuntimeError("Too many Oracle report pages to verify the match. Use its report number from Expenses Home.")
+
+            if clipped:
+                return "clipped", ""
+            if match:
+                if kind == "submitted":
+                    return "submitted", match["number"]
+                for _ in range(10):
+                    if data["token"] == match["token"]:
+                        opened = read(frame, kind, "open")
+                        if opened and opened["state"] == "opened":
+                            return "opened", opened["number"]
+                        break
+                    if not data.get("previous"):
+                        break
+                    frame, data = move(frame, kind, data, "previous")
+                raise RuntimeError("Oracle's expense report list changed before the draft could be reopened.")
+        return "absent", ""
 
     # ------------------------------------------------------------------
     # Step 2 — select / deselect credit-card transactions
@@ -333,7 +306,7 @@ class ReportSubmitter(TransactionScraper):
     # Re-read the same table in the same frame immediately before clicking.
     # Never use a cached row number to identify a charge, or click a header.
     _SYNC_CARD_SELECTION_JS = """
-({expected, wanted}) => {
+({expected, wanted, keepSelected}) => {
     const read = """ + TransactionScraper._STEP2_CREDIT_TABLE_SNAPSHOT_JS + """;
     const live = read();
     if (!live.ok || live.empty || live.unreadableRows || live.rows.length !== wanted.length ||
@@ -352,16 +325,17 @@ class ReportSubmitter(TransactionScraper):
         }
         return box;
     });
+    const target = wanted.map((want, i) => want || (keepSelected && boxes[i].checked));
     let cleared = 0;
     for (const [i, box] of boxes.entries()) {
-        if (box.checked === wanted[i]) continue;
+        if (box.checked === target[i]) continue;
         if (!box.isConnected || box.matches(':disabled')) {
             throw Error("Oracle transaction checkbox unavailable. Check the selection and retry.");
         }
         box.click();
-        if (!wanted[i]) cleared++;
+        if (!target[i]) cleared++;
     }
-    if (boxes.some((box, i) => !box.isConnected || box.checked !== wanted[i])) {
+    if (boxes.some((box, i) => !box.isConnected || box.checked !== target[i])) {
         throw Error("Oracle did not retain the requested transaction selection.");
     }
     return cleared;
@@ -432,6 +406,7 @@ class ReportSubmitter(TransactionScraper):
             cleared += frame.evaluate(self._SYNC_CARD_SELECTION_JS, {
                 "expected": {"rows": page["rows"], "pageRange": page.get("pageRange")},
                 "wanted": [key in wanted for key in live_keys[start:end]],
+                "keepSelected": bool(summary.get("is_update") or summary.get("resumed_from_step")),
             })
 
         self.set_status("Step 2: applying the verified card selection…")
@@ -2132,24 +2107,6 @@ class ReportSubmitter(TransactionScraper):
             self.browser_page.wait_for_timeout(300)
         raise RuntimeError("Timeout waiting for Attachments (Step 6) to load.")
 
-    def _click_submit_button(self) -> bool:
-        if not self.browser_page:
-            return False
-        submit_pat = re.compile(r"^\s*Submit\s*$", re.IGNORECASE)
-        for frame in self.browser_page.frames:
-            try:
-                btn = frame.get_by_role("button", name=submit_pat)
-                if btn.count() > 0 and btn.first.is_enabled():
-                    btn.first.click(timeout=20000)
-                    return True
-            except Exception:
-                continue
-        return self.click_text_in_any_frame("Submit")
-
-    # ------------------------------------------------------------------
-    # Public entry point
-    # ------------------------------------------------------------------
-
     # ------------------------------------------------------------------
     # Wizard step execution (extracted for self-recovery)
     # ------------------------------------------------------------------
@@ -2184,19 +2141,20 @@ class ReportSubmitter(TransactionScraper):
             self.wait_for_step1_general_information_ready()
             self._wait_for_oracle_page_stable()
 
-            self.set_status("Selecting Travel template…")
-            if not self.select_travel_template_in_any_frame():
-                raise RuntimeError(
-                    "Could not find template dropdown or Travel option."
-                )
-            self._wait_for_oracle_page_stable(settle_ms=500)
+            if not summary.get("is_update"):
+                self.set_status("Selecting Travel template…")
+                if not self.select_travel_template_in_any_frame():
+                    raise RuntimeError(
+                        "Could not find template dropdown or Travel option."
+                    )
+                self._wait_for_oracle_page_stable(settle_ms=500)
 
-            self.set_status(f"Setting purpose: {purpose}")
-            if not self.fill_purpose_in_any_frame(purpose):
-                raise RuntimeError("Could not locate Purpose field.")
-            self.browser_page.wait_for_timeout(800)
+                self.set_status(f"Setting purpose: {purpose}")
+                if not self.fill_purpose_in_any_frame(purpose):
+                    raise RuntimeError("Could not locate Purpose field.")
+                self.browser_page.wait_for_timeout(800)
 
-            self._set_oracle_approver(payload.approver)
+                self._set_oracle_approver(payload.approver)
             self._oracle_checkpoint("General Information: save and continue", self._save_and_advance_step1)
 
         # --- Step 2: Select credit card transactions ---
@@ -2333,10 +2291,17 @@ class ReportSubmitter(TransactionScraper):
                     manual_result["warnings"].append(warning)
                 self.set_status(f"REVIEW REQUIRED: {warning}")
 
-        # --- Done — leave final submission to the user ---
+        def save_draft() -> None:
+            self.set_status("Saving the Oracle draft…")
+            if not self.click_save_button_wizard_in_any_frame(wizard_step=6, allow_unscoped=False):
+                raise RuntimeError("Could not click Save on Oracle's final report step. The app never clicks Submit.")
+            self._wait_for_oracle_page_stable()
+            self._check_oracle_validation()
+
+        self._oracle_checkpoint("Save Oracle draft", save_draft)
+        summary["saved"] = True
         self.set_status(
-            "Automation complete — review the report and click Submit "
-            "in the browser when ready."
+            "Oracle draft saved. Review it in Chromium and submit it there when ready."
         )
 
     # ------------------------------------------------------------------
@@ -2354,7 +2319,7 @@ class ReportSubmitter(TransactionScraper):
         resume_cdp_url: str | None = None,
         keep_browser_on_error: bool = True,
     ) -> dict[str, Any]:
-        """Prepare the report via saved/manual login, leaving final submission to the user.
+        """Save the report as a draft in Oracle, leaving final submission to the user.
 
         When *resume_cdp_url* is provided, attempts to reconnect to an
         existing Chromium instance and resume from the detected wizard step.
@@ -2375,6 +2340,7 @@ class ReportSubmitter(TransactionScraper):
             "transactions_deselected": 0,
             "expense_types_set": 0,
             "receipts_attached": 0,
+            "saved": False,
             "submitted": False,
         }
         purpose = payload.report_name or "travel"
@@ -2389,6 +2355,7 @@ class ReportSubmitter(TransactionScraper):
                     if detected:
                         start_from_step = detected
                         summary["resumed_from_step"] = detected
+                        summary["is_update"] = bool(payload.oracle_report_number)
                         self.set_status(
                             f"Reconnected — resuming from Step {detected}."
                         )
@@ -2410,30 +2377,49 @@ class ReportSubmitter(TransactionScraper):
                 self.browser_page.wait_for_timeout(500)
 
                 def open_report() -> None:
+                    nonlocal purpose
                     page = self.browser_page
                     if not page or page.is_closed():
                         raise RuntimeError("The Oracle browser page is no longer open.")
+                    target = payload.oracle_report_number or repr(purpose)
                     if self._detect_wizard_step():
                         if payload.require_existing_report and not summary["is_update"]:
-                            raise RuntimeError(f"Return to Oracle Expenses Home to reopen '{purpose}'.")
+                            raise RuntimeError(f"Return to Oracle Expenses Home to reopen {target}.")
                         return
                     self.set_status("Expanding iExpenses in Navigator…")
                     self._oracle_expand_nic_iexpenses_menu()
                     self._wait_for_oracle_page_stable(settle_ms=600)
 
-                    self.set_status(f"Checking for existing report '{purpose}'…")
-                    if self._find_and_click_existing_report(purpose):
-                        self.set_status(f"Found existing report '{purpose}' — opening for update.")
+                    self.set_status(f"Checking for existing report {target}…")
+                    state, number = self._open_matching_report(
+                        purpose, payload.oracle_report_number, check_submitted=payload.require_existing_report,
+                    )
+                    if state == "opened":
+                        summary["is_update"] = True
+                        if number:
+                            summary["oracle_report_number"] = payload.oracle_report_number = number
+                        self.set_status(f"Found existing report {target} — opening for update.")
                         self._wait_for_oracle_page_stable(settle_ms=600)
-                        if not payload.require_existing_report or self._detect_wizard_step():
-                            summary["is_update"] = True
-                            return
-                    if payload.require_existing_report:
-                        raise RuntimeError(
-                            f"Oracle could not reopen the saved report '{purpose}' for editing. "
-                            "Check Update Expense Reports in Chromium. If the report was already submitted, "
-                            "refresh Transactions before preparing a new report."
+                        if not self._detect_wizard_step():
+                            self._check_oracle_validation()
+                            raise RuntimeError(f"Oracle did not open the report wizard for {target}.")
+                        return
+                    if state in ("clipped", "blocked") or (payload.require_existing_report and state != "submitted"):
+                        guidance = (
+                            "Confirm the number and status on Oracle Expenses Home."
+                            if payload.oracle_report_number else
+                            "If the Purpose is shortened or shared, cancel and enter the exact Oracle report number "
+                            "on the Submit page."
                         )
+                        raise RuntimeError(
+                            f"Oracle could not reopen {target} for editing. Check Update Expense Reports. "
+                            + guidance
+                        )
+                    if state == "submitted":
+                        self.set_status(f"Report {target} was already submitted. Preparing a new draft with available charges.")
+                        purpose = payload.report_name = payload.new_report_name or purpose
+                        payload.oracle_report_number = ""
+                        payload.require_existing_report = False
                     if not self.click_text_in_any_frame("Create Expense Report"):
                         raise RuntimeError("Could not open 'Create Expense Report'.")
 
