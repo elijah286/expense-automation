@@ -100,6 +100,12 @@ def _descriptor_words(tokens: list[str]) -> list[str]:
     return tokens
 
 
+def classification_seller(value: object) -> str:
+    """Require the same distinctive name and branch after payment processor prefixes."""
+    tokens = _descriptor_words(seller_identity(value).split())
+    return " ".join(tokens) if not missing_seller(value) and _has_distinctive_word(tokens) else ""
+
+
 def _abbreviated_descriptor(raw: str, words: list[str], seller: list[str]) -> bool:
     """Accept bounded statement truncation or omitted intermediate words, never fuzzy spelling alone."""
     if not words or not seller:

@@ -101,10 +101,17 @@ precedence when its seller and payment details agree. When different sellers
 fit the same abbreviation equally well, check the originals in **Matching**.
 
 Verified items can supply descriptions and Oracle expense types directly.
-The selected model can help when the evidence is less clear. A hotel stay and
-a restaurant meal at the same hotel can get different types. For charges
-without receipts, Matching uses the vendor name and past categories to suggest
-an Oracle type. Auto-Match can use the selected model for unfamiliar vendors.
+A room rate that includes breakfast counts as lodging. A separately purchased
+inflight Wi-Fi pass uses a configured Wi-Fi or internet type, with Miscellaneous
+Travel as a fallback. The selected model helps when the evidence is less clear.
+
+For charges without receipts, Matching uses the vendor name and past categories.
+When itemized scans for the same seller consistently show meals, the app can
+suggest Meals. A previous approved inflight purchase with the same billing
+pattern, amount and currency can suggest “Likely inflight Wi-Fi”. These checks
+run on your device and leave the other receipts unlinked to the new charge.
+Review these estimates before preparing the draft. Auto-Match can also use
+the selected model for unfamiliar vendors.
 You can change a vendor guess in **Match details**. Choosing a type leaves
 the receipt status unchanged. Use **Mark Missing** for a missing original.
 

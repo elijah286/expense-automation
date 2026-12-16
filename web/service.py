@@ -72,6 +72,7 @@ from matching.pipeline import (
 from matching.receipt_dates import contextual_date_fields, shows_cancellation
 from matching.receipt_filename import filename_fields, missing_seller
 from matching.receipt_details import MAX_DESCRIPTION_LENGTH, document_details, suggest_receipt_details, valid_rich_description
+from matching.purchase_history import PurchaseHistory
 from matching.recommendations import competing_payment, rank_suggestions, review_payment, verified_pair_proposals
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
@@ -134,9 +135,25 @@ def _transaction_type(line: dict, match: dict, options: list[str], memory: dict[
     return vendor_expense_type(line.get("merchant_name"), options, memory)
 
 
-def _transaction_description(line: dict, receipt_description: object) -> str:
+def _transaction_description(line: dict, match: dict) -> str:
     override = line.get("description_override")
-    return valid_rich_description(override if isinstance(override, str) else receipt_description)
+    if isinstance(override, str):
+        return valid_rich_description(override)
+    if match.get("best_receipt"):
+        return valid_rich_description(match.get("rich_description"))
+    if line.get("expense_type_override") in (None, "", match.get("suggested_expense_type")):
+        return valid_rich_description(match.get("inferred_description"))
+    return ""
+
+
+def _can_use_history(line: dict, match: dict, category: str) -> bool:
+    return (
+        not line.get("manual_kind") and not line.get("expense_type_override")
+        and not match.get("best_receipt") and not match.get("review_receipts")
+        and not match.get("category_edited") and not match.get("discarded_receipt")
+        and match.get("reason") != "Rejected by user."
+        and (not category or category.casefold().startswith("miscellaneous") or bool(match.get("inferred_description")))
+    )
 
 
 def _manual_match_line(entry: ManualExpense) -> dict[str, Any]:
@@ -802,7 +819,7 @@ class ExpenseService:
             etype = _transaction_type(line, m, options, vendor_types)
             if best and not has_file:
                 etype = _expense_type_override(line, options)
-            description = _transaction_description(line, m.get("rich_description") if has_file else "")
+            description = _transaction_description(line, m if not best or has_file else {})
 
             rid = grouped_map.get(lid, "")
             draft = drafts.get(lid)
@@ -1425,6 +1442,15 @@ class ExpenseService:
                 del matches[line_id]
                 save_receipt_line_matches(self.app_dir, matches)
 
+    def _purchase_history(self, analyses: list[dict] | None = None) -> PurchaseHistory:
+        reports = self.history.list()
+        if analyses is None:
+            active = self._receipt_library(inactive_receipt_filter(self.app_dir, reports), for_work=True)
+            analyses = [scan for path, scan in active.items() if scan and _receipt_file_exists(path)]
+        lines, _ = load_expense_lines_cache(self.app_dir)
+        return PurchaseHistory(analyses, lines, load_receipt_line_matches(self.app_dir),
+                               load_approved_matches(self.app_dir), reports)
+
     def mark_receipt_missing(self, line_id: str) -> None:
         """Flag a transaction as 'receipt missing' so it can proceed without a receipt file."""
         with self._state_lock:
@@ -1440,11 +1466,18 @@ class ExpenseService:
                 line, {} if previous.get("best_receipt") or previous.get("review_receipts") else previous,
                 options, load_vendor_expense_types_flat(self.app_dir),
             )
+            discarded = previous.get("best_receipt") or previous.get("review_receipts") or (
+                previous.get("reason") == "Rejected by user."
+            )
+            hint = self._purchase_history().suggest(line, options) if _can_use_history(line, previous, category) else {}
             matches[line_id] = {
                 "best_receipt": None,
                 "confidence": 0.0,
                 "reason": _USER_MARKED_RECEIPT_MISSING,
+                **({"discarded_receipt": True} if discarded else {}),
+                **({"category_edited": True} if previous.get("category_edited") else {}),
                 **({"suggested_expense_type": category} if category else {}),
+                **hint,
             }
             save_receipt_line_matches(self.app_dir, matches)
             approved = load_approved_matches(self.app_dir)
@@ -1473,6 +1506,8 @@ class ExpenseService:
             matches = load_receipt_line_matches(self.app_dir)
             row = matches.setdefault(line_id, {})
             row["suggested_expense_type"] = category
+            row["category_edited"] = True
+            row.pop("inferred_description", None)
             save_receipt_line_matches(self.app_dir, matches)
 
     def update_transaction_details(
@@ -1870,7 +1905,7 @@ class ExpenseService:
             merchant = str(line.get("merchant_name", "")).strip()
             accepted = _approved_receipt_match(match, approval)
             expense_type = _expense_type_override(line, options) or _line_expense_type(accepted, options)
-            description = _transaction_description(line, accepted.get("rich_description"))
+            description = _transaction_description(line, accepted)
             details = applied_details.get(lid, {})
             if recovered:
                 merchant_key = re.sub(r"\s+", " ", merchant).lower()
@@ -2282,6 +2317,7 @@ class ExpenseService:
         by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
         updates: dict[str, tuple[dict, dict[str, Any]]] = {}
         pending = []
+        history = None
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             manual = bool(line.get("manual_kind"))
@@ -2306,6 +2342,12 @@ class ExpenseService:
                 continue
             details = preview if preview is not None else match
             needs_type = bool(detail_options) and details.get("suggested_expense_type") not in detail_options
+            if not path and options and _can_use_history(line, match, _transaction_type(line, match, options, memory)):
+                history = history or self._purchase_history(analyses)
+                hint = history.suggest(line, options)
+                if hint:
+                    updates[str(line["line_id"]).strip()] = (match, hint)
+                    continue
             if needs_type and not path and (guess := vendor_expense_type(
                 line.get("merchant_name"), options, memory, fallback=ai.mode == "openai" and not ai.api_key,
             )):
@@ -3770,7 +3812,7 @@ class ExpenseService:
                 amount=str(line.get("amount", "") or "").strip(),
                 currency=str(line.get("currency", "") or "").strip(),
                 expense_type=expense_type,
-                description=_transaction_description(line, accepted.get("rich_description")),
+                description=_transaction_description(line, accepted),
                 description_overridden=isinstance(line.get("description_override"), str),
                 receipt_path=receipt_path,
                 receipt_missing=is_missing,

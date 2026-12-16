@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 
 # Evidence is expressed in terms of services and products. The labels returned
 # to Oracle always come from the user's configured options.
+INFLIGHT_WIFI = "inflight wi fi"
+_INFLIGHT = (INFLIGHT_WIFI, "inflight wifi", "wi fi", "wifi", "internet access", "internet",
+             "wireless internet", "miscellaneous travel")
+_LODGING = ("hotel", "lodging", "accommodation")
+_MEALS = ("meals", "employee meals", "meal", "food")
 _CUES = (
     (r"guest room|room nights?|overnight stay|accommodation|lodging|hotel|motel|resort|hostel|inn",
-     ("hotel", "lodging", "accommodation")),
+     _LODGING),
     (r"airlines?|airways|airfare|flight|air travel|boarding pass|checked baggage", ("airfare", "air travel", "flight")),
     (r"car rental|rental (?:car|vehicle)|rent a car|vehicle hire", ("car rental", "rental car", "transportation")),
-    (r"coffee|restaurant|bistro|cafe|tea house|meals?|breakfast|lunch|dinner|diner|grill|pizza|bakery|espresso|sandwich|catering|eats",
-     ("meals", "employee meals", "meal", "food")),
+    (r"coffees?|cappuccinos?|lattes?|mochas?|restaurant|bistro|cafe|tea house|meals?|breakfast|lunch|dinner|diner|grill|pizza|bakery|espresso|sandwich|catering|eats",
+     _MEALS),
     (r"parking|valet|car park|garage fee", ("parking", "transportation")),
     (r"gas station|gasoline|petrol|diesel|fuel", ("fuel", "gas", "transportation")),
     (r"ev charging|charg(?:e|ing) ?(?:station|point|network)|supercharger|electric vehicle|kwh",
@@ -75,6 +81,10 @@ def _history_key(merchant: str) -> str:
     return re.sub(r"(?:^| )\d{6,}$", "", _words(merchant))
 
 
+def inflight_purchase(merchant: str) -> bool:
+    return bool(re.search(r"\b(?:inflt|in[ -]?flight)\b", merchant, re.I))
+
+
 def vendor_expense_type(merchant: object, options: list[str], memory: dict[str, str], *, fallback: bool = True) -> str:
     key = _norm_merchant(merchant)
     if not key or not options:
@@ -88,17 +98,54 @@ def vendor_expense_type(merchant: object, options: list[str], memory: dict[str, 
             remembered = prior.pop()
     if remembered and not remembered.casefold().startswith("miscellaneous"):
         return remembered
+    if inflight_purchase(key) and (service := _service(key)):
+        return service_label(service[0], options)
+    if inflight_purchase(key) and (travel := allowed.get("miscellaneous travel")):
+        # The descriptor alone does not distinguish a meal from an internet pass.
+        return _from_evidence(key, [label for label in options if _words(label) in _MEALS]) or travel
     category = _from_evidence(key, options) or remembered
     if category or not fallback:
         return category or ""
     return next((allowed[k] for k in _FALLBACKS if k in allowed), "")
 
 
+def _service(description: str) -> tuple[str, ...]:
+    """A purchased service can contain words for its setting or an included benefit."""
+    words = _words(description)
+    if (re.search(r"\b(?:in ?flight|inflt|flight)\b", words)
+            and re.search(r"\b(?:wi ?fi|internet)\b", words)
+            and not re.search(r"\b(?:free|complimentary|ticket|airfare|inclusive|included|router)\b", words)):
+        return _INFLIGHT
+    if re.search(r"\broom (?:(?:and|with) )?breakfast (?:rate|included|package)\b", words):
+        return _LODGING
+    return ()
+
+
+def service_label(service: str, options: list[str]) -> str:
+    """Use an exact, unambiguous configured label for the identified purchase."""
+    hints = {family[0]: family for family in (_INFLIGHT, _LODGING, _MEALS)}[service]
+    for hint in hints:
+        labels = {label for label in options if ":" not in label and _words(label) == hint}
+        if labels:
+            return labels.pop() if len(labels) == 1 else ""
+    return ""
+
+
+def _item_category(description: str, options: list[str]) -> str:
+    if hints := _service(description):
+        return service_label(hints[0], options)
+    return _from_evidence(description, options)
+
+
 def item_expense_type(items: list[dict], options: list[str]) -> str:
     """An itemized purchase can differ from the seller's usual category."""
+    return _dominant(items, lambda name: _item_category(name, options))
+
+
+def _dominant(items: list[dict], classify: Callable[[str], str]) -> str:
     amounts: dict[str, float] = {}
     for item in items:
-        category = _from_evidence(item["description"], options)
+        category = classify(item["description"])
         if category:
             amounts[category] = amounts.get(category, 0) + abs(item.get("line_total") or 0)
     spend = sum(abs(item.get("line_total") or 0) for item in items)
@@ -106,6 +153,13 @@ def item_expense_type(items: list[dict], options: list[str]) -> str:
         if amount > spend / 2 or (not spend and len(amounts) == 1):
             return category
     return ""
+
+
+def bundled_service(items: list[dict]) -> str:
+    """Recognize specific packages only when they account for the main purchase."""
+    if len(items) > 1 and any(item.get("line_total") is None for item in items):
+        return ""
+    return _dominant(items, lambda name: hints[0] if (hints := _service(name)) else "")
 
 
 def compatible_expense_types(items: list[dict], options: list[str]) -> list[str]:
@@ -118,6 +172,7 @@ def compatible_expense_types(items: list[dict], options: list[str]) -> list[str]
     if not items:
         return options
     families = {hints[0]: hints for _, hints in _CUES}
+    families[_INFLIGHT[0]] = _INFLIGHT
     main = item_expense_type(items, list(families))
     if not main:
         return options
@@ -126,6 +181,8 @@ def compatible_expense_types(items: list[dict], options: list[str]) -> list[str]
     allowed = []
     for label in options:
         base = _words(label.split(":", 1)[0].split(" (", 1)[0])
+        if main == _INFLIGHT[0] and base in {"miscellaneous supplies", "miscellaneous personnel expense"}:
+            continue
         if base in known and base not in compatible and not base.startswith("miscellaneous "):
             continue
         allowed.append(label)
