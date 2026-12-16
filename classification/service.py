@@ -134,6 +134,13 @@ def service_label(service: str, options: list[str]) -> str:
 def _item_category(description: str, options: list[str]) -> str:
     if hints := _service(description):
         return service_label(hints[0], options)
+    # A venue embedded in an item can be a literal Oracle label. A restaurant
+    # purchase at a hotel is not evidence of an overnight stay.
+    words = _words(description)
+    if (re.search(r"\b(?:hotel|resort|inn)\b", words)
+            and re.search(r"\b(?:restaurant|cafe|lunch|dinner|entrees?|sandwich(?:es)?|espresso|cappuccino)\b", words)
+            and not re.search(r"\b(?:room|stay|rate|included|inclusive|package|nights?|accommodation)\b", words)):
+        return service_label("meals", options)
     return _from_evidence(description, options)
 
 

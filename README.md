@@ -105,15 +105,36 @@ A room rate that includes breakfast counts as lodging. A separately purchased
 inflight Wi-Fi pass uses a configured Wi-Fi or internet type, with Miscellaneous
 Travel as a fallback. The selected model helps when the evidence is less clear.
 
-For charges without receipts, Matching uses the vendor name and past categories.
-When itemized scans for the same seller consistently show meals, the app can
-suggest Meals. A previous approved inflight purchase with the same billing
-pattern, amount and currency can suggest “Likely inflight Wi-Fi”. These checks
-run on your device and leave the other receipts unlinked to the new charge.
-Review these estimates before preparing the draft. Auto-Match can also use
-the selected model for unfamiliar vendors.
-You can change a vendor guess in **Match details**. Choosing a type leaves
-the receipt status unchanged. Use **Mark Missing** for a missing original.
+### Vendor memory
+
+**Settings > Vendor memory > Manage vendor memory** shows the purchases behind
+each vendor's suggestions. Search for a vendor, then select **Review** to see
+up to 100 recent purchases with dates, amounts, purchase types and sources.
+The percentage is the share of purchases in the most frequent category.
+An earlier vendor type from the old list has no purchase count.
+
+- **Matching** learns from itemized receipts, completed reports and corrections
+  saved in **Match details**. Approving a link confirms the receipt only. A
+  model guess is never promoted to a correction. Hover over an expense type or
+  open **Match details** to see why it was suggested.
+- For a charge without a receipt, consistent evidence can suggest a category.
+  A recurring inflight charge can suggest “Likely inflight Wi-Fi” when an
+  approved Wi-Fi receipt has the same billing pattern, amount and currency.
+  A vendor with several purchase types, such as a hotel with a restaurant,
+  can remain unclassified until you choose a type. Price alone never decides.
+- A **Default expense type** applies to unlinked charges. Clear it and select
+  **Save default** to resume automatic suggestions. A transaction edit takes
+  priority. **Correct** changes one purchase in memory without editing the
+  original report. **Forget vendor** excludes existing evidence even after a
+  rebuild. Future purchases can teach the app again.
+- **Rebuild memory** refreshes the local index from available scans, transaction
+  edits and saved reports. Your corrections and defaults survive report cleanup.
+  Local Qwen can receive up to six summaries of relevant purchases, including
+  same-currency price ranges. The app keeps this history out of cloud requests.
+  It never attaches a historical receipt to a new charge based on vendor memory.
+  Factory Reset clears memory along with other app data.
+
+### Oracle expense types and justifications
 
 Enter the exact dropdown labels, one per line, in **Settings > Oracle expense
 types**. Report runs also read the current options from Oracle. No generic

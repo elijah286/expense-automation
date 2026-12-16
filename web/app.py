@@ -89,6 +89,7 @@ from web.service import (
 from web.activity_log import ActivitySummary, LogEntry, ReceiptScanState, activity_log, summarize_activity
 from web.manual_expense_ui import manual_expense_screen, report_manual_drafts
 from web.history_ui import history_screen
+from web.vendor_memory_ui import vendor_memory_settings
 
 svc = ExpenseService()
 manual_expenses = svc.manual_expenses
@@ -7624,9 +7625,12 @@ def page_matching(request: Request):
                             "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;"
                             "color:var(--text-muted);font-size:0.75rem"
                         ):
-                            ui.label(t.expense_type or "\u2014").classes(
+                            category_label = ui.label(t.expense_type or "\u2014").classes(
                                 "text-slate-500" if t.expense_type else "text-slate-300"
                             )
+
+                            if t.category_reason:
+                                category_label.tooltip(t.category_reason)
 
                         saved_description = t.manual_draft.description if t.manual_draft else t.rich_description
                         description = ui.label(saved_description or "\u2014").classes(
@@ -7756,6 +7760,8 @@ def page_matching(request: Request):
                                 type_select.disable()
                                 ui.link("Add your Oracle expense types in Settings", "/settings").classes("text-xs")
                             type_select.on_value_change(lambda e: _edit_detail("expense_type", e.value or "", t.expense_type))
+                            if t.category_reason:
+                                ui.label(t.category_reason).classes("text-xs text-slate-500")
                         description = ui.input(
                             "Description", value=draft.get("description", original_description),
                         ).props(f"outlined dense maxlength={MAX_DESCRIPTION_LENGTH}").classes("w-full")
@@ -9051,6 +9057,8 @@ def page_settings():
             "border-radius:16px;padding:clamp(16px,4vw,32px);max-width:800px"
         ).props('role=region aria-label="Receipt AI settings"'):
             _receipt_ai_settings()
+
+        vendor_memory_settings(svc)
 
         with ui.card().classes("w-full mb-6").style(
             "border-radius:16px;padding:32px;max-width:640px"

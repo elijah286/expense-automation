@@ -127,6 +127,15 @@ def unassigned_submission_fixture(review: bool = False, pause: bool = False):
 
     ReportSubmitter.submit = submit
 
+@module.ui.page("/test/vendor-memory")
+def test_vendor_memory():
+    from web.vendor_memory_ui import vendor_memory_settings
+    from persistence.atomic_json import atomic_write_json
+    svc = module.svc
+    atomic_write_json(svc._settings_path(), {"portal_expense_types": ["Meals", "Hotel", "Training"]})
+    svc.update_transaction_details("3", expense_type="Meals")
+    vendor_memory_settings(svc)
+
 @module.app.get("/test/approved")
 def confirmed():
     from expense_lines_cache import load_approved_matches
@@ -182,6 +191,43 @@ class TransactionsBrowserTests(unittest.TestCase):
                 finally:
                     server.terminate()
                     server.wait(timeout=10)
+
+    def test_vendor_memory_editor(self):
+        with self._transactions_page() as page:
+            page.goto("/test/vendor-memory")
+            page.set_default_timeout(4000)
+            page.wait_for_function("window.did_handshake === true")
+            def click(name):
+                page.get_by_role("button", name=name, exact=True).last.click(timeout=4000)
+
+            click("Manage vendor memory")
+            search = page.get_by_label("Search vendors", exact=True)
+            search.fill("unrelated")
+            expect(page.get_by_text("No matching vendors.")).to_be_visible()
+            search.fill("Alpha")
+            click("Review")
+            page.locator(".q-select").filter(has_text="Default expense type").last.click()
+            page.get_by_role("option", name="Training").click()
+            click("Save default")
+            expect(page.get_by_text("Default Training", exact=False)).to_be_visible()
+            click("Review")
+            click("Correct")
+            page.locator(".q-select").filter(has_text="Correct expense type").last.click()
+            page.get_by_role("option", name="Hotel").click()
+            click("Save correction")
+            expect(page.get_by_text("Memory corrected.", exact=True)).to_be_visible()
+            click("Review")
+            expect(page.get_by_text("1 Hotel", exact=True)).to_be_visible()
+            click("Close vendor")
+            click("Rebuild memory")
+            expect(page.get_by_text("1 purchase · Hotel · Default Training", exact=True)).to_be_visible()
+            page.set_viewport_size({"width": 390, "height": 680})
+            click("Review")
+            click("Forget vendor")
+            click("Confirm forget")
+            expect(page.get_by_text("No matching vendors.")).to_be_visible()
+            click("Rebuild memory")
+            expect(page.get_by_text("No matching vendors.")).to_be_visible()
 
     def test_completed_scrape_preserves_unseen_charges_and_offers_review(self):
         with self._transactions_page() as page:

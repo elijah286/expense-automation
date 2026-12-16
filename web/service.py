@@ -76,6 +76,7 @@ from matching.purchase_history import PurchaseHistory
 from matching.recommendations import competing_payment, rank_suggestions, review_payment, verified_pair_proposals
 from persistence.atomic_json import atomic_write_json
 from persistence.report_history import ReportHistoryStore
+from persistence.vendor_memory import VendorMemoryStore
 from local_qwen import LocalResourceError, local_resource_message
 from receipt_ai import (
     DEFAULT_OPENAI_MODEL, DEFAULT_RECEIPT_MODE, ReceiptAIConfig, ReceiptAIPreferences, ReceiptMode,
@@ -130,7 +131,7 @@ def _transaction_type(line: dict, match: dict, options: list[str], memory: dict[
     saved = match.get("suggested_expense_type")
     if saved in options:
         return saved
-    if match.get("review_receipts"):
+    if match.get("review_receipts") or match.get("mixed_vendor"):
         return ""
     return vendor_expense_type(line.get("merchant_name"), options, memory)
 
@@ -146,14 +147,29 @@ def _transaction_description(line: dict, match: dict) -> str:
     return ""
 
 
-def _can_use_history(line: dict, match: dict, category: str) -> bool:
+def _can_use_history(line: dict, match: dict) -> bool:
     return (
         not line.get("manual_kind") and not line.get("expense_type_override")
         and not match.get("best_receipt") and not match.get("review_receipts")
         and not match.get("category_edited") and not match.get("discarded_receipt")
         and match.get("reason") != "Rejected by user."
-        and (not category or category.casefold().startswith("miscellaneous") or bool(match.get("inferred_description")))
     )
+
+
+def _history_details(history, line, match, options):
+    """Resolve the same editable estimate for review, readiness and Oracle."""
+    if not _can_use_history(line, match):
+        return match
+    if match.get("from_history"):
+        match = {k: v for k, v in match.items() if k not in (
+            "from_history", "suggested_expense_type", "category_reason", "inferred_description",
+        )}
+    if hint := history.suggest(line, options):
+        return {**match, **hint, "from_history": True}
+    if history.mixed(line):
+        return {**match, "suggested_expense_type": "", "mixed_vendor": True,
+                "category_reason": "This vendor has several purchase types. Check the receipt or choose the type."}
+    return match
 
 
 def _manual_match_line(entry: ManualExpense) -> dict[str, Any]:
@@ -187,6 +203,8 @@ def _suggestion_details(match: dict, options: list[str]) -> dict[str, str]:
     result = {"source_file": path}
     if (category := details.get("suggested_expense_type")) in options:
         result["suggested_expense_type"] = category
+    if reason := valid_rich_description(details.get("category_reason")):
+        result["category_reason"] = reason
     if description := valid_rich_description(details.get("rich_description")):
         result["rich_description"] = description
     return result
@@ -247,6 +265,7 @@ class TransactionRow:
     receipt_unavailable: bool = False
     receipt_missing: bool = False
     expense_type: str = ""
+    category_reason: str = ""
     rich_description: str = ""
     description_overridden: bool = False
     approved: bool = False
@@ -756,6 +775,7 @@ class ExpenseService:
         self._state_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self.history = ReportHistoryStore(self.app_dir)
+        self.vendor_memory = VendorMemoryStore(self.app_dir)
         self.manual_expenses = ManualExpenseStore(self.app_dir)
 
     def _update_state_json(self, updater: Callable[[dict], None]) -> None:
@@ -792,7 +812,8 @@ class ExpenseService:
         rejected = load_receipt_state(self.app_dir).get("rejected_receipts") or {}
         options = _clean_expense_type_options(settings.get("portal_expense_types"))
         matches, approved, issues = self._resolved_receipt_links(lines, options, inactive=inactive)
-        vendor_types = load_vendor_expense_types_flat(self.app_dir)
+        history = self._purchase_history()
+        vendor_types = history.legacy(load_vendor_expense_types_flat(self.app_dir))
         grouped_map = self.get_grouped_line_ids()
         report_groups = {g.id: g.name for g in self.get_expense_report_groups()}
 
@@ -816,7 +837,14 @@ class ExpenseService:
             status = confidence_level(conf) if has_file else ("unmatched" if checked else "not_scanned")
 
             merchant = str(line.get("merchant_name", "")).strip()
+            m = _history_details(history, line, m, options)
             etype = _transaction_type(line, m, options, vendor_types)
+            category_reason = m.get("category_reason", "")
+            if _expense_type_override(line, options) or m.get("category_edited"):
+                category_reason = "Your choice for this transaction."
+            elif etype and not category_reason:
+                category_reason = ("Suggested from the linked receipt and charge." if has_file
+                                   else "Estimated from the card descriptor or saved vendor type.")
             if best and not has_file:
                 etype = _expense_type_override(line, options)
             description = _transaction_description(line, m if not best or has_file else {})
@@ -853,7 +881,7 @@ class ExpenseService:
                 has_rejections=lid in rejected,
                 receipt_unavailable=bool(best and not has_file),
                 receipt_missing=receipt_missing,
-                expense_type=etype,
+                expense_type=etype, category_reason=category_reason,
                 rich_description=description,
                 description_overridden=isinstance(line.get("description_override"), str),
                 approved=(
@@ -1262,6 +1290,7 @@ class ExpenseService:
                     t.rich_description = t.suggestion_details.get("rich_description", "")
                 if not t.expense_type:
                     t.expense_type = t.suggestion_details.get("suggested_expense_type", "")
+                    t.category_reason = t.suggestion_details.get("category_reason", "Based on the proposed receipt.")
             items.append(MatchReviewItem(transaction=t, receipt=receipt, alternatives=alternatives))
 
         order = {"not_scanned": 0, "unmatched": 1, "low": 2, "medium": 3, "high": 4}
@@ -1442,14 +1471,34 @@ class ExpenseService:
                 del matches[line_id]
                 save_receipt_line_matches(self.app_dir, matches)
 
-    def _purchase_history(self, analyses: list[dict] | None = None) -> PurchaseHistory:
-        reports = self.history.list()
-        if analyses is None:
-            active = self._receipt_library(inactive_receipt_filter(self.app_dir, reports), for_work=True)
+    def _purchase_history(self, *, rebuild=False) -> PurchaseHistory:
+        def inputs():
+            reports = self.history.list()
+            inactive = inactive_receipt_filter(self.app_dir, reports)
+            active = self._receipt_library(inactive, for_work=True)
             analyses = [scan for path, scan in active.items() if scan and _receipt_file_exists(path)]
-        lines, _ = load_expense_lines_cache(self.app_dir)
-        return PurchaseHistory(analyses, lines, load_receipt_line_matches(self.app_dir),
-                               load_approved_matches(self.app_dir), reports)
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            return (analyses, lines, load_receipt_line_matches(self.app_dir, inactive_receipt=inactive),
+                    load_approved_matches(self.app_dir), reports)
+
+        options = self.get_portal_expense_types()
+        return self.vendor_memory.load(options, inputs, rebuild=rebuild)
+
+    def _managed_history(self, *, rebuild=False):
+        history = self._purchase_history(rebuild=rebuild)
+        history.include_legacy(load_vendor_expense_types_flat(self.app_dir))
+        return history
+
+    def vendor_summary(self, *, rebuild=False):
+        return self._managed_history(rebuild=rebuild).summary()
+
+    def edit_vendor_memory(self, vendor, *, default=None, forget=False, purchase_id="", category=""):
+        with self._state_lock:
+            options = self.get_portal_expense_types()
+            if (default and default not in options) or (purchase_id and category not in options):
+                raise ValueError("Choose an available Oracle expense type.")
+            self.vendor_memory.edit(self._managed_history(), vendor, default=default, forget=forget,
+                                    purchase_id=purchase_id, category=category)
 
     def mark_receipt_missing(self, line_id: str) -> None:
         """Flag a transaction as 'receipt missing' so it can proceed without a receipt file."""
@@ -1461,24 +1510,24 @@ class ExpenseService:
             lines, _ = load_expense_lines_cache(self.app_dir)
             line = next((row for row in lines if row.get("line_id") == line_id), {})
             options = self.get_portal_expense_types()
-            # Do not carry a category inferred from a discarded receipt into this charge.
-            category = _transaction_type(
-                line, {} if previous.get("best_receipt") or previous.get("review_receipts") else previous,
-                options, load_vendor_expense_types_flat(self.app_dir),
-            )
+            # Never carry a discarded file's suggestion over to an unrelated charge.
             discarded = previous.get("best_receipt") or previous.get("review_receipts") or (
                 previous.get("reason") == "Rejected by user."
             )
-            hint = self._purchase_history().suggest(line, options) if _can_use_history(line, previous, category) else {}
-            matches[line_id] = {
-                "best_receipt": None,
-                "confidence": 0.0,
-                "reason": _USER_MARKED_RECEIPT_MISSING,
+            history = self._purchase_history()
+            entry = {
+                "best_receipt": None, "confidence": 0.0, "reason": _USER_MARKED_RECEIPT_MISSING,
                 **({"discarded_receipt": True} if discarded else {}),
                 **({"category_edited": True} if previous.get("category_edited") else {}),
-                **({"suggested_expense_type": category} if category else {}),
-                **hint,
             }
+            if not discarded:
+                for key in ("suggested_expense_type", "category_reason", "from_history", "inferred_description"):
+                    if key in previous:
+                        entry[key] = previous[key]
+            entry = _history_details(history, line, entry, options)
+            category = _transaction_type(line, entry, options, history.legacy(load_vendor_expense_types_flat(self.app_dir)))
+            entry.pop("mixed_vendor", None)
+            matches[line_id] = {**entry, **({"suggested_expense_type": category} if category else {})}
             save_receipt_line_matches(self.app_dir, matches)
             approved = load_approved_matches(self.app_dir)
             if line_id in approved:
@@ -1507,7 +1556,11 @@ class ExpenseService:
             row = matches.setdefault(line_id, {})
             row["suggested_expense_type"] = category
             row["category_edited"] = True
-            row.pop("inferred_description", None)
+            for key in ("inferred_description", "from_history", "category_reason"):
+                row.pop(key, None)
+            lines, _ = load_expense_lines_cache(self.app_dir)
+            line = next((l for l in lines if l.get("line_id") == line_id), {})
+            self.vendor_memory.record(line, category)
             save_receipt_line_matches(self.app_dir, matches)
 
     def update_transaction_details(
@@ -1540,6 +1593,8 @@ class ExpenseService:
                     self.app_dir, lines, source=meta.get("source") or "step2_credit_card",
                     oracle_scope=meta.get("oracle_scope"),
                 )
+                if expense_type is not None:
+                    self.vendor_memory.record(line, expense_type)
                 return
             raise ValueError("This transaction is no longer available.")
 
@@ -1778,7 +1833,8 @@ class ExpenseService:
             return report, {}
         by_id = {str(line.get("line_id") or "").strip(): line for line in lines}
         options = self.get_portal_expense_types()
-        memory = load_vendor_expense_types_flat(self.app_dir)
+        history = self._purchase_history()
+        memory = history.legacy(load_vendor_expense_types_flat(self.app_dir))
         matches, approved, issues = self._resolved_receipt_links(lines, options)
         staged = {}
         for lid in sorted(ids):
@@ -1786,6 +1842,7 @@ class ExpenseService:
             match = matches.get(lid, {})
             best = str(match.get("best_receipt") or "").strip()
             missing = _receipt_missing_marked(match.get("reason"))
+            match = _history_details(history, line, match, options)
             category = _transaction_type(line, match, options, memory)
             issue = ""
             if missing:
@@ -2313,11 +2370,11 @@ class ExpenseService:
         from web.activity_log import activity_log
 
         options = self.get_portal_expense_types()
-        memory = load_vendor_expense_types_flat(self.app_dir)
+        history = self._purchase_history()
+        memory = history.legacy(load_vendor_expense_types_flat(self.app_dir))
         by_source = {str(receipt.get("source_file") or ""): receipt for receipt in analyses}
         updates: dict[str, tuple[dict, dict[str, Any]]] = {}
         pending = []
-        history = None
         for line in lines:
             match = matches.get(str(line.get("line_id") or "").strip(), {})
             manual = bool(line.get("manual_kind"))
@@ -2342,11 +2399,11 @@ class ExpenseService:
                 continue
             details = preview if preview is not None else match
             needs_type = bool(detail_options) and details.get("suggested_expense_type") not in detail_options
-            if not path and options and _can_use_history(line, match, _transaction_type(line, match, options, memory)):
-                history = history or self._purchase_history(analyses)
-                hint = history.suggest(line, options)
-                if hint:
-                    updates[str(line["line_id"]).strip()] = (match, hint)
+            if not path and options and _can_use_history(line, match):
+                if hint := history.suggest(line, options):
+                    updates[str(line["line_id"]).strip()] = (match, {**hint, "from_history": True})
+                    continue
+                if history.mixed(line):
                     continue
             if needs_type and not path and (guess := vendor_expense_type(
                 line.get("merchant_name"), options, memory, fallback=ai.mode == "openai" and not ai.api_key,
@@ -2363,6 +2420,8 @@ class ExpenseService:
                 if not needs_type:
                     direct.pop("suggested_expense_type", None)
                 if direct:
+                    if direct.get("suggested_expense_type"):
+                        direct["category_reason"] = "Based on the purchased items on this receipt."
                     update = {"suggestion_details": {**preview, **direct}} if preview is not None else direct
                     updates[str(line["line_id"]).strip()] = (match, update)
                     if (not needs_type or "suggested_expense_type" in direct) and (
@@ -2389,9 +2448,10 @@ class ExpenseService:
             detail_options = [] if line.get("manual_kind") else options
             activity_log.mark_item_processing(lid)
             try:
+                context = history.context(line, receipt, detail_options) if ai.mode == "local" and not line.get("manual_kind") else []
                 suggestion = suggest_receipt_details(
                     line, receipt, detail_options, ai, self.app_dir,
-                    provisional=preview is not None,
+                    provisional=preview is not None, vendor_context=context,
                     cancel_check=activity_log.is_cancel_requested,
                     on_warning=lambda message: activity_log.emit("warning", message),
                 )
@@ -2399,6 +2459,11 @@ class ExpenseService:
                     suggestion.pop("suggested_expense_type", None)
                 elif "suggested_expense_type" not in suggestion:
                     activity_log.emit("warning", "The model could not identify an expense type from the available details.")
+                if suggestion.get("suggested_expense_type"):
+                    suggestion["category_reason"] = (
+                        "Qwen considered this charge and prior purchases from this vendor. Review the suggestion."
+                        if context else "Suggested by the selected model from the available purchase details."
+                    )
                 if not needs_description:
                     suggestion.pop("rich_description", None)
                 if suggestion:
@@ -3778,7 +3843,8 @@ class ExpenseService:
         }
         matches, approved = self._active_receipt_links(include_manual=False)
         options = _clean_expense_type_options(raw.get("portal_expense_types"))
-        memory = load_vendor_expense_types_flat(self.app_dir)
+        history = self._purchase_history()
+        memory = history.legacy(load_vendor_expense_types_flat(self.app_dir))
 
         submission_lines: list[SubmissionLine] = []
         assisted_receipts: dict[str, str] = {}
@@ -3796,6 +3862,7 @@ class ExpenseService:
             if not is_missing and not _receipt_file_exists(receipt_path):
                 continue
 
+            accepted = _history_details(history, line, accepted, options)
             expense_type = _transaction_type(line, accepted, options, memory)
             if not expense_type:
                 missing_type += 1

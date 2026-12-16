@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from classification.service import (
-    INFLIGHT_WIFI, bundled_service, compatible_expense_types, item_expense_type, vendor_expense_type,
+    INFLIGHT_WIFI, bundled_service, compatible_expense_types, item_expense_type, service_label, vendor_expense_type,
 )
 from matching.location import merchant_place
 from matching.money import parse_amount
@@ -70,9 +70,7 @@ _DESCRIPTION_INSTRUCTIONS = (
     "at 18:00-21:59 local time can be dinner. Use trip timing and route only when printed. "
     "When helpful, include the printed city or county and named venue or terminal once, not the billing address. "
     "A venue describes where the purchase happened, not what was bought. "
-    "Examples: '2-night hotel stay in Munich', 'Dinner with 3 entrees in Munich', "
-    "'Bottled water at the airport', "
-    "'Evening ride from the airport to the hotel'. Omit dates, prices, totals, personal details "
+    "Use only details of the current purchase. Omit dates, prices, totals, personal details "
     "and invented locations or business purposes. If nothing useful can be added, return null."
 )
 
@@ -175,10 +173,28 @@ def document_details(
     return result
 
 
+def _current_purchase(goods, facts, receipt, options):
+    """Use strong current evidence before considering prior spend at this seller."""
+    if receipt_scan_conflicts(receipt) or receipt.get("items_incomplete"):
+        return ""
+    if goods:
+        return item_expense_type(goods, options)
+    if receipt.get("card_payments"):
+        return ""
+    # Older scans sometimes recorded products as facts rather than line items.
+    # A venue alone, e.g. the name of a hotel, is never a lodging purchase.
+    text = " ".join(facts).casefold()
+    meal = re.search(r"\b(?:dinner|lunch|entrees?|sandwich(?:es)?|cappuccino|espresso)\b", text)
+    room = re.search(r"\b(?:guest room|room nights?|room rate|overnight stay|lodging tax)\b", text)
+    if bool(meal) != bool(room):
+        return service_label("meals" if meal else "hotel", options)
+    return ""
+
+
 def suggest_receipt_details(
     line: dict, receipt: dict | None, options: list[str], ai: ReceiptAIConfig, app_dir: Path, *,
     cancel_check: Callable[[], bool], on_warning: Callable[[str], None], provisional: bool = False,
-    description_draft: bool = False,
+    description_draft: bool = False, vendor_context: list[dict] | None = None,
 ) -> dict[str, str]:
     details = receipt or {}
     manual_kind = line.get("manual_kind")
@@ -189,6 +205,11 @@ def suggest_receipt_details(
     suggested = document_details(line, details, options, True)
     if "suggested_expense_type" in suggested or (not options and suggested):
         return suggested
+    current = ""
+    if ai.mode == "local" and not manual_kind and not description_draft and vendor_context:
+        current = _current_purchase(goods, facts, details, options)
+        if current:
+            options = [current]
     properties: dict = {
         "expense_type": {"type": ["string", "null"], "enum": [*options, None]},
     }
@@ -261,6 +282,15 @@ def suggest_receipt_details(
             "purchased_items": goods,
             "receipt_currency": str(details.get("currency") or ""),
         }
+    if ai.mode == "local" and vendor_context and not manual_kind and not description_draft:
+        inputs["vendor_history"] = [row for row in vendor_context if row.get("category") in options][:6]
+        if current:
+            inputs["current_purchase_type"] = current
+        prompt += (
+            " Vendor history is background evidence only. Prior corrections are stronger than reported types. "
+            "Use current items first. Amount alone never identifies a purchase. If several types are plausible "
+            "and current evidence is unclear, return null. Never copy prior products into the description."
+        )
     prompt += "\nReturn only the fields in the response schema. Input data:\n"
 
     if ai.mode == "local":
@@ -298,6 +328,8 @@ def suggest_receipt_details(
                 continue
             if choices:
                 merged[key] = choices.pop()
+        if current:
+            merged["suggested_expense_type"] = current
         return merged
 
     from browser_automation import build_openai_client
