@@ -8267,7 +8267,7 @@ def page_submit(request: Request):
                         ).classes("text-sm font-semibold text-amber-900")
                         ui.label(
                             "Click Resume Submission to continue. If the browser window was closed, "
-                            "the automation will restart from the beginning."
+                            "the app will look for the draft on Oracle Expenses Home."
                             if r.total_lines else
                             "This selection no longer contains any transactions. Discard the incomplete submission."
                         ).classes("text-xs text-amber-700")
@@ -8422,8 +8422,15 @@ def page_submit(request: Request):
                                     with ui.element("td"):
                                         ui.label(item.issue).classes("font-medium text-red-600")
 
-            oracle_number = None
-            if r.submittable and r.total_lines > 0 and not pending_sub:
+            oracle_number = oracle_name = None
+            if r.total_lines > 0 and (r.submittable or pending_sub):
+                if not named_report:
+                    oracle_name = ui.input("Oracle report name", placeholder="Client visits").props(
+                        "outlined dense",
+                    ).classes("w-full mt-4")
+                    ui.label(
+                        "New drafts use this name followed by today's date. Existing drafts keep their saved Purpose."
+                    ).classes("text-xs text-slate-500")
                 with ui.expansion("Reopen a specific Oracle draft", icon="edit_note").classes("w-full"):
                     ui.label(
                         "Enter the report number from Oracle's Update Expense Reports table. "
@@ -8512,10 +8519,12 @@ def page_submit(request: Request):
 
         async def _do_submit(
             report_id: str, report_name: str, *, manual_acknowledged: bool = False,
-            include_cash: bool = False, include_mileage: bool = False, oracle_report_number: str = "",
+            include_cash: bool = False, include_mileage: bool = False,
+            oracle_report_number: str = "", oracle_report_name: str = "",
         ):
             if not manual_acknowledged:
                 oracle_report_number = (oracle_number.value or "").strip() if oracle_number is not None else ""
+                oracle_report_name = (oracle_name.value or "").strip() if oracle_name is not None else ""
                 try:
                     has_manual = bool(svc.list_submission_manual_drafts(report_id))
                 except (ValueError, OSError) as exc:
@@ -8537,7 +8546,7 @@ def page_submit(request: Request):
                             dlg.close()
                             await _do_submit(
                                 report_id, report_name, manual_acknowledged=True,
-                                oracle_report_number=oracle_report_number,
+                                oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
                             )
 
                         async def _include_selected():
@@ -8545,7 +8554,7 @@ def page_submit(request: Request):
                             await _do_submit(
                                 report_id, report_name, manual_acknowledged=True,
                                 include_cash=cash_option.value, include_mileage=mileage_option.value,
-                                oracle_report_number=oracle_report_number,
+                                oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
                             )
 
                         with ui.row().classes("justify-end w-full"):
@@ -8584,12 +8593,12 @@ def page_submit(request: Request):
             )
             _trigger_submission_automation(
                 report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
-                oracle_report_number=oracle_report_number,
+                oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
             )
 
         def _trigger_submission_automation(
             report_id: str, report_name: str, *, include_cash: bool = False,
-            include_mileage: bool = False, oracle_report_number: str = "",
+            include_mileage: bool = False, oracle_report_number: str = "", oracle_report_name: str = "",
         ):
             activity_log.emit("step", f"Preparing Oracle report: {report_name}")
 
@@ -8598,7 +8607,7 @@ def page_submit(request: Request):
                     report_id, on_status=on_status, on_recovery=on_recovery,
                     confirm_partial=lambda review: _await_oracle_decision("Report Submission", review),
                     include_cash=include_cash, include_mileage=include_mileage,
-                    oracle_report_number=oracle_report_number,
+                    oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
                 )
                 manual = result.get("manual_expenses", {})
                 for warning in manual.get("warnings", []):

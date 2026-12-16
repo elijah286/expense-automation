@@ -3694,6 +3694,7 @@ class ExpenseService:
         include_cash: bool = False,
         include_mileage: bool = False,
         oracle_report_number: str = "",
+        oracle_report_name: str = "",
     ) -> dict[str, Any]:
         """Prepare the selected transactions in Oracle for the user to submit.
 
@@ -3726,7 +3727,7 @@ class ExpenseService:
         if scope is None:
             raise RuntimeError("Report not found.")
 
-        report_name, line_ids = scope
+        scope_name, line_ids = scope
         if not line_ids:
             raise RuntimeError("Report has no transactions to submit.")
 
@@ -3807,22 +3808,31 @@ class ExpenseService:
 
         previous = self._submission_state_for_report(report_id)
         pending = previous if previous and not previous.get("completed") else None
-        resume_cdp_url = pending.get("cdp_url") if pending else None
         previous_number = previous.get("oracle_report_number", "") if previous else ""
-        if pending and oracle_report_number and oracle_report_number != previous_number:
+        same_target = not (oracle_report_number and previous_number and oracle_report_number != previous_number)
+        if pending and not same_target:
             raise RuntimeError("Use Discard & Start Fresh before opening a different Oracle report.")
+        resume_cdp_url = (
+            pending.get("cdp_url") if pending and (not oracle_report_number or oracle_report_number == previous_number)
+            else None
+        )
 
         named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
         state: dict[str, Any] = {"report_id": report_id}
-        new_report_name = report_name if named_report else f"Expense-{_uuid.uuid4().hex[:12]}"
+        new_report_name = f"{oracle_report_name.strip() or scope_name} - {date.today().isoformat()}"
+        report_name = new_report_name
         target_number = oracle_report_number or (previous_number if named_report else "")
+        previous_name = previous.get("report_name") if previous else None
         previous_result = previous.get("result", {}) if previous else {}
-        known_named_draft = (
-            named_report and previous is not None and previous.get("report_name") == report_name
-            and previous_result.get("saved") is True
-        )
-        require_existing_report = bool(target_number) or known_named_draft
-        if not named_report:
+        require_existing_report = find_existing_report = bool(target_number)
+        if named_report:
+            if same_target and isinstance(previous_name, str) and previous_name.strip() and (
+                pending or previous_result.get("saved") is True
+            ):
+                report_name = previous_name
+                find_existing_report = True
+                require_existing_report = require_existing_report or pending is None
+        else:
             line_selection = {
                 "card_line_ids": [line.line_id for line in submission_lines],
                 "manual_line_ids": sorted(line.id for line in manual_lines),
@@ -3831,10 +3841,8 @@ class ExpenseService:
             saved_ids = set(previous_selection.get("card_line_ids", [])) - set(
                 previous_result.get("excluded_card_line_ids", [])
             )
-            same_target = not oracle_report_number or oracle_report_number == previous_number
             includes_saved_draft = bool(saved_ids) and saved_ids.issubset(line_selection["card_line_ids"])
             if previous and same_target and (pending or includes_saved_draft):
-                previous_name = previous.get("report_name")
                 if not isinstance(previous_name, str) or not previous_name.strip() or (
                     pending and previous_selection != line_selection
                 ):
@@ -3846,8 +3854,7 @@ class ExpenseService:
                 report_name = previous_name
                 target_number = oracle_report_number or previous_number
                 require_existing_report = bool(target_number) or pending is None
-            else:
-                report_name = new_report_name
+                find_existing_report = True
             state["line_selection"] = line_selection
 
         # A failed run can reconnect after Step 2. Reopening a saved draft
@@ -3862,6 +3869,7 @@ class ExpenseService:
             require_existing_report=require_existing_report,
             oracle_report_number=target_number,
             new_report_name=new_report_name,
+            find_existing_report=find_existing_report,
         )
 
         def draft_identity() -> dict[str, str]:
@@ -3880,7 +3888,7 @@ class ExpenseService:
         )
         if pending is None and not require_existing_report and self.shares_anonymous_usage():
             report_submission_start(
-                self.app_dir, report_id if named_report else report_name,
+                self.app_dir, report_id if named_report else f"draft:{_uuid.uuid4().hex}",
                 estimated_minutes=_estimate_impact_minutes(len(assisted_receipts), int(bool(assisted_receipts))),
             )
         try:
@@ -3917,12 +3925,11 @@ class ExpenseService:
                     activity_log.emit("warning", f"Could not record the local time estimate for this report: {exc}")
             return result
         except OracleOperationCancelled:
-            self.discard_pending_submission(report_id)
             raise
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)
             # Keep the known draft identity if a later attempt could not reopen it.
-            if cdp_url and not payload.require_existing_report:
+            if cdp_url and (not payload.require_existing_report or payload.oracle_report_number != target_number):
                 self._save_submission_state({
                     **state,
                     **draft_identity(),

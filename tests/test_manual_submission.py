@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ import pymupdf
 from playwright.sync_api import sync_playwright
 
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
+from browser.reliability import OracleOperationCancelled
 from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
 from expense_lines_cache import (
     load_expense_lines_cache, load_receipt_line_matches,
@@ -229,6 +231,68 @@ class ManualEntryBrowserTests(unittest.TestCase):
         self.assertEqual(result["oracle_report_number"], "IE101")
         self.assertEqual(submitter._execute_wizard_steps.call_args.args[0], 1)
         self.assertFalse(self.page.evaluate("!!window.created || !!window.wrong"))
+
+    def test_single_clipped_withdrawn_draft_is_verified_in_the_wizard_before_editing(self):
+        purpose = "Expense Report 2026-12-15-legacy"
+        for saved_purpose in (purpose, "Expense Report 2026-12-15-unrelated"):
+            with self.subTest(saved_purpose=saved_purpose):
+                self.page.set_content(f"""
+                    <button onclick="window.created = true">Create Expense Report</button>
+                    <h2>Update Expense Reports</h2>
+                    <table>
+                        <tr><th>Report Number</th><th>Status</th><th>Purpose</th><th>Update</th></tr>
+                        <tr><td><a href="#report">IE101</a></td><td>Withdrawn</td><td>Expense Report 2026-...</td>
+                            <td><a href="#" onclick="document.body.replaceChildren(wizard.content.cloneNode(true)); return false">
+                                <img alt="Go to Enter Expense Report: General Information page"></a></td></tr>
+                    </table>
+                    <template id="wizard">
+                        <div>Step 1 of 6</div>
+                        <label for="oraclePurpose">Purpose</label>
+                        <input id="oraclePurpose" value="{saved_purpose}">
+                    </template>
+                """)
+                submitter = self.report_submitter()
+                payload = SubmissionPayload(purpose, "Manager", require_existing_report=True)
+                if saved_purpose == purpose:
+                    result = submitter.submit("https://oracle.example.test", payload)
+                    self.assertTrue(result["is_update"])
+                    self.assertEqual(result["oracle_report_number"], "IE101")
+                    self.assertEqual(payload.oracle_report_number, "IE101")
+                    self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (1, purpose))
+                else:
+                    recover = Mock(side_effect=[True, False])
+                    submitter._on_recovery = recover
+                    with self.assertRaises(OracleOperationCancelled):
+                        submitter.submit("https://oracle.example.test", payload)
+                    self.assertIn("full Purpose", str(recover.call_args_list[0].args[1]))
+                    self.assertIn("Expenses Home", str(recover.call_args_list[1].args[1]))
+                    self.assertFalse(payload.oracle_report_number)
+                    submitter._execute_wizard_steps.assert_not_called()
+                self.assertFalse(self.page.evaluate("!!window.created"))
+
+    def test_fresh_draft_does_not_update_another_report_with_the_same_title(self):
+        self.page.set_content("""
+            <button onclick="document.body.innerText = 'Step 1 of 6'">Create Expense Report</button>
+            <table><tr><th>Report Number</th><th>Purpose</th><th>Update</th></tr>
+                <tr><td>IE101</td><td>Travel - 2026-12-16</td>
+                    <td><button onclick="window.updated = true">Update</button></td></tr>
+            </table>
+        """)
+        submitter = self.report_submitter()
+        payload = SubmissionPayload("Travel - 2026-12-16", "Manager", find_existing_report=False)
+        result = submitter.submit("https://oracle.example.test", payload)
+        self.assertFalse(result["is_update"])
+        self.assertFalse(self.page.evaluate("!!window.updated"))
+        self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (1, "Travel - 2026-12-16"))
+
+    def test_purpose_field_must_retain_the_date_suffix(self):
+        self.page.set_content("""
+            <label for="purpose">Purpose</label>
+            <input id="purpose" onblur="this.value = this.value.replace(/ - .*/, '')">
+        """)
+        submitter = self.report_submitter()
+        self.assertFalse(submitter.fill_purpose_in_any_frame("Customer visits - 2026-12-16"))
+        self.assertEqual(self.page.get_by_label("Purpose").input_value(), "Customer visits")
 
     def test_verified_submitted_report_allows_a_new_draft_but_not_unknown_status(self):
         for portal_status, can_create in (("Pending Manager Approval", True), ("Withdrawn", False)):
@@ -737,9 +801,11 @@ class SubmissionServiceTests(unittest.TestCase):
 
     def test_resuming_all_reuses_the_oracle_draft_only_for_the_same_lines(self):
         self.submitter.submit.side_effect = RuntimeError("Oracle paused")
-        with self.assertRaisesRegex(RuntimeError, "Oracle paused"):
-            self.service.run_submission("")
+        with patch("web.service.date") as clock, self.assertRaisesRegex(RuntimeError, "Oracle paused"):
+            clock.today.return_value = date(2026, 12, 16)
+            self.service.run_submission("", oracle_report_name="  Customer visits  ")
         draft_name = self.submitter.submit.call_args.args[1].report_name
+        self.assertEqual(draft_name, "Customer visits - 2026-12-16")
         self.assertIsNone(self.service.get_pending_submission("__uncategorized__"))
 
         lines, _ = load_expense_lines_cache(self.root)
@@ -755,7 +821,9 @@ class SubmissionServiceTests(unittest.TestCase):
 
         save_expense_lines_cache(self.root, lines)
         self.submitter.submit.return_value = {"submitted": False}
-        self.service.run_submission("")
+        with patch("web.service.date") as clock:
+            clock.today.return_value = date(2026, 12, 17)
+            self.service.run_submission("")
         self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
         self.assertEqual(self.submitter.submit.call_args.kwargs["resume_cdp_url"], self.submitter._cdp_http_url)
 
@@ -772,6 +840,22 @@ class SubmissionServiceTests(unittest.TestCase):
         new_draft = self.submitter.submit.call_args.args[1]
         self.assertNotEqual(new_draft.report_name, draft_name)
         self.assertFalse(new_draft.require_existing_report)
+        self.assertFalse(new_draft.find_existing_report)
+
+    def test_named_report_supplies_the_purpose_and_keeps_its_date_on_reopen(self):
+        self.submitter.submit.side_effect = None
+        self.submitter.submit.return_value = {"saved": True, "submitted": False}
+        with patch("web.service.date") as clock:
+            clock.today.return_value = date(2026, 12, 16)
+            self.service.run_submission(self.group.id)
+            first = self.submitter.submit.call_args.args[1]
+            clock.today.return_value = date(2026, 12, 17)
+            self.service.run_submission(self.group.id)
+        self.assertEqual(first.report_name, "Travel - 2026-12-16")
+        self.assertFalse(first.find_existing_report)
+        reopened = self.submitter.submit.call_args.args[1]
+        self.assertEqual(reopened.report_name, first.report_name)
+        self.assertTrue(reopened.require_existing_report)
 
     def test_reopening_a_prepared_selection_uses_the_saved_purpose_and_cards(self):
         lines, _ = load_expense_lines_cache(self.root)
@@ -817,6 +901,23 @@ class SubmissionServiceTests(unittest.TestCase):
 
         self.service.run_submission("")
         self.assertEqual(self.submitter.submit.call_args.args[1].oracle_report_number, "IE101")
+
+    def test_resume_can_supply_a_missing_report_number_without_using_the_old_browser(self):
+        self.submitter.submit.side_effect = RuntimeError("Oracle paused")
+        with self.assertRaisesRegex(RuntimeError, "Oracle paused"):
+            self.service.run_submission("")
+        pending = self.service.get_pending_submission("")
+        self.submitter.submit.side_effect = None
+        self.submitter.submit.return_value = {"saved": True, "submitted": False}
+
+        self.service.run_submission("", oracle_report_number="ie101")
+
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertEqual(payload.report_name, pending["report_name"])
+        self.assertEqual(payload.oracle_report_number, "IE101")
+        self.assertTrue(payload.require_existing_report)
+        self.assertIsNone(self.submitter.submit.call_args.kwargs["resume_cdp_url"])
+        self.assertEqual(self.service._load_submission_state()["oracle_report_number"], "IE101")
 
     def test_submission_uses_approved_receipt_description_even_if_previously_disabled(self):
         receipt = self.root / "sample.jpg"

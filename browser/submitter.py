@@ -67,6 +67,7 @@ class SubmissionPayload:
     require_existing_report: bool = False
     oracle_report_number: str = ""
     new_report_name: str = ""
+    find_existing_report: bool = True
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -127,7 +128,7 @@ class ReportSubmitter(TransactionScraper):
     # ------------------------------------------------------------------
 
     _ORACLE_REPORT_TABLE_JS = r"""
-({purpose, number, kind, action}) => {
+({purpose, number, kind, action, expectedToken}) => {
   const clean = t => (t || '').replace(/\s+/g, ' ').trim();
   const norm = t => clean(t).toLowerCase();
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
@@ -160,6 +161,7 @@ class ReportSubmitter(TransactionScraper):
   }
   const page = {token: JSON.stringify(rows.map(row => [text(row, id), text(row, name), text(row, status)])),
     next: !!nav.next, previous: !!nav.previous};
+  if (expectedToken && page.token !== expectedToken) return {...page, state: 'blocked'};
   if (action === 'next' || action === 'previous') {
     nav[action]?.click();
     return page;
@@ -172,42 +174,40 @@ class ReportSubmitter(TransactionScraper):
     const value = norm(text(row, name));
     return /(?:\.{3}|\u2026)$/.test(value) ? value.replace(/(?:\.{3}|\u2026)$/, '').trimEnd() : '';
   };
-  const matches = rows.filter(row => {
-    if (number) return norm(text(row, id)) === norm(number);
+  const matches = rows.flatMap(row => {
+    if (number) return norm(text(row, id)) === norm(number) ? [{row, exact: true}] : [];
     const prefix = clippedPrefix(row);
-    if (!prefix) return norm(text(row, name)) === wanted;
-    if (!wanted.startsWith(prefix)) return false;
+    if (!prefix) return wanted && norm(text(row, name)) === wanted ? [{row, exact: true}] : [];
+    if (!wanted.startsWith(prefix)) return [];
     const cell = row.cells[name];
-    return [cell, ...cell.querySelectorAll('[title], [aria-label]')].some(el =>
+    const exact = [cell, ...cell.querySelectorAll('[title], [aria-label]')].some(el =>
       [el.getAttribute('title'), el.getAttribute('aria-label')].some(value => norm(value) === wanted));
+    return [{row, exact}];
   });
   if (matches.length > 1) return {...page, state: 'blocked'};
   if (matches.length === 1) {
-    const row = matches[0];
+    const {row, exact} = matches[0];
     const reportNumber = text(row, id);
+    if (!exact && (kind !== 'editable' || !reportNumber)) return {...page, state: 'clipped'};
     if (kind === 'editable') {
       const control = Array.from(row.cells[update]?.querySelectorAll('a, button, [role="button"], input[type="image"], img[onclick]') || [])
         .find(usable);
       if (!control) return {...page, state: 'blocked'};
       if (action !== 'open') return {...page, state: 'match', number: reportNumber};
       control.click();
-      return {...page, state: 'opened', number: reportNumber};
+      return {...page, state: exact ? 'opened' : 'verify', number: reportNumber};
     }
     const submitted = /^(submitted|pending .*approval|approved|payment in progress|pending payment|ready for payment|paid)$/i.test(text(row, status));
     return {...page, state: submitted ? 'submitted' : 'blocked', number: reportNumber};
   }
-  const clipped = !number && rows.some(row => {
-    const prefix = clippedPrefix(row);
-    return prefix && wanted.startsWith(prefix);
-  });
-  return {...page, state: clipped ? 'clipped' : 'absent'};
+  return {...page, state: 'absent'};
 }
 """
 
     def _open_matching_report(
         self, purpose: str, number: str, *, check_submitted: bool,
     ) -> tuple[str, str]:
-        """Open an exact editable match or verify that the matching report was submitted."""
+        """Find a draft to verify or edit, or confirm a matching report was submitted."""
         page = self.browser_page
         if page is None:
             raise RuntimeError("Browser page not available.")
@@ -218,9 +218,9 @@ class ReportSubmitter(TransactionScraper):
                     return frame, result
             return None, {}
 
-        def read(frame: Frame, kind: str, action: str) -> dict | None:
+        def read(frame: Frame, kind: str, action: str, *, expected_token: str | None = None) -> dict | None:
             return frame.evaluate(self._ORACLE_REPORT_TABLE_JS, {
-                "purpose": purpose, "number": number, "kind": kind, "action": action,
+                "purpose": purpose, "number": number, "kind": kind, "action": action, "expectedToken": expected_token,
             })
 
         def move(frame: Frame, kind: str, data: dict, direction: str) -> tuple[Frame, dict]:
@@ -277,15 +277,25 @@ class ReportSubmitter(TransactionScraper):
                     return "submitted", match["number"]
                 for _ in range(10):
                     if data["token"] == match["token"]:
-                        opened = read(frame, kind, "open")
-                        if opened and opened["state"] == "opened":
-                            return "opened", opened["number"]
+                        opened = read(frame, kind, "open", expected_token=match["token"])
+                        if opened and opened["state"] in ("opened", "verify"):
+                            return opened["state"], opened["number"]
                         break
                     if not data.get("previous"):
                         break
                     frame, data = move(frame, kind, data, "previous")
                 raise RuntimeError("Oracle's expense report list changed before the draft could be reopened.")
         return "absent", ""
+
+    def _wizard_purpose_matches(self, purpose: str) -> bool:
+        assert self.browser_page is not None
+        fields = []
+        for frame in self.browser_page.frames:
+            labeled, named = self._purpose_field_locators(frame)
+            fields.extend(labeled.or_(named).and_(frame.locator("input:visible, textarea:visible")).all())
+        if len(fields) != 1:
+            return False
+        return " ".join(fields[0].input_value(timeout=1200).lower().split()) == " ".join(purpose.lower().split())
 
     # ------------------------------------------------------------------
     # Step 2 — select / deselect credit-card transactions
@@ -2151,7 +2161,7 @@ class ReportSubmitter(TransactionScraper):
 
                 self.set_status(f"Setting purpose: {purpose}")
                 if not self.fill_purpose_in_any_frame(purpose):
-                    raise RuntimeError("Could not locate Purpose field.")
+                    raise RuntimeError("Oracle did not retain the full Purpose. Check the field and the report name's length.")
                 self.browser_page.wait_for_timeout(800)
 
                 self._set_oracle_approver(payload.approver)
@@ -2383,26 +2393,32 @@ class ReportSubmitter(TransactionScraper):
                         raise RuntimeError("The Oracle browser page is no longer open.")
                     target = payload.oracle_report_number or repr(purpose)
                     if self._detect_wizard_step():
-                        if payload.require_existing_report and not summary["is_update"]:
-                            raise RuntimeError(f"Return to Oracle Expenses Home to reopen {target}.")
-                        return
+                        raise RuntimeError(f"Return to Oracle Expenses Home before retrying {target}.")
                     self.set_status("Expanding iExpenses in Navigator…")
                     self._oracle_expand_nic_iexpenses_menu()
                     self._wait_for_oracle_page_stable(settle_ms=600)
 
-                    self.set_status(f"Checking for existing report {target}…")
-                    state, number = self._open_matching_report(
-                        purpose, payload.oracle_report_number, check_submitted=payload.require_existing_report,
-                    )
-                    if state == "opened":
-                        summary["is_update"] = True
-                        if number:
-                            summary["oracle_report_number"] = payload.oracle_report_number = number
-                        self.set_status(f"Found existing report {target} — opening for update.")
+                    state, number = "absent", ""
+                    if payload.find_existing_report or payload.require_existing_report or payload.oracle_report_number:
+                        self.set_status(f"Checking for existing report {target}…")
+                        state, number = self._open_matching_report(
+                            purpose, payload.oracle_report_number, check_submitted=payload.require_existing_report,
+                        )
+                    if state in ("opened", "verify"):
                         self._wait_for_oracle_page_stable(settle_ms=600)
                         if not self._detect_wizard_step():
                             self._check_oracle_validation()
                             raise RuntimeError(f"Oracle did not open the report wizard for {target}.")
+                        if state == "verify" and not self._wizard_purpose_matches(purpose):
+                            raise RuntimeError(
+                                f"Oracle shortened the Purpose for {number}, and its full Purpose in the wizard "
+                                "could not be verified. No changes were made. Confirm the exact Oracle report "
+                                "number under Update Expense Reports, then enter it on the Submit page."
+                            )
+                        summary["is_update"] = True
+                        if number:
+                            summary["oracle_report_number"] = payload.oracle_report_number = number
+                        self.set_status(f"Reopened Oracle report {number or target} for editing.")
                         return
                     if state in ("clipped", "blocked") or (payload.require_existing_report and state != "submitted"):
                         guidance = (

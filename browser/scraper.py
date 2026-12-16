@@ -30,6 +30,7 @@ from playwright.sync_api import (
     BrowserContext,
     Error as PlaywrightError,
     Frame,
+    Locator,
     Page,
     Playwright,
     TimeoutError as PlaywrightTimeoutError,
@@ -909,19 +910,23 @@ class TransactionScraper:
                 continue
         return False
 
+    @staticmethod
+    def _purpose_field_locators(frame: Frame) -> tuple[Locator, Locator]:
+        return (
+            frame.get_by_label(re.compile("purpose", re.IGNORECASE)),
+            frame.locator(
+                "input[name*='purpose' i], input[id*='purpose' i], "
+                "textarea[name*='purpose' i], textarea[id*='purpose' i]"
+            ),
+        )
+
     def fill_purpose_in_any_frame(self, value: str) -> bool:
         if not self.browser_page:
             return False
         wanted = re.sub(r"\s+", " ", str(value or "").strip()).lower()
         for frame in self.browser_page.frames:
             try:
-                for locator in [
-                    frame.get_by_label(re.compile("purpose", re.IGNORECASE)),
-                    frame.locator(
-                        "input[name*='purpose' i], input[id*='purpose' i], "
-                        "textarea[name*='purpose' i], textarea[id*='purpose' i]"
-                    ),
-                ]:
+                for locator in self._purpose_field_locators(frame):
                     if locator.count() > 0:
                         target = locator.first
                         target.click(timeout=5000)
@@ -951,7 +956,9 @@ class TransactionScraper:
                             )
                             target.press("Tab")
                             self.browser_page.wait_for_timeout(600)
-                        return True
+                            verify = target.input_value(timeout=1200)
+                        if re.sub(r"\s+", " ", verify.strip()).lower() == wanted:
+                            return True
             except Exception:
                 continue
         return False

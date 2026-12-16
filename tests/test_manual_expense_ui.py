@@ -1,5 +1,6 @@
 """Browser smoke test with isolated storage; never connects to Oracle or a keychain."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -41,10 +42,12 @@ submission_released = Event()
 def release_submission():
     submission_released.set()
 
-def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_report_number, **kwargs):
+def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_report_number, oracle_report_name, **kwargs):
     on_status(f"Submission options: cash={include_cash}, mileage={include_mileage}")
     if oracle_report_number:
         on_status(f"Selected Oracle report: {oracle_report_number}")
+    if oracle_report_name:
+        on_status(f"Requested Oracle name: {oracle_report_name}")
     if not submission_released.wait(10):
         raise TimeoutError("Test did not release the report submission")
     return {"manual_expenses": {"entered": [], "warnings": []}}
@@ -204,6 +207,24 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                             expect(terminal.get_by_text(
                                 f"Submission options: cash={cash}, mileage={mileage}", exact=True,
                             )).to_have_count(1)
+
+                        page.goto(base + "/submit")
+                        page.get_by_role("textbox", name="Oracle report name").fill("Customer visits")
+                        page.get_by_role("button", name="Submit Report", exact=True).click()
+                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
+                        _confirm_vpn_on(page)
+                        expect(terminal).to_contain_text("Requested Oracle name: Customer visits")
+
+                        (Path(temp) / "submission_state.json").write_text(json.dumps({
+                            "report_id": "", "completed": False, "report_name": "Customer visits - 2026-12-16",
+                        }))
+                        page.reload()
+                        page.get_by_text("Reopen a specific Oracle draft", exact=True).click()
+                        page.get_by_role("textbox", name="Oracle report number").fill("IE102")
+                        page.get_by_role("button", name="Resume Submission", exact=True).click()
+                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
+                        _confirm_vpn_on(page)
+                        expect(terminal).to_contain_text("Selected Oracle report: IE102")
 
                         page.goto(base + "/mileage")
                         page.get_by_role("button", name="Delete", exact=True).click()

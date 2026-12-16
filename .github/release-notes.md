@@ -1,5 +1,5 @@
-# v1.17.11
+# v1.17.12
 
-- Add charges to an existing editable Oracle draft, or reopen a specific withdrawn report by its Oracle report number.
-- Start a new draft with available charges only when Oracle confirms the previous report was already submitted.
-- Save the draft on the final review step without clicking Submit.
+- Verify the full Oracle Purpose before editing a draft whose name is shortened on the report list.
+- Enter an Oracle report number to recover an incomplete run without discarding it.
+- Name new Oracle drafts using the report name and date instead of a random suffix.
