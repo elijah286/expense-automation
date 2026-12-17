@@ -46,7 +46,7 @@ from web.env_paths import user_data_dir
 from web.exchange_rates import (
     MatchAmount, ReferenceRatesUnavailable, UsdReferenceRates, format_usd, load_usd_reference_rates, matching_amount,
 )
-from web.launch_ui import KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE
+from web.launch_ui import BROWSER_STORAGE, KEYCHAIN_STYLE, LAUNCH_BRAND, LAUNCH_STYLE, view_loading
 from web.table_columns import TABLE_COLUMNS_HEAD, Column, column_grid_style, table_columns
 from web.usage_reporting import usage_endpoint
 
@@ -1507,6 +1507,8 @@ html:not(.ea-view-ready)::view-transition-old(root) {
     color: var(--text-secondary);
     font-size: 0.875rem;
 }
+.ea-view-loading[role="alert"] { z-index: 10000; }
+.ea-view-loading button { margin-left: 8px; text-decoration: underline; cursor: pointer; }
 .ea-view-ready .ea-view-loading { display: none; }
 
 .q-drawer--left { background: #ffffff !important; border-right: 1px solid #e2e8f0; }
@@ -3330,9 +3332,7 @@ _DARK_MODE_JS = """<script>
     function init() {
         if (window.Quasar && window.Quasar.Dark) {
             applyTheme(getPref());
-            if (bindUI()) {
-                document.documentElement.classList.add('ea-view-ready');
-            } else if (attempts < 40) {
+            if (!bindUI() && attempts < 40) {
                 attempts++;
                 setTimeout(init, 100);
             }
@@ -3386,6 +3386,12 @@ _THEME_SWITCHER_HTML = """
 
 _PAGE_LAYOUT_JS = """
 (() => {
+    // This runs over the live NiceGUI connection, independently of the theme menu.
+    document.documentElement.classList.add("ea-view-ready");
+    if (history.state?.eaRetried) {
+        const {eaRetried, ...state} = history.state;
+        history.replaceState(state, "");
+    }
     const header = document.querySelector(".ea-header");
     const reportHeader = document.querySelector(".report-header-bar");
     const footer = document.querySelector(".activity-footer");
@@ -3410,12 +3416,12 @@ _PAGE_LAYOUT_JS = """
 
 def page_frame(active: str, report_id: str = "") -> ui.select | None:
     _schedule_keychain_consent_if_needed()
-    ui.add_head_html(_DARK_MODE_JS)
+    ui.add_head_html(BROWSER_STORAGE + _DARK_MODE_JS)
     ui.add_head_html(f"<style>{CUSTOM_CSS}</style>{KEYCHAIN_STYLE}")
     ui.add_head_html(TABLE_COLUMNS_HEAD)
     ui.add_head_html(_GOOGLE_FONTS_HTML)
     ui.add_head_html(_receipt_import_html(report_id))
-    ui.add_body_html(f'<div class="ea-view-loading" role="status">Opening {escape(active)}...</div>')
+    ui.add_body_html(view_loading(active))
     nav_drawer = shared_nav(active, report_id)
     _build_terminal(shared_header(nav_drawer, report_id=report_id))
     report_select = report_header_bar(active.lower(), report_id) if active in _REPORT_PAGES else None
@@ -3804,7 +3810,7 @@ def _launch_splash() -> bool:
     waiting_for_choice = startup.LaunchProgress(
         "Saved credentials are locked", "You can unlock them now or later in Settings.",
     )
-    ui.add_head_html(LAUNCH_STYLE + KEYCHAIN_STYLE)
+    ui.add_head_html(BROWSER_STORAGE + LAUNCH_STYLE + KEYCHAIN_STYLE)
     ui.dark_mode(value=None)
     with ui.element("main").classes("ea-launch"), ui.element("section").classes("ea-launch-card"):
         ui.html(LAUNCH_BRAND)
@@ -9294,45 +9300,22 @@ def _kill_existing_on_port(port: int) -> None:
     import signal
     import subprocess
 
+    # Windows reuses the desktop server. Never taskkill a listener by port.
+    if sys.platform == "win32":
+        return
+
     try:
-        if sys.platform == "win32":
-            _cflags = subprocess.CREATE_NO_WINDOW
-            result = subprocess.run(
-                ["netstat", "-ano"],
-                capture_output=True, text=True, timeout=5,
-                creationflags=_cflags,
-            )
-            pids: set[int] = set()
-            for line in result.stdout.splitlines():
-                if f":{port}" in line and "LISTENING" in line:
-                    parts = line.split()
-                    if parts:
-                        try:
-                            pids.add(int(parts[-1]))
-                        except ValueError:
-                            pass
-            pids.discard(os.getpid())
-            for pid in pids:
-                try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/PID", str(pid)],
-                        capture_output=True, timeout=5,
-                        creationflags=_cflags,
-                    )
-                except Exception:
-                    pass
-        else:
-            result = subprocess.run(
-                ["lsof", "-ti", f":{port}"],
-                capture_output=True, text=True, timeout=5,
-            )
-            pids = {int(p) for p in result.stdout.split() if p.strip().isdigit()}
-            pids.discard(os.getpid())
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        result = subprocess.run(
+            ["lsof", "-ti", f":{port}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        pids = {int(p) for p in result.stdout.split() if p.strip().isdigit()}
+        pids.discard(os.getpid())
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     except Exception:
         pass
 

@@ -70,6 +70,8 @@ Outputs:
 - `dist\ExpenseAutomator\` — folder containing `ExpenseAutomator.exe`, `ms-playwright\`, and dependencies (must be kept together)
 - Run `iscc packaging\ExpenseAutomator.iss` (Inno Setup) to build `dist\ExpenseAutomator_Setup_<VERSION>.exe` if you install [Inno Setup](https://jrsoftware.org/isinfo.php)
 
+Interactive setup offers one launch on the Finish page. The app prepares Chromium on first launch. Silent setup leaves launching to its caller, including the in-app updater. The Windows release check verifies that silent setup starts no app and that launching the executable twice keeps the first server running.
+
 Published releases include the stable download filename `ExpenseAutomator_Setup.exe` alongside the versioned installer.
 
 The **Release** workflow requires both macOS and Windows to pass local recovery tests and real Qwen inference before publishing either installer. Generated receipts exercise an itemized scan, header and payment crops, and recovery of one missing total while preserving other fields. The Windows job also tests setup and cancellation in a fresh install, then reuses that install's model. The macOS job installs verified weights in a temporary directory and gives inference more time on the hosted runner without changing the app's timeout. To check Windows ahead of a release without publishing, run `gh workflow run Release -f windows_smoke_only=true`.

@@ -165,6 +165,50 @@ class DocumentImportBrowserTests(unittest.TestCase):
         self.page.route("**/*", lambda route: route.continue_()
                         if route.request.url.startswith(self.base + "/") else route.abort())
 
+    def test_first_launch_opens_settings_when_browser_storage_is_denied(self):
+        self.setup_marker.unlink()
+        self.addCleanup(self.setup_marker.touch)
+        self.page.add_init_script("""
+            for (const key of ["localStorage", "sessionStorage"]) {
+                Object.defineProperty(window, key, {
+                    configurable: true,
+                    get() { throw new DOMException("Storage blocked", "SecurityError"); }
+                });
+            }
+        """)
+        self.page.goto(self.base + "/")
+        expect(self.page).to_have_url(self.base + "/settings")
+        expect(self.page.get_by_label("Portal URL", exact=True)).to_be_editable()
+        expect(self.page.locator(".ea-view-loading")).to_be_hidden()
+        self.page.get_by_title("Switch theme").click()
+        self.page.locator("#ea-theme-item-dark").click()
+        expect(self.page.locator("html")).to_have_class(re.compile(r"\bea-dark\b"))
+
+    def test_settings_recovers_from_an_interrupted_script_download(self):
+        self.page.clock.install()
+        self.page.route("**/nicegui.js", lambda route: route.abort(), times=1)
+        self.page.goto(self.base + "/settings")
+        expect(self.page.locator(".ea-view-loading")).to_be_visible()
+        self.page.clock.fast_forward(11000)
+        expect(self.page.get_by_label("Portal URL", exact=True)).to_be_editable()
+        expect(self.page.locator(".ea-view-loading")).to_be_hidden()
+        self.assertFalse(self.page.evaluate("!!history.state?.eaRetried"))
+
+    def test_persistent_script_failure_stops_after_one_retry_and_offers_reload(self):
+        self.page.clock.install()
+        self.page.route("**/nicegui.js", lambda route: route.abort())
+        self.page.goto(self.base + "/settings")
+        with self.page.expect_event("load"):
+            self.page.clock.fast_forward(11000)
+        self.assertTrue(self.page.evaluate("!!history.state?.eaRetried"))
+        self.page.clock.fast_forward(11000)
+        reload_button = self.page.get_by_role("button", name="Reload", exact=True)
+        expect(reload_button).to_be_visible()
+        self.page.unroute("**/nicegui.js")
+        reload_button.click()
+        expect(self.page.get_by_label("Portal URL", exact=True)).to_be_editable()
+        expect(self.page.locator(".ea-view-loading")).to_be_hidden()
+
     def test_local_resource_errors_and_unrecoverable_scans_stay_visible(self):
         self.page.goto(self.base + "/test-local-limits")
         for button, cause, action in (

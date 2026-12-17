@@ -91,14 +91,19 @@ def ensure_chromium_executable(executable_path: str) -> str:
             None,
         )
         cli = driver_dir / "package" / "cli.js"
-        command = (
-            [str(node), str(cli), "install", "chromium"]
-            if node is not None and cli.is_file()
-            else [sys.executable, "-m", "playwright", "install", "chromium"]
-        )
+        if node is not None and cli.is_file():
+            command = [str(node), str(cli), "install", "chromium"]
+        elif getattr(sys, "frozen", False):
+            # sys.executable is the desktop app. Running it with -m would restart setup.
+            raise RuntimeError("The bundled Playwright installer is missing. Reinstall Expense Automator.")
+        else:
+            command = [sys.executable, "-m", "playwright", "install", "chromium"]
 
         try:
-            subprocess.run(command, check=True, text=True, capture_output=True)
+            subprocess.run(
+                command, check=True, text=True, capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
         except OSError as exc:
             raise RuntimeError(
                 "Chromium is required for browser automation but its installer could not start: "

@@ -11,6 +11,7 @@
 
 [Setup]
 AppId={{7B2C9E1A-5F4D-4E3C-2B1A-0F9E8D7C6B5A}}
+SetupMutex=ExpenseAutomatorSetup-7B2C9E1A-5F4D-4E3C-2B1A-0F9E8D7C6B5A
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -45,20 +46,11 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; Skip the install-time Chromium download during silent (auto-update) installs —
-; the app downloads it on first launch. This keeps silent upgrades fast and robust.
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-chromium"; StatusMsg: "Downloading Chromium browser engine (~150 MB)..."; Flags: runhidden skipifsilent
+; Only the interactive Finish checkbox launches the app. The updater (including
+; older releases) already relaunches it after a silent install returns.
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-; Silent (auto-update) installs get no postinstall checkbox, so relaunch the app
-; ourselves. This is what lets a looping client land on the new version and stop.
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: IsSilentInstall
 
 [Code]
-function IsSilentInstall(): Boolean;
-begin
-  Result := WizardSilent();
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   // A just-closed previous instance may still hold file locks for a moment.

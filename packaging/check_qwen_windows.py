@@ -70,6 +70,7 @@ def main() -> None:
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), OPENAI_API_KEY="",
                    NICEGUI_PORT=str(port), EXPENSE_AUTOMATOR_NATIVE="0",
                    EXPENSE_AUTOMATOR_USE_BROWSER="1", BROWSER="none")
+        process = None
         try:
             subprocess.run(
                 [str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
@@ -79,10 +80,16 @@ def main() -> None:
             exe = installed / "ExpenseAutomator.exe"
             assert exe.is_file(), "Installer did not lay down the native Windows executable"
             assert not list(installed.rglob("*.gguf")), "Model weights should not be bundled"
+            assert not any(
+                proc.info["exe"] and Path(proc.info["exe"]) == exe for proc in psutil.process_iter(["exe"])
+            ), "Silent install launched the app before the updater could relaunch it"
+            process = subprocess.Popen([str(exe)], env=env)
             for _ in range(90):
+                if process.poll() is not None:
+                    raise RuntimeError(f"The installed Windows app exited early ({process.returncode})")
                 try:
-                    with urlopen(base + "/settings", timeout=2) as response:
-                        if response.status == 200:
+                    with urlopen(base + "/api/desktop-ready", timeout=2) as response:
+                        if json.load(response).get("app") == "expense-automator":
                             break
                 except URLError:
                     time.sleep(1)
@@ -95,6 +102,10 @@ def main() -> None:
                 page = browser.new_page()
                 page.goto(base + "/settings", wait_until="domcontentloaded")
                 expect(page.get_by_role("group", name="Local Qwen setup")).to_be_visible(timeout=60000)
+                expect(page.locator(".ea-view-loading")).to_be_hidden()
+                # A second launch must exit promptly and leave this server and form intact.
+                subprocess.run([str(exe)], check=True, timeout=30, env=env)
+                assert process.poll() is None, "A second launch stopped the running server"
                 picker = page.get_by_role("dialog", name="Choose a receipt AI provider")
                 proceed = picker.get_by_role("button", name="Continue with Qwen", exact=True)
                 _verify_qwen_setup(page)
@@ -143,6 +154,10 @@ def main() -> None:
                 if log.is_file():
                     print(f"\n--- {log.name} ---\n{log.read_text(encoding='utf-8-sig', errors='replace')[-5000:]}")
             raise
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
 
 
 if __name__ == "__main__":

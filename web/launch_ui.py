@@ -2,6 +2,55 @@
 
 from html import escape
 
+# NiceGUI reads sessionStorage during bootstrap, before it can show an error.
+# A managed browser can deny storage even on loopback. Keep tab state and
+# preferences in this document only when the real store is inaccessible.
+BROWSER_STORAGE = """<script>
+for (const name of ["localStorage", "sessionStorage"]) {
+    try {
+        const storage = window[name];
+        storage.setItem("ea-storage-test", "1");
+        storage.removeItem("ea-storage-test");
+    } catch {
+        const values = new Map();
+        Object.defineProperty(window, name, {configurable: true, value: {
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => values.set(key, String(value)),
+            removeItem: key => values.delete(key),
+        }});
+    }
+}
+</script>"""
+
+
+def view_loading(active: str) -> str:
+    # Run independently of NiceGUI and DOMContentLoaded. Either can be blocked
+    # by an interrupted request for a local script during an app restart.
+    return f"""<div class="ea-view-loading" role="status">
+    <span>Opening {escape(active)}...</span>
+    <button hidden type="button" onclick="location.reload()">Reload</button>
+</div>""" + """
+<script>
+(() => {
+    const banner = document.currentScript.previousElementSibling;
+    setTimeout(() => {
+        if (document.documentElement.classList.contains("ea-view-ready")) return;
+        // Never automatically discard a mounted form. History state survives
+        // reloads, including when sessionStorage is unavailable.
+        if (!document.querySelector(".ea-header") && !history.state?.eaRetried) {
+            history.replaceState({...history.state, eaRetried: true}, "");
+            location.reload();
+            return;
+        }
+        banner.querySelector("span").textContent =
+            "This page couldn’t finish loading. Reload it or reopen Expense Automator.";
+        banner.querySelector("button").hidden = false;
+        banner.setAttribute("role", "alert");
+    }, 10000);
+})();
+</script>"""
+
+
 LAUNCH_STYLE = """<style>
 .ea-launch {
     color-scheme: light dark;

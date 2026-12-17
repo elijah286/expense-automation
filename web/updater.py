@@ -480,7 +480,7 @@ rem Grace period so Windows fully releases locks on the app files.
 ping -n 4 127.0.0.1 >NUL 2>NUL
 
 echo [%date% %time%] running installer>>"%ULOG%"
-"%INSTALLER%" /SILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{install_log}"
+"%INSTALLER%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{install_log}"
 echo [%date% %time%] installer exit code %ERRORLEVEL%>>"%ULOG%"
 
 if exist "%APPEXE%" (

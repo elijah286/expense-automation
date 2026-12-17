@@ -62,21 +62,6 @@ if __name__ == "__main__":
         with sync_playwright() as playwright_instance:
             ensure_chromium_executable(playwright_instance.chromium.executable_path)
 
-    # --install-chromium: download Chromium and exit (used by installers).
-    # Always exit 0: a download hiccup must never fail/roll back the installer.
-    # The app re-downloads Chromium on first launch if it is missing.
-    if "--install-chromium" in sys.argv:
-        try:
-            from web.env_paths import user_data_dir as _udd
-
-            _dest = _udd() / "ms-playwright"
-            _dest.mkdir(parents=True, exist_ok=True)
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_dest)
-            _install_playwright_chromium()
-        except Exception as _exc:
-            _crash_write(f"--install-chromium failed (non-fatal): {_exc}")
-        sys.exit(0)
-
     from dotenv import load_dotenv
 
     from web import startup
@@ -217,26 +202,8 @@ if __name__ == "__main__":
 
     load_dotenv(_env_file)
 
-    _crash_write("Step: importing web.app")
-    from web.app import _VERSION, _kill_existing_on_port  # noqa: E402 — triggers page registration
-
-    _crash_write("Step: importing macos_single_process_webview")
-    from web.macos_single_process_webview import (  # noqa: E402
-        patch_nicegui_server_run,
-        patch_nicegui_skip_process_pool_on_frozen_macos,
-        use_embedded_webview,
-    )
-
-    patch_nicegui_skip_process_pool_on_frozen_macos()
-    patch_nicegui_server_run(_crash_write)
-
-    _crash_write("Step: importing nicegui")
-    from nicegui import ui  # noqa: E402
-
     WEB_PORT = int(os.environ.get("NICEGUI_PORT", "8587"))
-    _kill_existing_on_port(WEB_PORT)
-
-    _crash_write(f"Step: starting NiceGUI on port {WEB_PORT}")
+    _windows_desktop = sys.platform == "win32" and is_frozen()
 
     # macOS frozen: embedded pywebview on main thread (native window, no Safari).
     # Windows frozen: launch Edge/Chrome in app mode (chromeless window).
@@ -253,31 +220,18 @@ if __name__ == "__main__":
     )
 
     # On Windows frozen builds, launch Edge in app mode for a professional look
-    _win_app_mode = (
-        sys.platform == "win32"
-        and is_frozen()
-        and not _use_native
-        and not _use_browser
-    )
+    _win_app_mode = _windows_desktop and not _use_native and not _use_browser
 
     def _open_edge_app_mode():
         """Launch Edge or Chrome in --app mode (chromeless window)."""
         import subprocess as _sp
-        import time as _time
-        import urllib.request
-        import urllib.error
-
-        # Wait for server to actually respond before launching browser
         url = f"http://127.0.0.1:{WEB_PORT}/"
-        deadline = _time.time() + 30.0
-        while _time.time() < deadline:
-            try:
-                resp = urllib.request.urlopen(url, timeout=2)
-                if resp.status == 200:
-                    break
-            except Exception:
-                pass
-            _time.sleep(0.2)
+        deadline = time.monotonic() + 30.0
+        while not server_ready(WEB_PORT):
+            if time.monotonic() >= deadline:
+                _crash_write("Desktop server did not become ready within 30 seconds")
+                return
+            time.sleep(0.2)
 
         # Try Edge first (available on all modern Windows), then Chrome
         edge_paths = [
@@ -316,6 +270,48 @@ if __name__ == "__main__":
         # Fallback: open default browser normally
         import webbrowser
         webbrowser.open(url)
+
+    if _windows_desktop:
+        from web.windows_startup import acquire_server_lock, server_ready
+
+        # Claim the port before initializing services or starting an updater.
+        # Windows releases this file lock automatically on process exit.
+        _server_lock = acquire_server_lock(user_data_dir(), WEB_PORT)
+        if _server_lock is None:
+            # Edge can close while the local server stays alive. Reopen that
+            # server on a later launch and leave an in-flight launch alone.
+            if server_ready(WEB_PORT, allow_starting=False):
+                if _win_app_mode:
+                    _open_edge_app_mode()
+                else:
+                    import webbrowser
+                    webbrowser.open(f"http://127.0.0.1:{WEB_PORT}/")
+            sys.exit(0)
+
+    _crash_write("Step: importing web.app")
+    from web.app import _VERSION, _kill_existing_on_port  # noqa: E402 — triggers page registration
+
+    _crash_write("Step: importing macos_single_process_webview")
+    from web.macos_single_process_webview import (  # noqa: E402
+        patch_nicegui_server_run,
+        patch_nicegui_skip_process_pool_on_frozen_macos,
+        use_embedded_webview,
+    )
+
+    patch_nicegui_skip_process_pool_on_frozen_macos()
+    patch_nicegui_server_run(_crash_write)
+
+    _crash_write("Step: importing nicegui")
+    from nicegui import app, ui  # noqa: E402
+
+    if _windows_desktop:
+        @app.get("/api/desktop-ready")
+        async def desktop_ready():
+            return {"app": "expense-automator", "starting": startup.get_progress() is not None}
+    else:
+        _kill_existing_on_port(WEB_PORT)
+
+    _crash_write(f"Step: starting NiceGUI on port {WEB_PORT}")
 
     # Resolve the app icon for use as favicon
     _favicon: str | Path = "💰"
