@@ -24,6 +24,7 @@ web.env_paths.user_data_dir = lambda: Path(sys.argv[1])
 import portal_expense_types
 portal_expense_types.get_expense_type_options = lambda: ["Parking", "Meals"]
 import web.app as module
+from browser.reliability import OracleDraftOption, OracleDraftReview
 from web.service import ExpenseService, ReportReadiness
 from web.exchange_rates import UsdReferenceRates
 module.svc = ExpenseService(Path(sys.argv[1]))
@@ -51,6 +52,12 @@ def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_rep
         on_status(f"Requested Oracle name: {oracle_report_name}")
     if start_new_draft:
         on_status("Starting a new Oracle draft")
+    if oracle_report_name == "Review drafts":
+        chosen = kwargs["choose_draft"](OracleDraftReview("Previous expenses", (
+            OracleDraftOption("IE100", "Office supplies", ("Status: Saved",)),
+            OracleDraftOption("IE103", "Workshop trip", ("Status: Withdrawn", "Total (USD): 52.40")),
+        )))
+        on_status(f"Selected from Oracle draft list: {chosen}")
     if not submission_released.wait(10):
         raise TimeoutError("Test did not release the report submission")
     return {"manual_expenses": {"entered": [], "warnings": []}}
@@ -220,6 +227,18 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         expect(terminal).to_contain_text("Requested Oracle name: Customer visits")
                         expect(terminal).to_contain_text("Starting a new Oracle draft")
                         expect(page.get_by_role("checkbox", name="Start a new Oracle draft")).not_to_be_checked()
+
+                        page.get_by_role("textbox", name="Oracle report name").fill("Review drafts")
+                        page.get_by_role("button", name="Submit Report", exact=True).click()
+                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
+                        _confirm_vpn_on(page)
+                        picker = page.get_by_role("dialog", name="Choose an Oracle draft", exact=True)
+                        reopen = picker.get_by_role("button", name="Reopen selected draft", exact=True)
+                        expect(reopen).to_be_disabled()
+                        picker.get_by_text("Workshop trip · Status: Withdrawn · Total (USD): 52.40 · IE103", exact=True).click()
+                        expect(reopen).to_be_enabled()
+                        reopen.click()
+                        expect(terminal).to_contain_text("Selected from Oracle draft list: IE103")
 
                         (Path(temp) / "submission_state.json").write_text(json.dumps({
                             "report_id": "", "completed": False, "report_name": "Customer visits - 2026-12-16",

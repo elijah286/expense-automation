@@ -12,6 +12,22 @@ OracleRecovery = Callable[[str, Exception], bool]
 
 
 @dataclass(frozen=True)
+class OracleDraftOption:
+    number: str
+    purpose: str
+    details: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OracleDraftReview:
+    purpose: str
+    drafts: tuple[OracleDraftOption, ...]
+
+
+OracleDraftChooser = Callable[[OracleDraftReview], str | None]
+
+
+@dataclass(frozen=True)
 class CardSelectionReview:
     matched: int
     available: int

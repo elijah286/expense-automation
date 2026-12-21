@@ -1,4 +1,4 @@
-# v1.17.16
+# v1.17.17
 
-- Skip unrelated Oracle drafts with similar shortened names and continue checking for the correct report.
-- Start a separate Oracle draft without reopening or changing an older one.
+- Choose an editable Oracle draft without typing its report number when automatic lookup cannot verify a match.
+- Compare drafts by Purpose, status, date, and total when Oracle makes those details available.

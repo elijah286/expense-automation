@@ -25,7 +25,14 @@ from typing import Any
 
 from playwright.sync_api import Error as PlaywrightError, Frame
 
-from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled
+from browser.reliability import (
+    CardSelectionReview,
+    OracleDraftChooser,
+    OracleDraftNotVerified,
+    OracleDraftOption,
+    OracleDraftReview,
+    OracleOperationCancelled,
+)
 from browser.scraper import TransactionScraper, _blob_shows_wizard_step
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 from expense_match_normalize import normalize_date_for_match, normalize_merchant
@@ -91,6 +98,7 @@ class SubmissionPayload:
     oracle_report_number: str = ""
     new_report_name: str = ""
     find_existing_report: bool = True
+    choose_draft: OracleDraftChooser | None = None
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -163,13 +171,16 @@ class ReportSubmitter(TransactionScraper):
     const update = headers.indexOf('update');
     const status = headers.indexOf('report status');
     if (name < 0 || (update < 0 && (id < 0 || status < 0))) return [];
-    return [{table, name, id, update, status, kind: update >= 0 ? 'editable' : 'submitted'}];
+    return [{table, headers, name, id, update, status, kind: update >= 0 ? 'editable' : 'submitted'}];
   });
   const candidates = reports.filter(entry => entry.kind === kind);
   if (!candidates.length) return null;
   if (candidates.length > 1) return {state: 'blocked'};
-  const {table, name, id, update, status} = candidates[0];
+  const {table, headers, name, id, update, status} = candidates[0];
   const text = (row, column) => clean(row.cells[column]?.innerText);
+  const updateControl = row => Array.from(
+    row.cells[update]?.querySelectorAll('a, button, [role="button"], input[type="image"], img[onclick]') || []
+  ).find(usable);
   const rows = Array.from(table.rows).slice(1).filter(row => visible(row) && row.cells.length > name);
 
   let nav = {};
@@ -190,6 +201,27 @@ class ReportSubmitter(TransactionScraper):
     return page;
   }
   if (action === 'inspect') return page;
+  if (action === 'list') {
+    const detailHeading = /^(?:(?:last update |creation |created |report |expense report |submitted )?date|last updated|(?:report )?status|(?:report )?total(?: amount)?|reimbursement amount)(?: \([^)]*\))?$/;
+    const columns = headers.flatMap((header, i) => detailHeading.test(header) ? [i] : []);
+    const drafts = rows.flatMap(row => {
+      const number = text(row, id).toUpperCase();
+      if (!/^[A-Z0-9][A-Z0-9-]{0,39}$/.test(number) || !updateControl(row)) return [];
+      const cell = row.cells[name];
+      const displayed = text(row, name);
+      const prefix = norm(displayed).replace(/(?:\.{3}|\u2026)$/, '').trimEnd();
+      const title = prefix && prefix !== norm(displayed) ?
+        [cell, ...cell.querySelectorAll('[title]')].map(e => clean(e.getAttribute('title')))
+          .find(value => norm(value).length > prefix.length && norm(value).startsWith(prefix)) : '';
+      const details = columns.flatMap(i => {
+        const label = clean(table.rows[0].cells[i].getAttribute('colheadertxt') || table.rows[0].cells[i].innerText);
+        const value = text(row, i);
+        return value ? [`${label}: ${value}`] : [];
+      });
+      return [{number, purpose: title || displayed, details}];
+    });
+    return {...page, state: 'listed', drafts};
+  }
 
   const wanted = norm(purpose);
   const excluded = new Set(excludedNumbers.map(norm));
@@ -215,8 +247,7 @@ class ReportSubmitter(TransactionScraper):
     const reportNumber = text(row, id);
     if (!exact && (kind !== 'editable' || !reportNumber)) return {...page, state: 'clipped'};
     if (kind === 'editable') {
-      const control = Array.from(row.cells[update]?.querySelectorAll('a, button, [role="button"], input[type="image"], img[onclick]') || [])
-        .find(usable);
+      const control = updateControl(row);
       if (!control) return {...page, state: 'blocked'};
       if (action !== 'open') return {...page, state: 'match', number: reportNumber};
       control.click();
@@ -231,8 +262,9 @@ class ReportSubmitter(TransactionScraper):
 
     def _open_matching_report(
         self, purpose: str, number: str, *, check_submitted: bool, excluded_editable: tuple[str, ...] = (),
+        choose_draft: OracleDraftChooser | None = None,
     ) -> tuple[str, str]:
-        """Find a draft to verify or edit, or confirm a matching report was submitted."""
+        """Find a matching report or offer editable drafts without opening one until selected."""
         page = self.browser_page
         if page is None:
             raise RuntimeError("Browser page not available.")
@@ -264,7 +296,7 @@ class ReportSubmitter(TransactionScraper):
                 return "absent", ""
             page.wait_for_timeout(300)
 
-        for kind in ("editable", "submitted") if check_submitted else ("editable",):
+        for kind in ("editable", "submitted") if check_submitted and not choose_draft else ("editable",):
             frame, data = find_table(kind)
             if frame is None:
                 continue
@@ -277,14 +309,21 @@ class ReportSubmitter(TransactionScraper):
 
             match: dict = {}
             clipped = False
+            drafts: dict[str, OracleDraftOption] = {}
             for _ in range(10):
-                found = read(frame, kind, "open" if number else "find")
+                found = read(frame, kind, "list" if choose_draft else ("open" if number else "find"))
                 if found is None:
                     raise RuntimeError("Oracle's expense report list disappeared. Retry from Expenses Home.")
                 data = found
                 state = data["state"]
                 if state in ("opened", "blocked") or (number and state == "submitted"):
                     return state, data.get("number", "")
+                if choose_draft:
+                    for entry in data["drafts"]:
+                        option = OracleDraftOption(entry["number"], entry["purpose"], tuple(entry["details"]))
+                        if option.number in drafts:
+                            return "blocked", ""
+                        drafts[option.number] = option
                 if state in ("match", "submitted"):
                     if match:
                         return "blocked", ""
@@ -295,6 +334,22 @@ class ReportSubmitter(TransactionScraper):
                 frame, data = move(frame, kind, data, "next")
             else:
                 raise RuntimeError("Too many Oracle report pages to verify the match. Use its report number from Expenses Home.")
+
+            if choose_draft:
+                if not drafts:
+                    return "absent", ""
+                selected = choose_draft(OracleDraftReview(purpose, tuple(drafts.values())))
+                if selected is None:
+                    raise OracleOperationCancelled("No Oracle draft selected.")
+                if selected not in drafts:
+                    raise OracleDraftNotVerified("Oracle could not verify the selected draft. No report was changed.")
+                state, opened = self._open_matching_report(purpose, selected, check_submitted=False)
+                if state != "opened":
+                    raise OracleDraftNotVerified(
+                        "The selected Oracle draft is no longer editable. No report was changed. "
+                        "Run Submit again to see the current list."
+                    )
+                return state, opened
 
             if clipped:
                 return "clipped", ""
@@ -312,6 +367,20 @@ class ReportSubmitter(TransactionScraper):
                     frame, data = move(frame, kind, data, "previous")
                 raise RuntimeError("Oracle's expense report list changed before the draft could be reopened.")
         return "absent", ""
+
+    def _return_to_expenses_home(self) -> bool:
+        if not self._detect_wizard_step():
+            return True
+        assert self.browser_page is not None
+        links = [
+            link for frame in self.browser_page.frames
+            for link in frame.get_by_role("link", name="Expenses Home", exact=True).all()
+        ]
+        if len(links) != 1:
+            return False
+        links[0].click(timeout=5000)
+        self._wait_for_oracle_page_stable(settle_ms=600)
+        return not self._detect_wizard_step()
 
     def _set_oracle_purpose(self, purpose: str, *, resuming: bool) -> str:
         field = self._visible_purpose_field()
@@ -2433,6 +2502,12 @@ class ReportSubmitter(TransactionScraper):
                     self._oracle_expand_nic_iexpenses_menu()
                     self._wait_for_oracle_page_stable(settle_ms=600)
 
+                    def record_opened(number: str) -> None:
+                        summary["is_update"] = True
+                        if number:
+                            summary["oracle_report_number"] = payload.oracle_report_number = number
+                        self.set_status(f"Reopened Oracle report {number or target} for editing.")
+
                     state, number = "absent", ""
                     rejected: set[str] = set()
                     if payload.find_existing_report or payload.require_existing_report or payload.oracle_report_number:
@@ -2459,23 +2534,11 @@ class ReportSubmitter(TransactionScraper):
                                 if not self._same_purpose(actual, purpose):
                                     self.set_status(f"Skipped Oracle report {number}: its full Purpose does not match.")
                                     rejected.add(number)
-                                    links = [
-                                        link for frame in page.frames
-                                        for link in frame.get_by_role("link", name="Expenses Home", exact=True).all()
-                                    ]
-                                    if len(links) != 1:
-                                        state = "blocked"
-                                        break
-                                    links[0].click(timeout=5000)
-                                    self._wait_for_oracle_page_stable(settle_ms=600)
-                                    if self._detect_wizard_step():
+                                    if not self._return_to_expenses_home():
                                         state = "blocked"
                                         break
                                     continue
-                            summary["is_update"] = True
-                            if number:
-                                summary["oracle_report_number"] = payload.oracle_report_number = number
-                            self.set_status(f"Reopened Oracle report {number or target} for editing.")
+                            record_opened(number)
                             return
                         else:
                             state = "blocked"
@@ -2483,6 +2546,15 @@ class ReportSubmitter(TransactionScraper):
                         (payload.require_existing_report or payload.oracle_report_number or rejected)
                         and state != "submitted"
                     ):
+                        if payload.choose_draft and self._return_to_expenses_home():
+                            state, number = self._open_matching_report(
+                                purpose, "", check_submitted=False, choose_draft=payload.choose_draft,
+                            )
+                            if state == "opened":
+                                self._wait_for_oracle_page_stable(settle_ms=600)
+                                if self._detect_wizard_step():
+                                    record_opened(number)
+                                    return
                         guidance = (
                             "Confirm the number and status on Oracle Expenses Home."
                             if payload.oracle_report_number else

@@ -56,7 +56,9 @@ from expense_lines_cache import (
     soft_delete_report,
 )
 import keychain_credentials
-from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled, OracleRecovery
+from browser.reliability import (
+    CardSelectionReview, OracleDraftChooser, OracleDraftNotVerified, OracleOperationCancelled, OracleRecovery,
+)
 from browser.runtime import BrowserWindow
 from expense_match_normalize import parse_transaction_amount
 from classification.service import vendor_expense_type
@@ -3798,6 +3800,7 @@ class ExpenseService:
         on_status: Callable[[str], None] | None = None,
         on_recovery: OracleRecovery | None = None,
         confirm_partial: Callable[[CardSelectionReview], bool] | None = None,
+        choose_draft: OracleDraftChooser | None = None,
         include_cash: bool = False,
         include_mileage: bool = False,
         oracle_report_number: str = "",
@@ -3988,6 +3991,7 @@ class ExpenseService:
             oracle_report_number=target_number,
             new_report_name=new_report_name,
             find_existing_report=find_existing_report,
+            choose_draft=None if oracle_report_number or (pending and target_number) else choose_draft,
         )
 
         def draft_identity() -> dict[str, str]:

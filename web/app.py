@@ -32,7 +32,7 @@ from PIL import Image
 
 import keychain_credentials
 import local_qwen
-from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled
+from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleDraftReview, OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_message, retry_notice
 from matching.location import merchant_place
@@ -475,7 +475,9 @@ def _ensure_update_check() -> None:
 # Background task tracking
 _task_lock = threading.Lock()
 _running_tasks: dict[str, dict[str, Any]] = {}
-_oracle_pause: tuple[str, ActivitySummary | CardSelectionReview, Future[bool]] | None = None
+_OracleIssue = ActivitySummary | CardSelectionReview | OracleDraftReview
+_OracleDecision = bool | str
+_oracle_pause: tuple[str, _OracleIssue, Future[_OracleDecision]] | None = None
 _documents_mutation_lock = asyncio.Lock()
 _RECEIPT_SCAN_TASKS = ("Receipt Analysis", "Receipt Rescan", "Scan & Match")
 
@@ -582,7 +584,7 @@ def _run_background(
         status_lines.append(message)
         issue = summarize_activity("error", str(exc), task_name, oracle_step=step)
         activity_log.emit("error", message, summary=issue)
-        if _await_oracle_decision(task_name, issue):
+        if _await_oracle_decision(task_name, issue) is True:
             _on_status(f"Retry requested: {step}")
             return True
         return False
@@ -1144,7 +1146,7 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
     ui.run_javascript(_TERMINAL_JS)
 
     seen = [count]
-    shown_pause: Future[bool] | None = None
+    shown_pause: Future[_OracleDecision] | None = None
     recovery_dialog = None
 
     def _poll():
@@ -1190,7 +1192,12 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
             status = " · ".join(details)
             if pause and decision is not None:
                 issue = pause[1]
-                status = "Paused: " + (issue.headline if isinstance(issue, ActivitySummary) else "Review card selection")
+                if isinstance(issue, ActivitySummary):
+                    status = f"Paused: {issue.headline}"
+                elif isinstance(issue, OracleDraftReview):
+                    status = "Paused: Choose an Oracle draft"
+                else:
+                    status = "Paused: Review card selection"
             update_activity(state, status)
 
         processing_items = state["processing_items"]
@@ -1216,15 +1223,16 @@ def _build_terminal(update_activity: Callable[[dict[str, Any], str], None] | Non
     ui.timer(0.5, _poll)
 
 
-def _await_oracle_decision(task_name: str, issue: ActivitySummary | CardSelectionReview) -> bool:
+def _await_oracle_decision(task_name: str, issue: _OracleIssue) -> _OracleDecision:
     global _oracle_pause
-    decision: Future[bool] = Future()
+    decision: Future[_OracleDecision] = Future()
     with _task_lock:
         _oracle_pause = (task_name, issue, decision)
     try:
         while not activity_log.is_cancel_requested():
             try:
-                return decision.result(timeout=0.25) and not activity_log.is_cancel_requested()
+                answer = decision.result(timeout=0.25)
+                return False if activity_log.is_cancel_requested() else answer
             except FutureTimeout:
                 continue
         return False
@@ -1233,17 +1241,35 @@ def _await_oracle_decision(task_name: str, issue: ActivitySummary | CardSelectio
             _oracle_pause = None
 
 
-def _show_oracle_recovery(issue: ActivitySummary | CardSelectionReview, decision: Future[bool]):
-    def respond(retry: bool) -> None:
+def _show_oracle_recovery(issue: _OracleIssue, decision: Future[_OracleDecision]):
+    def respond(answer: _OracleDecision) -> None:
         if not decision.done():
-            decision.set_result(retry)
+            decision.set_result(answer)
         dialog.close()
 
-    heading = "Review card selection" if isinstance(issue, CardSelectionReview) else "Oracle automation paused"
+    if isinstance(issue, OracleDraftReview):
+        heading = "Choose an Oracle draft"
+    elif isinstance(issue, CardSelectionReview):
+        heading = "Review card selection"
+    else:
+        heading = "Oracle automation paused"
     with ui.dialog().props(f'persistent seamless position=top aria-label="{heading}"') as dialog:
         with ui.card().classes("w-full max-w-lg gap-3"):
             ui.label(heading).classes("text-lg font-bold")
-            if isinstance(issue, CardSelectionReview):
+            if isinstance(issue, OracleDraftReview):
+                ui.label("The app couldn't verify the previous draft. No Oracle report has been changed.")
+                ui.label(f"Looking for: {issue.purpose}").classes("text-sm break-words")
+                options = {
+                    draft.number: " · ".join((draft.purpose or "No Purpose shown", *draft.details, draft.number))
+                    for draft in issue.drafts
+                }
+                with ui.column().classes("w-full gap-2 overflow-auto").style("max-height:35vh"):
+                    choice = ui.radio(options).classes("w-full").props('aria-label="Editable Oracle drafts"')
+                ui.label(
+                    "If none of these is the draft you want, cancel. You can start a new draft on Submit."
+                ).classes("text-sm")
+                action = "Reopen selected draft"
+            elif isinstance(issue, CardSelectionReview):
                 ui.label(issue.message).classes("font-semibold")
                 ui.label("These charges will stay in the app and be left out of this draft.")
                 with ui.column().classes("w-full gap-2 overflow-auto text-sm").style("max-height:35vh"):
@@ -1261,7 +1287,17 @@ def _show_oracle_recovery(issue: ActivitySummary | CardSelectionReview, decision
                 action = "Try Again"
             with ui.row().classes("w-full justify-end gap-2"):
                 ui.button("Cancel Operation", on_click=lambda: respond(False)).props("flat no-caps")
-                ui.button(action, on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
+                if isinstance(issue, OracleDraftReview):
+                    def reopen() -> None:
+                        selected = choice.value
+                        if isinstance(selected, str) and selected in options:
+                            respond(selected)
+
+                    button = ui.button(action, on_click=reopen).props("unelevated no-caps color=primary")
+                    button.set_enabled(False)
+                    choice.on_value_change(lambda event: button.set_enabled(event.value in options))
+                else:
+                    ui.button(action, on_click=lambda: respond(True)).props("unelevated no-caps color=primary")
     dialog.open()
     return dialog
 
@@ -8448,10 +8484,16 @@ def page_submit(request: Request):
                     ).classes("text-xs text-slate-500")
                 with ui.expansion("Reopen a specific Oracle draft", icon="edit_note").classes("w-full"):
                     ui.label(
-                        "Enter the report number from Oracle's Update Expense Reports table. "
-                        "Leave it blank to find the draft automatically."
+                        "Leave the number blank for automatic lookup. If the app can't verify a match, "
+                        "you can choose from Oracle's editable drafts."
                     ).classes("text-xs text-slate-500")
-                    oracle_number = ui.input("Oracle report number").props("outlined dense").classes("w-full")
+                    oracle_number = ui.input("Oracle report number", placeholder="Optional").props(
+                        "outlined dense",
+                    ).classes("w-full")
+                    ui.label(
+                        "To find the number yourself, open Expenses Home in Oracle and look in the "
+                        "Report Number column under Update Expense Reports."
+                    ).classes("text-xs text-slate-500")
                 if not pending_sub:
                     new_draft = ui.checkbox("Start a new Oracle draft").props("dense").classes("mt-2")
                     ui.label("Use this to leave existing drafts untouched, even if the app remembers one.").classes(
@@ -8631,10 +8673,15 @@ def page_submit(request: Request):
         ):
             activity_log.emit("step", f"Preparing Oracle report: {report_name}")
 
+            def choose_draft(review: OracleDraftReview) -> str | None:
+                choice = _await_oracle_decision("Report Submission", review)
+                return choice if isinstance(choice, str) else None
+
             def _do_submission(on_status, on_recovery):
                 result = svc.run_submission(
                     report_id, on_status=on_status, on_recovery=on_recovery,
-                    confirm_partial=lambda review: _await_oracle_decision("Report Submission", review),
+                    confirm_partial=lambda review: _await_oracle_decision("Report Submission", review) is True,
+                    choose_draft=choose_draft,
                     include_cash=include_cash, include_mileage=include_mileage,
                     oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
                     start_new_draft=start_new_draft,

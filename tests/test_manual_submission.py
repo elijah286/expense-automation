@@ -320,6 +320,66 @@ class ManualEntryBrowserTests(unittest.TestCase):
                 self.assertFalse(payload.oracle_report_number)
                 submitter._on_recovery.assert_not_called()
 
+    def test_draft_picker_lists_editable_reports_and_reopens_only_a_confirmed_current_selection(self):
+        for action in ("select", "cancel", "stale"):
+            with self.subTest(action=action):
+                self.page.set_content("""
+                    <button onclick="actions.push('create')">Create Expense Report</button>
+                    <div id="drafts"></div>
+                    <script>
+                        window.actions = [];
+                        window.stale = false;
+                        function show(second) {
+                            const title = second
+                                ? '<span title="Expense Report 2026-12-17">Expense Report 2026-12-...</span>'
+                                : 'Expense Report 2026-12-...';
+                            const id = second ? 'IE102' : 'IE100';
+                            drafts.innerHTML = `
+                              <button onclick="show(${!second})">${second ? 'Previous' : 'Next'} 5</button>
+                              <table>
+                                  <tr><th>Report Number</th><th>Status</th><th>Report Date</th>
+                                      <th>Total (USD)</th><th>Purpose</th><th>Update</th></tr>
+                                  <tr><td>${id}</td><td>Withdrawn</td><td>17-Dec-2026</td><td>52.40</td><td>${title}</td>
+                                      <td><button ${second && stale ? 'disabled' : ''}
+                                          onclick="actions.push('${id}'); drafts.textContent = 'Step 1 of 6'">
+                                          Update
+                                      </button></td></tr>
+                                  <tr><td>IE199</td><td>Saved</td><td>18-Dec-2026</td><td>12.40</td><td>Other trip</td>
+                                      <td><button disabled>Update</button></td></tr>
+                              </table>`;
+                        }
+                        show(false);
+                    </script>
+                """)
+                submitter = self.report_submitter()
+
+                def choose(review):
+                    self.assertEqual(self.page.evaluate("window.actions"), [])
+                    self.assertEqual([draft.number for draft in review.drafts], ["IE100", "IE102"])
+                    last = review.drafts[-1]
+                    self.assertEqual(last.purpose, "Expense Report 2026-12-17")
+                    self.assertEqual(last.details, ("Status: Withdrawn", "Report Date: 17-Dec-2026", "Total (USD): 52.40"))
+                    if action == "stale":
+                        self.page.evaluate("() => { window.stale = true; show(true); }")
+                    return None if action == "cancel" else last.number
+
+                payload = SubmissionPayload(
+                    "Expense Report 2026-12-17-123456abcdef", "Manager", require_existing_report=True,
+                    choose_draft=choose,
+                )
+                if action == "select":
+                    result = submitter.submit("https://oracle.example.test", payload)
+                    self.assertTrue(result["is_update"])
+                    self.assertEqual(payload.oracle_report_number, "IE102")
+                    self.assertEqual(self.page.evaluate("window.actions"), ["IE102"])
+                else:
+                    error = OracleOperationCancelled if action == "cancel" else OracleDraftNotVerified
+                    with self.assertRaises(error):
+                        submitter.submit("https://oracle.example.test", payload)
+                    submitter._execute_wizard_steps.assert_not_called()
+                    self.assertFalse(payload.oracle_report_number)
+                    self.assertEqual(self.page.evaluate("window.actions"), [])
+
     def test_fresh_draft_does_not_update_another_report_with_the_same_title(self):
         self.page.set_content("""
             <button onclick="document.body.innerText = 'Step 1 of 6'">Create Expense Report</button>
