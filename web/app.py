@@ -8441,7 +8441,8 @@ def page_submit(request: Request):
                         "outlined dense",
                     ).classes("w-full mt-4")
                     ui.label(
-                        "New drafts use this name followed by today's date. Existing drafts keep their saved Purpose."
+                        "New drafts shorten long names to fit Oracle and keep today's date. "
+                        "Existing drafts keep their saved Purpose."
                     ).classes("text-xs text-slate-500")
                 with ui.expansion("Reopen a specific Oracle draft", icon="edit_note").classes("w-full"):
                     ui.label(

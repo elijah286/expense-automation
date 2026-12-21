@@ -3812,7 +3812,7 @@ class ExpenseService:
         starts from Oracle's report list. An earlier draft is matched by Oracle
         report number when known, or by its exact purpose.
         """
-        from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
+        from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload, shorten_oracle_purpose
         from browser.manual_entry import ManualSubmissionLine
 
         raw = self._load_settings_raw()
@@ -3928,7 +3928,9 @@ class ExpenseService:
 
         named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
         state: dict[str, Any] = {"report_id": report_id}
-        new_report_name = f"{oracle_report_name.strip() or scope_name} - {date.today().isoformat()}"
+        new_report_name = shorten_oracle_purpose(
+            f"{oracle_report_name.strip() or scope_name} - {date.today().isoformat()}"
+        )
         report_name = new_report_name
         target_number = oracle_report_number or (previous_number if named_report else "")
         previous_name = previous.get("report_name") if previous else None

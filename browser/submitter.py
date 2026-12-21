@@ -34,6 +34,29 @@ from receipt_html import HTML_RECEIPT_EXTENSIONS, render_html_receipt_pdf
 from receipt_previews import PDF_RENDERER
 
 APP_DIR = Path.home() / ".expense-automator"
+_ORACLE_PURPOSE_LIMIT = 30
+
+
+def shorten_oracle_purpose(purpose: str, *, field_max_length: int = -1) -> str:
+    """Keep new titles compact for Oracle's report list, without losing the date."""
+    limit = min(_ORACLE_PURPOSE_LIMIT, field_max_length) if field_max_length >= 0 else _ORACLE_PURPOSE_LIMIT
+    purpose = " ".join(purpose.split())
+    if not purpose:
+        raise RuntimeError("The Oracle report name cannot be blank.")
+    if len(purpose.encode("utf-16-le")) <= 2 * limit:
+        return purpose
+
+    dated = re.search(r" - [0-9]{4}-[0-9]{2}-[0-9]{2}$", purpose)
+    name = purpose[:dated.start()] if dated else purpose
+    suffix = dated.group() if dated else ""
+    available = max(0, limit - len(suffix))
+    # HTML maxlength counts UTF-16 code units.
+    prefix = name.encode("utf-16-le")[:2 * available].decode("utf-16-le", errors="ignore")
+    if not prefix:
+        raise RuntimeError(f"Oracle's Purpose limit of {limit} characters is too short for the report name.")
+    if len(prefix) < len(name) and name[len(prefix)] != " ":
+        prefix = prefix.rpartition(" ")[0] or prefix
+    return prefix.rstrip() + suffix
 
 
 @dataclass
@@ -288,14 +311,26 @@ class ReportSubmitter(TransactionScraper):
         return "absent", ""
 
     def _wizard_purpose_matches(self, purpose: str) -> bool:
-        assert self.browser_page is not None
-        fields = []
-        for frame in self.browser_page.frames:
-            labeled, named = self._purpose_field_locators(frame)
-            fields.extend(labeled.or_(named).and_(frame.locator("input:visible, textarea:visible")).all())
-        if len(fields) != 1:
-            return False
-        return " ".join(fields[0].input_value(timeout=1200).lower().split()) == " ".join(purpose.lower().split())
+        field = self._visible_purpose_field()
+        return field is not None and self._same_purpose(field.input_value(timeout=1200), purpose)
+
+    def _set_oracle_purpose(self, purpose: str, *, resuming: bool) -> str:
+        field = self._visible_purpose_field()
+        if field is None:
+            raise RuntimeError("Could not identify a unique visible Purpose field in Oracle.")
+        if resuming and (current := field.input_value(timeout=1200)).strip():
+            if not self._same_purpose(current, purpose):
+                raise RuntimeError(
+                    "The open Oracle wizard has a different Purpose. Confirm the exact Oracle report "
+                    "number and reopen the draft from Submit."
+                )
+            return purpose
+
+        purpose = shorten_oracle_purpose(purpose, field_max_length=field.evaluate("(el) => el.maxLength"))
+        self.set_status(f"Setting purpose: {purpose}")
+        if not self.fill_purpose_in_any_frame(purpose, target=field):
+            raise RuntimeError("Oracle did not retain the full Purpose. Check the Purpose field and retry.")
+        return purpose
 
     # ------------------------------------------------------------------
     # Step 2 — select / deselect credit-card transactions
@@ -2159,9 +2194,9 @@ class ReportSubmitter(TransactionScraper):
                     )
                 self._wait_for_oracle_page_stable(settle_ms=500)
 
-                self.set_status(f"Setting purpose: {purpose}")
-                if not self.fill_purpose_in_any_frame(purpose):
-                    raise RuntimeError("Oracle did not retain the full Purpose. Check the field and the report name's length.")
+                payload.report_name = self._set_oracle_purpose(
+                    purpose, resuming=bool(summary.get("resumed_from_step")),
+                )
                 self.browser_page.wait_for_timeout(800)
 
                 self._set_oracle_approver(payload.approver)
@@ -2446,7 +2481,7 @@ class ReportSubmitter(TransactionScraper):
             while True:
                 try:
                     self._execute_wizard_steps(
-                        start_from_step, purpose, payload, summary,
+                        start_from_step, payload.report_name or purpose, payload, summary,
                     )
                     break
                 except OracleOperationCancelled:

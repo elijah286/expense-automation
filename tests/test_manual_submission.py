@@ -294,6 +294,33 @@ class ManualEntryBrowserTests(unittest.TestCase):
         self.assertFalse(submitter.fill_purpose_in_any_frame("Customer visits - 2026-12-16"))
         self.assertEqual(self.page.get_by_label("Purpose").input_value(), "Customer visits")
 
+    def test_step1_enforces_the_live_purpose_limit_without_renaming_a_resumed_draft(self):
+        for name, old_value, expected in (
+            ("Tokyo \U0001f695 hotel - 2026-12-16", "", "Tokyo \U0001f695 - 2026-12-16"),
+            ("Expense Report 2026-12-16-12345678", "Expense Report 2026-12-16-12345678",
+             "Expense Report 2026-12-16-12345678"),
+        ):
+            with self.subTest(resuming=bool(old_value)):
+                self.page.set_content(f"""
+                    <div>Step 1 of 6</div>
+                    <select><option>Travel</option></select>
+                    <label for="purpose">Purpose</label>
+                    <input id="purpose" maxlength="26" value="{old_value}">
+                """)
+                submitter = self.report_submitter()
+                submitter._set_oracle_approver = Mock()
+                submitter._save_and_advance_step1 = Mock()
+                submitter.wait_for_step2_credit_card_transactions = Mock(side_effect=RuntimeError("Step 2 reached"))
+                payload = SubmissionPayload(name, "Manager")
+                summary = {"resumed_from_step": 1} if old_value else {}
+
+                with self.assertRaisesRegex(RuntimeError, "Step 2 reached"):
+                    ReportSubmitter._execute_wizard_steps(submitter, 1, name, payload, summary)
+
+                submitter._save_and_advance_step1.assert_called_once()
+                self.assertEqual(self.page.get_by_label("Purpose").input_value(), expected)
+                self.assertEqual(payload.report_name, expected)
+
     def test_verified_submitted_report_allows_a_new_draft_but_not_unknown_status(self):
         for portal_status, can_create in (("Pending Manager Approval", True), ("Withdrawn", False)):
             with self.subTest(status=portal_status):
@@ -856,6 +883,22 @@ class SubmissionServiceTests(unittest.TestCase):
         reopened = self.submitter.submit.call_args.args[1]
         self.assertEqual(reopened.report_name, first.report_name)
         self.assertTrue(reopened.require_existing_report)
+
+    def test_new_drafts_bound_custom_and_local_names_without_changing_the_local_report(self):
+        local_name = "Regional planning conference and other sessions"
+        self.service.rename_expense_report_group(self.group.id, local_name)
+        with patch("web.service.date") as clock:
+            clock.today.return_value = date(2026, 12, 16)
+            self.service.run_submission("", oracle_report_name=" Customer  visits across multiple cities ")
+            ungrouped = self.submitter.submit.call_args.args[1]
+            self.service.run_submission(self.group.id)
+            named = self.submitter.submit.call_args.args[1]
+
+        self.assertEqual(ungrouped.report_name, "Customer visits - 2026-12-16")
+        self.assertEqual(named.report_name, "Regional planning - 2026-12-16")
+        self.assertEqual(named.new_report_name, named.report_name)
+        self.assertEqual(self.service._load_submission_state()["report_name"], named.report_name)
+        self.assertEqual(self.service.get_expense_report_groups()[0].name, local_name)
 
     def test_reopening_a_prepared_selection_uses_the_saved_purpose_and_cards(self):
         lines, _ = load_expense_lines_cache(self.root)

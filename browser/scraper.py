@@ -920,48 +920,44 @@ class TransactionScraper:
             ),
         )
 
-    def fill_purpose_in_any_frame(self, value: str) -> bool:
-        if not self.browser_page:
-            return False
-        wanted = re.sub(r"\s+", " ", str(value or "").strip()).lower()
+    def _visible_purpose_field(self) -> Locator | None:
+        if self.browser_page is None:
+            return None
+        fields = []
         for frame in self.browser_page.frames:
-            try:
-                for locator in self._purpose_field_locators(frame):
-                    if locator.count() > 0:
-                        target = locator.first
-                        target.click(timeout=5000)
-                        current = ""
-                        try:
-                            current = target.input_value(timeout=1200) or ""
-                        except Exception:
-                            current = target.text_content(timeout=1200) or ""
-                        have = re.sub(r"\s+", " ", str(current).strip()).lower()
-                        if wanted and have == wanted:
-                            return True
-                        target.fill(value, timeout=5000)
-                        target.dispatch_event("input")
-                        target.dispatch_event("change")
-                        target.press("Tab")
-                        self.browser_page.wait_for_timeout(600)
+            labeled, named = self._purpose_field_locators(frame)
+            fields.extend(labeled.or_(named).and_(frame.locator("input:visible, textarea:visible")).all())
+        return fields[0] if len(fields) == 1 else None
 
-                        # Verify value committed; Oracle ADF PPR can clear it
-                        try:
-                            verify = target.input_value(timeout=1200) or ""
-                        except Exception:
-                            verify = ""
-                        if not verify.strip():
-                            target.click(timeout=5000)
-                            target.press_sequentially(
-                                value, delay=30, timeout=10000
-                            )
-                            target.press("Tab")
-                            self.browser_page.wait_for_timeout(600)
-                            verify = target.input_value(timeout=1200)
-                        if re.sub(r"\s+", " ", verify.strip()).lower() == wanted:
-                            return True
-            except Exception:
-                continue
-        return False
+    @staticmethod
+    def _same_purpose(actual: str, expected: str) -> bool:
+        return " ".join(actual.lower().split()) == " ".join(expected.lower().split())
+
+    def fill_purpose_in_any_frame(self, value: str, *, target: Locator | None = None) -> bool:
+        if self.browser_page is None:
+            return False
+        if target is None:
+            target = self._visible_purpose_field()
+        if target is None:
+            return False
+        target.click(timeout=5000)
+        if self._same_purpose(target.input_value(timeout=1200), value):
+            return True
+        target.fill(value, timeout=5000)
+        target.dispatch_event("input")
+        target.dispatch_event("change")
+        target.press("Tab")
+        self.browser_page.wait_for_timeout(600)
+
+        # Oracle's partial page refresh can clear the field.
+        verify = target.input_value(timeout=1200)
+        if not verify.strip():
+            target.click(timeout=5000)
+            target.press_sequentially(value, delay=30, timeout=10000)
+            target.press("Tab")
+            self.browser_page.wait_for_timeout(600)
+            verify = target.input_value(timeout=1200)
+        return self._same_purpose(verify, value)
 
     _APPROVER_DOM_MARK = "data-rpa-approver-target"
 
