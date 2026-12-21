@@ -38,6 +38,7 @@ from playwright.sync_api import (
 )
 
 from browser.reliability import (
+    OracleDraftNotVerified,
     OracleOperationCancelled,
     OracleRecovery,
     RetryPolicy,
@@ -158,7 +159,7 @@ class TransactionScraper:
                 raise OracleOperationCancelled("Oracle operation cancelled.")
             try:
                 return action()
-            except OracleOperationCancelled:
+            except (OracleOperationCancelled, OracleDraftNotVerified):
                 raise
             except Exception as exc:
                 if not self._request_recovery(step, exc):

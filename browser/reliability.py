@@ -29,6 +29,10 @@ class OracleOperationCancelled(RuntimeError):
     """The user cancelled a paused Oracle operation."""
 
 
+class OracleDraftNotVerified(RuntimeError):
+    """Draft recovery needs an explicit choice on Submit, not an in-browser retry."""
+
+
 @dataclass(frozen=True)
 class RetryPolicy:
     max_attempts: int = 3

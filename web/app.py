@@ -32,7 +32,7 @@ from PIL import Image
 
 import keychain_credentials
 import local_qwen
-from browser.reliability import CardSelectionReview, OracleOperationCancelled
+from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled
 from browser.runtime import BrowserWindow, BrowserWindowBounds
 from local_qwen import LOCAL_WARNING_PREFIX, LocalScanCancelled, local_resource_message, retry_notice
 from matching.location import merchant_place
@@ -640,6 +640,8 @@ def _run_background(
             _write_run_log("failed")
             if cancel_event is not None:
                 _call_on_ui(_show_local_issue, f"{task_name} stopped", [message, *local_warnings])
+            elif isinstance(exc, OracleDraftNotVerified):
+                _call_on_ui(ui.notify, f"{issue.headline} {issue.guidance}".strip(), type="negative", timeout=15000)
             elif receipt_job:
                 if _is_llm_connection_error(exc):
                     _call_on_ui(_open_llm_connection_dialog, "See Activity for details.")
@@ -8434,7 +8436,7 @@ def page_submit(request: Request):
                                     with ui.element("td"):
                                         ui.label(item.issue).classes("font-medium text-red-600")
 
-            oracle_number = oracle_name = None
+            oracle_number = oracle_name = new_draft = None
             if r.total_lines > 0 and (r.submittable or pending_sub):
                 if not named_report:
                     oracle_name = ui.input("Oracle report name", placeholder="Client visits").props(
@@ -8450,6 +8452,11 @@ def page_submit(request: Request):
                         "Leave it blank to find the draft automatically."
                     ).classes("text-xs text-slate-500")
                     oracle_number = ui.input("Oracle report number").props("outlined dense").classes("w-full")
+                if not pending_sub:
+                    new_draft = ui.checkbox("Start a new Oracle draft").props("dense").classes("mt-2")
+                    ui.label("Use this to leave existing drafts untouched, even if the app remembers one.").classes(
+                        "text-xs text-slate-500"
+                    )
 
             # ---- Action buttons ----
             with ui.row().classes("items-center gap-2 mt-4"):
@@ -8534,10 +8541,15 @@ def page_submit(request: Request):
             report_id: str, report_name: str, *, manual_acknowledged: bool = False,
             include_cash: bool = False, include_mileage: bool = False,
             oracle_report_number: str = "", oracle_report_name: str = "",
+            start_new_draft: bool = False,
         ):
             if not manual_acknowledged:
                 oracle_report_number = (oracle_number.value or "").strip() if oracle_number is not None else ""
                 oracle_report_name = (oracle_name.value or "").strip() if oracle_name is not None else ""
+                start_new_draft = new_draft is not None and new_draft.value
+                if start_new_draft and oracle_report_number:
+                    ui.notify("Choose either an Oracle report number or Start a new Oracle draft.", type="negative")
+                    return
                 try:
                     has_manual = bool(svc.list_submission_manual_drafts(report_id))
                 except (ValueError, OSError) as exc:
@@ -8560,6 +8572,7 @@ def page_submit(request: Request):
                             await _do_submit(
                                 report_id, report_name, manual_acknowledged=True,
                                 oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
+                                start_new_draft=start_new_draft,
                             )
 
                         async def _include_selected():
@@ -8568,6 +8581,7 @@ def page_submit(request: Request):
                                 report_id, report_name, manual_acknowledged=True,
                                 include_cash=cash_option.value, include_mileage=mileage_option.value,
                                 oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
+                                start_new_draft=start_new_draft,
                             )
 
                         with ui.row().classes("justify-end w-full"):
@@ -8607,11 +8621,13 @@ def page_submit(request: Request):
             _trigger_submission_automation(
                 report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
                 oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
+                start_new_draft=start_new_draft,
             )
 
         def _trigger_submission_automation(
             report_id: str, report_name: str, *, include_cash: bool = False,
             include_mileage: bool = False, oracle_report_number: str = "", oracle_report_name: str = "",
+            start_new_draft: bool = False,
         ):
             activity_log.emit("step", f"Preparing Oracle report: {report_name}")
 
@@ -8621,6 +8637,7 @@ def page_submit(request: Request):
                     confirm_partial=lambda review: _await_oracle_decision("Report Submission", review),
                     include_cash=include_cash, include_mileage=include_mileage,
                     oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
+                    start_new_draft=start_new_draft,
                 )
                 manual = result.get("manual_expenses", {})
                 for warning in manual.get("warnings", []):
@@ -8641,7 +8658,7 @@ def page_submit(request: Request):
                         type="warning", timeout=15000,
                     )
 
-            _run_background(
+            worker = _run_background(
                 "Report Submission",
                 _do_submission,
                 "Draft saved in Oracle. Review and submit it yourself in Oracle.",
@@ -8649,6 +8666,8 @@ def page_submit(request: Request):
                 oracle=True,
                 target=_activity_target("/submit", report_id),
             )
+            if worker and start_new_draft and new_draft is not None:
+                new_draft.set_value(False)
 
         def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
             excluded = svc.excluded_report_line_count(report_id)

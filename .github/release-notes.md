@@ -1,4 +1,4 @@
-# v1.17.15
+# v1.17.16
 
-- Shorten long names for new Oracle drafts to fit the Purpose field while keeping the date.
-- Leave local report names and existing Oracle drafts unchanged.
+- Skip unrelated Oracle drafts with similar shortened names and continue checking for the correct report.
+- Start a separate Oracle draft without reopening or changing an older one.

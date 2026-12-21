@@ -56,7 +56,7 @@ from expense_lines_cache import (
     soft_delete_report,
 )
 import keychain_credentials
-from browser.reliability import CardSelectionReview, OracleOperationCancelled, OracleRecovery
+from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled, OracleRecovery
 from browser.runtime import BrowserWindow
 from expense_match_normalize import parse_transaction_amount
 from classification.service import vendor_expense_type
@@ -3802,6 +3802,7 @@ class ExpenseService:
         include_mileage: bool = False,
         oracle_report_number: str = "",
         oracle_report_name: str = "",
+        start_new_draft: bool = False,
     ) -> dict[str, Any]:
         """Prepare the selected transactions in Oracle for the user to submit.
 
@@ -3828,6 +3829,8 @@ class ExpenseService:
         oracle_report_number = oracle_report_number.strip().upper()
         if oracle_report_number and not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,39}", oracle_report_number):
             raise RuntimeError("Enter the exact Oracle report number using only letters, numbers, and hyphens.")
+        if start_new_draft and oracle_report_number:
+            raise RuntimeError("Choose either an Oracle report number or Start a new Oracle draft.")
 
         lines_cache, _ = load_expense_lines_cache(self.app_dir)
         scope = self._submission_scope(report_id, lines_cache)
@@ -3917,6 +3920,10 @@ class ExpenseService:
 
         previous = self._submission_state_for_report(report_id)
         pending = previous if previous and not previous.get("completed") else None
+        if start_new_draft:
+            if pending:
+                raise RuntimeError("Use Discard & Start Fresh before starting a new Oracle draft.")
+            previous = None
         previous_number = previous.get("oracle_report_number", "") if previous else ""
         same_target = not (oracle_report_number and previous_number and oracle_report_number != previous_number)
         if pending and not same_target:
@@ -4035,7 +4042,7 @@ class ExpenseService:
                     from web.activity_log import activity_log
                     activity_log.emit("warning", f"Could not record the local time estimate for this report: {exc}")
             return result
-        except OracleOperationCancelled:
+        except (OracleOperationCancelled, OracleDraftNotVerified):
             raise
         except Exception as exc:
             cdp_url = getattr(submitter, "_cdp_http_url", None)

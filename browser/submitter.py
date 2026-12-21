@@ -25,7 +25,7 @@ from typing import Any
 
 from playwright.sync_api import Error as PlaywrightError, Frame
 
-from browser.reliability import CardSelectionReview, OracleOperationCancelled
+from browser.reliability import CardSelectionReview, OracleDraftNotVerified, OracleOperationCancelled
 from browser.scraper import TransactionScraper, _blob_shows_wizard_step
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
 from expense_match_normalize import normalize_date_for_match, normalize_merchant
@@ -151,7 +151,7 @@ class ReportSubmitter(TransactionScraper):
     # ------------------------------------------------------------------
 
     _ORACLE_REPORT_TABLE_JS = r"""
-({purpose, number, kind, action, expectedToken}) => {
+({purpose, number, kind, action, expectedToken, excludedNumbers}) => {
   const clean = t => (t || '').replace(/\s+/g, ' ').trim();
   const norm = t => clean(t).toLowerCase();
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
@@ -192,6 +192,7 @@ class ReportSubmitter(TransactionScraper):
   if (action === 'inspect') return page;
 
   const wanted = norm(purpose);
+  const excluded = new Set(excludedNumbers.map(norm));
   // Oracle may send only the truncated Purpose, not the full value in a tooltip.
   const clippedPrefix = row => {
     const value = norm(text(row, name));
@@ -199,6 +200,7 @@ class ReportSubmitter(TransactionScraper):
   };
   const matches = rows.flatMap(row => {
     if (number) return norm(text(row, id)) === norm(number) ? [{row, exact: true}] : [];
+    if (kind === 'editable' && excluded.has(norm(text(row, id)))) return [];
     const prefix = clippedPrefix(row);
     if (!prefix) return wanted && norm(text(row, name)) === wanted ? [{row, exact: true}] : [];
     if (!wanted.startsWith(prefix)) return [];
@@ -228,7 +230,7 @@ class ReportSubmitter(TransactionScraper):
 """
 
     def _open_matching_report(
-        self, purpose: str, number: str, *, check_submitted: bool,
+        self, purpose: str, number: str, *, check_submitted: bool, excluded_editable: tuple[str, ...] = (),
     ) -> tuple[str, str]:
         """Find a draft to verify or edit, or confirm a matching report was submitted."""
         page = self.browser_page
@@ -243,7 +245,8 @@ class ReportSubmitter(TransactionScraper):
 
         def read(frame: Frame, kind: str, action: str, *, expected_token: str | None = None) -> dict | None:
             return frame.evaluate(self._ORACLE_REPORT_TABLE_JS, {
-                "purpose": purpose, "number": number, "kind": kind, "action": action, "expectedToken": expected_token,
+                "purpose": purpose, "number": number, "kind": kind, "action": action,
+                "expectedToken": expected_token, "excludedNumbers": excluded_editable,
             })
 
         def move(frame: Frame, kind: str, data: dict, direction: str) -> tuple[Frame, dict]:
@@ -309,10 +312,6 @@ class ReportSubmitter(TransactionScraper):
                     frame, data = move(frame, kind, data, "previous")
                 raise RuntimeError("Oracle's expense report list changed before the draft could be reopened.")
         return "absent", ""
-
-    def _wizard_purpose_matches(self, purpose: str) -> bool:
-        field = self._visible_purpose_field()
-        return field is not None and self._same_purpose(field.input_value(timeout=1200), purpose)
 
     def _set_oracle_purpose(self, purpose: str, *, resuming: bool) -> str:
         field = self._visible_purpose_field()
@@ -2379,6 +2378,7 @@ class ReportSubmitter(TransactionScraper):
         """
         succeeded = False
         cancelled = False
+        draft_not_verified = False
         summary: dict[str, Any] = {
             "is_update": False,
             "transactions_selected": 0,
@@ -2434,37 +2434,63 @@ class ReportSubmitter(TransactionScraper):
                     self._wait_for_oracle_page_stable(settle_ms=600)
 
                     state, number = "absent", ""
+                    rejected: set[str] = set()
                     if payload.find_existing_report or payload.require_existing_report or payload.oracle_report_number:
                         self.set_status(f"Checking for existing report {target}…")
-                        state, number = self._open_matching_report(
-                            purpose, payload.oracle_report_number, check_submitted=payload.require_existing_report,
-                        )
-                    if state in ("opened", "verify"):
-                        self._wait_for_oracle_page_stable(settle_ms=600)
-                        if not self._detect_wizard_step():
-                            self._check_oracle_validation()
-                            raise RuntimeError(f"Oracle did not open the report wizard for {target}.")
-                        if state == "verify" and not self._wizard_purpose_matches(purpose):
-                            raise RuntimeError(
-                                f"Oracle shortened the Purpose for {number}, and its full Purpose in the wizard "
-                                "could not be verified. No changes were made. Confirm the exact Oracle report "
-                                "number under Update Expense Reports, then enter it on the Submit page."
+                        for _ in range(10):
+                            state, number = self._open_matching_report(
+                                purpose, payload.oracle_report_number,
+                                check_submitted=bool(payload.require_existing_report or payload.oracle_report_number),
+                                excluded_editable=tuple(rejected),
                             )
-                        summary["is_update"] = True
-                        if number:
-                            summary["oracle_report_number"] = payload.oracle_report_number = number
-                        self.set_status(f"Reopened Oracle report {number or target} for editing.")
-                        return
-                    if state in ("clipped", "blocked") or (payload.require_existing_report and state != "submitted"):
+                            if state not in ("opened", "verify"):
+                                break
+                            self._wait_for_oracle_page_stable(settle_ms=600)
+                            step = self._detect_wizard_step()
+                            if not step:
+                                self._check_oracle_validation()
+                                raise RuntimeError(f"Oracle did not open the report wizard for {target}.")
+                            if state == "verify":
+                                field = self._visible_purpose_field() if step == 1 else None
+                                actual = field.input_value(timeout=1200) if field is not None else ""
+                                if not actual.strip():
+                                    state = "clipped"
+                                    break
+                                if not self._same_purpose(actual, purpose):
+                                    self.set_status(f"Skipped Oracle report {number}: its full Purpose does not match.")
+                                    rejected.add(number)
+                                    links = [
+                                        link for frame in page.frames
+                                        for link in frame.get_by_role("link", name="Expenses Home", exact=True).all()
+                                    ]
+                                    if len(links) != 1:
+                                        state = "blocked"
+                                        break
+                                    links[0].click(timeout=5000)
+                                    self._wait_for_oracle_page_stable(settle_ms=600)
+                                    if self._detect_wizard_step():
+                                        state = "blocked"
+                                        break
+                                    continue
+                            summary["is_update"] = True
+                            if number:
+                                summary["oracle_report_number"] = payload.oracle_report_number = number
+                            self.set_status(f"Reopened Oracle report {number or target} for editing.")
+                            return
+                        else:
+                            state = "blocked"
+                    if state in ("clipped", "blocked") or (
+                        (payload.require_existing_report or payload.oracle_report_number or rejected)
+                        and state != "submitted"
+                    ):
                         guidance = (
                             "Confirm the number and status on Oracle Expenses Home."
                             if payload.oracle_report_number else
-                            "If the Purpose is shortened or shared, cancel and enter the exact Oracle report number "
-                            "on the Submit page."
+                            "Enter the exact Oracle report number on Submit, or explicitly start a new draft there."
                         )
-                        raise RuntimeError(
-                            f"Oracle could not reopen {target} for editing. Check Update Expense Reports. "
-                            + guidance
+                        raise OracleDraftNotVerified(
+                            f"Oracle could not reopen {target} for editing. {guidance}\n"
+                            "No report was changed. Check Update Expense Reports on Oracle Expenses Home."
                         )
                     if state == "submitted":
                         self.set_status(f"Report {target} was already submitted. Preparing a new draft with available charges.")
@@ -2525,6 +2551,9 @@ class ReportSubmitter(TransactionScraper):
         except OracleOperationCancelled:
             cancelled = True
             raise
+        except OracleDraftNotVerified:
+            draft_not_verified = True
+            raise
         finally:
             if cancelled:
                 self.set_status("Report automation cancelled. No report was submitted by the app.")
@@ -2532,7 +2561,7 @@ class ReportSubmitter(TransactionScraper):
                 self.set_status(
                     "Automation complete — Chromium remains open for review."
                 )
-            elif keep_browser_on_error:
+            elif keep_browser_on_error and not draft_not_verified:
                 self.set_status(
                     "Submission did not complete — click Submit again to "
                     "resume, or close the browser to start over."

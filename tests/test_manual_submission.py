@@ -12,7 +12,7 @@ import pymupdf
 from playwright.sync_api import sync_playwright
 
 from browser.manual_entry import ManualCleanupError, ManualSubmissionLine, OracleManualEntry
-from browser.reliability import OracleOperationCancelled
+from browser.reliability import OracleDraftNotVerified, OracleOperationCancelled
 from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
 from expense_lines_cache import (
     load_expense_lines_cache, load_receipt_line_matches,
@@ -260,15 +260,65 @@ class ManualEntryBrowserTests(unittest.TestCase):
                     self.assertEqual(payload.oracle_report_number, "IE101")
                     self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (1, purpose))
                 else:
-                    recover = Mock(side_effect=[True, False])
+                    recover = Mock(return_value=False)
                     submitter._on_recovery = recover
-                    with self.assertRaises(OracleOperationCancelled):
+                    with self.assertRaisesRegex(RuntimeError, "exact Oracle report number"):
                         submitter.submit("https://oracle.example.test", payload)
-                    self.assertIn("full Purpose", str(recover.call_args_list[0].args[1]))
-                    self.assertIn("Expenses Home", str(recover.call_args_list[1].args[1]))
+                    recover.assert_not_called()
                     self.assertFalse(payload.oracle_report_number)
                     submitter._execute_wizard_steps.assert_not_called()
                 self.assertFalse(self.page.evaluate("!!window.created"))
+
+    def test_wrong_clipped_draft_does_not_hide_the_previously_submitted_report(self):
+        purpose = "Expense Report 2026-12-17-123456abcdef"
+        for submitted_purpose in (purpose, "Expense Report 2026-12-..."):
+            with self.subTest(submitted_purpose=submitted_purpose):
+                self.page.set_content(f"""
+                    <div id="view"></div>
+                    <template id="reports">
+                        <button onclick="actions.push('create'); view.textContent = 'Step 1 of 6'">
+                            Create Expense Report
+                        </button>
+                        <table>
+                            <tr><th>Report Number</th><th>Status</th><th>Purpose</th><th>Update</th></tr>
+                            <tr><td>IE101</td><td>Withdrawn</td><td>Expense Report 2026-12-...</td>
+                                <td><button onclick="actions.push('inspect'); show(wizard)">Update</button></td></tr>
+                        </table>
+                        <table>
+                            <tr><th>Report Number</th><th>Report Status</th><th>Purpose</th></tr>
+                            <tr><td>IE102</td><td>Submitted</td><td>{submitted_purpose}</td></tr>
+                        </table>
+                    </template>
+                    <template id="wizard">
+                        <a href="#" onclick="actions.push('home'); show(reports); return false">Expenses Home</a>
+                        <div>Step 1 of 6</div>
+                        <input name="Purpose" maxlength="240" value="Expense Report 2026-12-16">
+                        <button onclick="actions.push('save')">Save</button>
+                    </template>
+                    <script>
+                        window.actions = [];
+                        function show(template) {{ view.replaceChildren(template.content.cloneNode(true)); }}
+                        show(reports);
+                    </script>
+                """)
+                submitter = self.report_submitter()
+                submitter._on_recovery = Mock(return_value=False)
+                payload = SubmissionPayload(
+                    purpose, "Manager", require_existing_report=True, new_report_name="Expenses - 2026-12-18",
+                )
+
+                if submitted_purpose == purpose:
+                    result = submitter.submit("https://oracle.example.test", payload)
+                    self.assertFalse(result["is_update"])
+                    self.assertEqual(submitter._execute_wizard_steps.call_args.args[:2], (1, payload.new_report_name))
+                    self.assertEqual(self.page.evaluate("window.actions"), ["inspect", "home", "create"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "exact Oracle report number"):
+                        submitter.submit("https://oracle.example.test", payload)
+                    submitter._execute_wizard_steps.assert_not_called()
+                    self.assertEqual(self.page.evaluate("window.actions"), ["inspect", "home"])
+                self.assertFalse(payload.oracle_report_number)
+                submitter._on_recovery.assert_not_called()
 
     def test_fresh_draft_does_not_update_another_report_with_the_same_title(self):
         self.page.set_content("""
@@ -931,6 +981,36 @@ class SubmissionServiceTests(unittest.TestCase):
         result = restarted.run_submission("")
         self.assertEqual(self.submitter.submit.call_args.args[1].report_name, draft_name)
         self.assertNotIn("excluded_card_line_ids", result)
+
+    def test_start_new_draft_bypasses_the_completed_draft_but_not_an_incomplete_run(self):
+        self.service.run_submission("", oracle_report_number="IE101")
+        with self.assertRaisesRegex(RuntimeError, "either"):
+            self.service.run_submission("", oracle_report_number="IE101", start_new_draft=True)
+
+        self.service.run_submission("", oracle_report_name="Training", start_new_draft=True)
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertFalse(payload.find_existing_report)
+        self.assertFalse(payload.require_existing_report)
+        self.assertFalse(payload.oracle_report_number)
+        self.assertTrue(payload.report_name.startswith("Training - "))
+
+        state = self.service._load_submission_state()
+        self.service._save_submission_state({**state, "completed": False})
+        with self.assertRaisesRegex(RuntimeError, "Discard & Start Fresh"):
+            self.service.run_submission("", start_new_draft=True)
+
+    def test_unverified_lookup_does_not_save_the_browser_that_opened_an_unrelated_draft(self):
+        self.submitter.submit.side_effect = RuntimeError("Interrupted")
+        with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+            self.service.run_submission("")
+        pending = self.service.get_pending_submission("")
+
+        self.submitter._cdp_http_url = "http://127.0.0.1:23456"
+        self.submitter.submit.side_effect = OracleDraftNotVerified("No verified match")
+        with self.assertRaisesRegex(OracleDraftNotVerified, "No verified match"):
+            self.service.run_submission("")
+
+        self.assertEqual(self.service.get_pending_submission(""), pending)
 
     def test_explicit_report_number_overrides_latest_draft_and_is_reused(self):
         self.service.run_submission("")
