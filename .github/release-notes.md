@@ -1,5 +1,4 @@
-# v1.17.14
+# v1.17.15
 
-- Prevent duplicate Windows launches during installation and automatic updates.
-- Reopen the running Windows app without interrupting its work.
-- Recover from stalled Settings pages with a clear retry option.
+- Shorten long names for new Oracle drafts to fit the Purpose field while keeping the date.
+- Leave local report names and existing Oracle drafts unchanged.
