@@ -1,4 +1,5 @@
-# v1.17.17
+# v1.17.18
 
-- Choose an editable Oracle draft without typing its report number when automatic lookup cannot verify a match.
-- Compare drafts by Purpose, status, date, and total when Oracle makes those details available.
+- Submit Report includes eligible cash and mileage with card charges by default.
+- Pause if Oracle cannot verify a cash entry, mileage entry, or missing-receipt flag.
+- Recognize Oracle's submission confirmation and prompt you to mark the report as submitted in the app.

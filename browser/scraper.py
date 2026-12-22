@@ -2238,8 +2238,8 @@ class TransactionScraper:
                 )
                 self._detach_playwright()
 
-    def _save_and_advance_step1(self, timeout_ms: int = 45_000) -> None:
-        if self._wizard_any_frame_on_step(2):
+    def _save_and_advance_step1(self, timeout_ms: int = 45_000, *, allow_manual_only: bool = False) -> None:
+        if self._wizard_any_frame_on_step(2) or (allow_manual_only and self._scrape_wizard_step() in (3, 4)):
             return
         self._wait_for_oracle_page_stable(settle_ms=600)
         self.set_status("Saving General Information…")
@@ -2254,4 +2254,6 @@ class TransactionScraper:
             raise RuntimeError("Could not advance from General Information. Review Oracle's validation messages.")
         self._wait_for_oracle_page_stable()
         self._check_oracle_validation()
+        if allow_manual_only and self._scrape_wizard_step() in (3, 4):
+            return
         self.wait_for_step2_credit_card_transactions(timeout_ms=20_000)

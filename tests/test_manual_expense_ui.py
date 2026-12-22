@@ -32,7 +32,8 @@ module.manual_expenses = module.svc.manual_expenses
 module.load_usd_reference_rates = lambda day: UsdReferenceRates({})
 module.svc.create_expense_report_group("Travel")
 module.svc.credentials_ready = lambda: True
-module.svc.get_report_readiness = lambda rid: ReportReadiness(
+empty_card_selection = Event()
+module.svc.get_report_readiness = lambda rid: ReportReadiness() if empty_card_selection.is_set() else ReportReadiness(
     ready=True, submittable=True, total_lines=1, submittable_lines=1,
     matched=1, approved=1, classified=1, with_receipt=1)
 module.svc.prepare_report_for_submission = lambda rid: {"approved": 1, "total": 1}
@@ -43,9 +44,17 @@ submission_released = Event()
 def release_submission():
     submission_released.set()
 
+@module.app.post("/test/no-card-charges")
+def no_card_charges():
+    empty_card_selection.set()
+    for group in module.svc.get_expense_report_groups():
+        module.svc.delete_expense_report_group(group.id)
+
 def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_report_number, oracle_report_name,
                     start_new_draft, **kwargs):
     on_status(f"Submission options: cash={include_cash}, mileage={include_mileage}")
+    if kwargs.get("manual_only"):
+        on_status(f"Manual-only options: cash={include_cash}, mileage={include_mileage}")
     if oracle_report_number:
         on_status(f"Selected Oracle report: {oracle_report_number}")
     if oracle_report_name:
@@ -60,6 +69,8 @@ def fake_submission(rid, *, on_status, include_cash, include_mileage, oracle_rep
         on_status(f"Selected from Oracle draft list: {chosen}")
     if not submission_released.wait(10):
         raise TimeoutError("Test did not release the report submission")
+    if oracle_report_number == "IE109":
+        return {"submitted": True, "oracle_report_number": "IE109"}
     return {"manual_expenses": {"entered": [], "warnings": []}}
 module.svc.run_submission = fake_submission
 module.svc.get_settings = lambda: {"oracle_login_saved": True}
@@ -130,7 +141,7 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         expect(banner.get_by_role("status")).to_contain_text("Report Submission")
                         expect(banner.get_by_role("progressbar")).to_be_visible()
                         expect(credit_only).to_have_count(1)
-                        expect(page.get_by_text("Include cash or mileage?", exact=True)).to_have_count(0)
+                        expect(page.get_by_role("checkbox", name="Include cash expenses", exact=True)).to_have_count(0)
                         self.assertTrue(page.request.post(base + "/test/release-submission").ok)
                         expect(banner).to_be_hidden()
                         expect(terminal).to_contain_text("Report Submission complete")
@@ -187,32 +198,40 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                             "Suggested description: Client visit (10 miles)", exact=True,
                         )).to_be_visible()
 
+                        page.goto(base + "/mileage")
+                        page.get_by_role("button", name="Edit", exact=True).click()
+                        dialog.get_by_label("Expense report").click()
+                        page.get_by_role("option", name="Travel", exact=True).click()
+                        dialog.get_by_role("button", name="Save draft").click()
+                        expect(dialog).to_be_hidden()
+
                         page.goto(named_submit_url)
-                        expect(page.get_by_text("1 manual draft(s) - optional Oracle entry", exact=True)).to_be_visible()
+                        expect(page.get_by_text("2 cash and mileage draft(s)", exact=True)).to_be_visible()
+                        cash_box = page.get_by_role("checkbox", name="Include cash expenses", exact=True)
+                        mileage_box = page.get_by_role("checkbox", name="Include mileage expenses", exact=True)
+                        expect(cash_box).to_be_checked()
+                        expect(mileage_box).to_be_checked()
                         page.get_by_role("button", name="Submit Report", exact=True).click()
-                        expect(dialog.get_by_text("Include cash or mileage?", exact=True)).to_be_visible()
-                        expect(dialog.get_by_role("checkbox", name="Include cash expenses", exact=True)).not_to_be_checked()
-                        expect(dialog.get_by_role("checkbox", name="Include mileage expenses", exact=True)).not_to_be_checked()
-                        dialog.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(vpn_dialog).to_contain_text("Cash drafts: 1. Mileage drafts: 1.")
+                        _confirm_vpn_on(page)
+                        expect(terminal.get_by_text("Submission options: cash=True, mileage=True", exact=True)).to_have_count(1)
+                        expect(banner).to_be_hidden()
+
+                        cash_box.click()
+                        mileage_box.click()
                         page.get_by_text("Reopen a specific Oracle draft", exact=True).click()
                         page.get_by_role("textbox", name="Oracle report number").fill("IE101")
                         page.get_by_role("button", name="Submit Report", exact=True).click()
-                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
                         expect(credit_only).to_have_count(2)
                         expect(terminal).to_contain_text("Selected Oracle report: IE101")
 
-                        for cash, mileage in ((True, False), (False, True), (True, True)):
+                        for cash, mileage in ((True, False), (False, True)):
                             page.goto(named_submit_url)
-                            page.get_by_role("button", name="Submit Report", exact=True).click()
-                            for name, enabled in (("Include cash expenses", cash), ("Include mileage expenses", mileage)):
-                                checkbox = dialog.get_by_role("checkbox", name=name, exact=True)
-                                if enabled:
+                            for checkbox, enabled in ((cash_box, cash), (mileage_box, mileage)):
+                                if not enabled:
                                     checkbox.click()
-                                    expect(checkbox).to_be_checked()
-                                else:
-                                    expect(checkbox).not_to_be_checked()
-                            dialog.get_by_role("button", name="Include selected expenses", exact=True).click()
+                            page.get_by_role("button", name="Submit Report", exact=True).click()
                             _confirm_vpn_on(page)
                             expect(terminal.get_by_text(
                                 f"Submission options: cash={cash}, mileage={mileage}", exact=True,
@@ -222,7 +241,6 @@ class ManualExpenseBrowserTests(unittest.TestCase):
                         page.get_by_role("textbox", name="Oracle report name").fill("Customer visits")
                         page.get_by_role("checkbox", name="Start a new Oracle draft").click()
                         page.get_by_role("button", name="Submit Report", exact=True).click()
-                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
                         expect(terminal).to_contain_text("Requested Oracle name: Customer visits")
                         expect(terminal).to_contain_text("Starting a new Oracle draft")
@@ -230,7 +248,6 @@ class ManualExpenseBrowserTests(unittest.TestCase):
 
                         page.get_by_role("textbox", name="Oracle report name").fill("Review drafts")
                         page.get_by_role("button", name="Submit Report", exact=True).click()
-                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
                         picker = page.get_by_role("dialog", name="Choose an Oracle draft", exact=True)
                         reopen = picker.get_by_role("button", name="Reopen selected draft", exact=True)
@@ -242,14 +259,35 @@ class ManualExpenseBrowserTests(unittest.TestCase):
 
                         (Path(temp) / "submission_state.json").write_text(json.dumps({
                             "report_id": "", "completed": False, "report_name": "Customer visits - 2026-12-16",
+                            "line_selection": {"manual_line_ids": []},
                         }))
                         page.reload()
+                        expect(cash_box).not_to_be_checked()
+                        expect(mileage_box).not_to_be_checked()
                         page.get_by_text("Reopen a specific Oracle draft", exact=True).click()
                         page.get_by_role("textbox", name="Oracle report number").fill("IE102")
                         page.get_by_role("button", name="Resume Submission", exact=True).click()
-                        dialog.get_by_role("button", name="Submit credit-card items only", exact=True).click()
                         _confirm_vpn_on(page)
                         expect(terminal).to_contain_text("Selected Oracle report: IE102")
+
+                        page.goto(named_submit_url)
+                        page.get_by_text("Reopen a specific Oracle draft", exact=True).click()
+                        page.get_by_role("textbox", name="Oracle report number").fill("IE109")
+                        page.get_by_role("button", name="Submit Report", exact=True).click()
+                        _confirm_vpn_on(page)
+                        mark = page.get_by_role("dialog").filter(has_text="Oracle confirmed that IE109 was submitted.")
+                        expect(mark.get_by_role("button", name="Mark as Submitted", exact=True)).to_be_visible()
+                        mark.get_by_role("button", name="Cancel", exact=True).click()
+                        expect(page.get_by_text("Travel", exact=True).first).to_be_visible()
+
+                        (Path(temp) / "submission_state.json").unlink()
+                        page.request.post(base + "/test/no-card-charges")
+                        page.goto(base + "/submit")
+                        expect(page.get_by_text("Previous report unavailable", exact=False).first).to_be_visible()
+                        page.get_by_role("button", name="Submit Report", exact=True).click()
+                        expect(vpn_dialog).to_contain_text("No card charges will be included.")
+                        _confirm_vpn_on(page)
+                        expect(terminal).to_contain_text("Manual-only options: cash=True, mileage=True")
 
                         page.goto(base + "/mileage")
                         page.get_by_role("button", name="Delete", exact=True).click()

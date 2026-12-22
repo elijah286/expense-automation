@@ -3,8 +3,9 @@ from dataclasses import replace
 import unittest
 from unittest.mock import Mock
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
+from browser.manual_entry import ManualSubmissionLine
 from browser.reliability import OracleOperationCancelled
 from browser.submitter import ReportSubmitter, SubmissionLine, SubmissionPayload
 
@@ -93,6 +94,21 @@ class OracleCardSelectionTests(unittest.TestCase):
         self.submitter._select_step2(payload, result)
         self.assertEqual(self.page.evaluate("selected"), [True, True, True, False])
         self.assertEqual(self.page.evaluate("changes"), [1])
+
+    def test_manual_only_clears_defaults_only_on_a_new_draft(self):
+        payload = SubmissionPayload("Cash only", "Manager", manual_only=True, manual_lines=[
+            ManualSubmissionLine("cash", "cash", "2026-12-09", "Workshop parking", amount="5.00"),
+        ])
+        self.table(["1 USD", "2 USD", "3 USD"], checked=[0, 2])
+        with self.assertRaisesRegex(PlaywrightError, "contains card charges"):
+            self.submitter._select_step2(payload, {"is_update": True})
+        self.assertEqual(self.page.evaluate("changes"), [])
+
+        summary = {}
+        self.submitter._select_step2(payload, summary)
+        self.assertEqual(self.page.evaluate("selected"), [False, False, False])
+        self.assertEqual(summary["transactions_selected"], 0)
+        self.assertEqual(summary["transactions_deselected"], 2)
 
     def test_unavailable_charges_do_not_require_a_callback_for_named_reports(self):
         self.table(["1 USD", "3 USD"])

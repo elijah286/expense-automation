@@ -534,6 +534,54 @@ class ManualEntryBrowserTests(unittest.TestCase):
             ReportSubmitter._execute_wizard_steps(submitter, 6, "Travel", SubmissionPayload("Travel", "Manager"), summary)
         self.assertFalse(summary.get("saved"))
 
+    def test_final_step_recognizes_oracle_confirmation_without_saving_or_submitting_again(self):
+        for expected_number in ("", "IE101", "IE999"):
+            with self.subTest(expected_number=expected_number):
+                self.page.set_content("<div>Step 6 of 6</div>")
+                submitter = self.report_submitter()
+                submitter.click_save_button_wizard_in_any_frame = Mock(return_value=False)
+                payload = SubmissionPayload("Travel", "Manager", oracle_report_number=expected_number)
+                summary = {"saved": False, "submitted": False}
+
+                def finish_attachments(_lines):
+                    self.page.set_content("""
+                        <h1>Confirmation</h1>
+                        <p>Expense report number IE101 was previously submitted for approval.</p>
+                    """)
+                    return 2
+
+                submitter._attach_receipts_step6 = Mock(side_effect=finish_attachments)
+                if expected_number == "IE999":
+                    with self.assertRaisesRegex(RuntimeError, "Could not click Save"):
+                        ReportSubmitter._execute_wizard_steps(submitter, 6, "Travel", payload, summary)
+                    self.assertFalse(summary["submitted"])
+                    self.assertEqual(payload.oracle_report_number, "IE999")
+                else:
+                    ReportSubmitter._execute_wizard_steps(submitter, 6, "Travel", payload, summary)
+                    submitter.click_save_button_wizard_in_any_frame.assert_not_called()
+                    self.assertTrue(summary["submitted"])
+                    self.assertEqual(summary["oracle_report_number"], "IE101")
+                    self.assertEqual(payload.oracle_report_number, "IE101")
+                self.assertEqual(summary["receipts_attached"], 2)
+                self.assertFalse(summary["saved"])
+
+    def test_final_step_tracking_confirms_only_the_expected_submitted_report(self):
+        self.page.set_content("""
+            <h1>Track Submitted Expense Reports</h1>
+            <table><tr><th>Report Number</th><th>Purpose</th><th>Report Status</th></tr>
+                <tr><td>IE101</td><td>Travel</td><td>Pending Manager Approval</td></tr>
+                <tr><td>IE102</td><td>Travel</td><td>Withdrawn</td></tr>
+            </table>
+            <table><tr><th>Report Number</th><th>Purpose</th><th>Update</th></tr>
+                <tr><td>IE102</td><td>Travel</td><td><button onclick="window.edited=true">Update</button></td></tr>
+            </table>
+        """)
+        submitter = self.report_submitter()
+        self.assertEqual(submitter._confirmed_submission_number("IE101"), "IE101")
+        self.assertEqual(submitter._confirmed_submission_number("IE102"), "")
+        self.assertEqual(submitter._confirmed_submission_number(""), "")
+        self.assertFalse(self.page.evaluate("!!window.edited"))
+
     def test_cash_mileage_saved_exactly_and_oracle_rate_is_authoritative(self):
         result = self.engine.enter([CASH, MILEAGE])
         self.assertEqual(result["entered"], [CASH.id, MILEAGE.id])
@@ -696,8 +744,94 @@ class ManualEntryBrowserTests(unittest.TestCase):
         submitter._wait_for_oracle_page_stable = Mock()
         # The fixture renders synchronously, including its pagination links.
         previous = submitter.click_expense_table_pagination_previous_in_any_frame
-        submitter.click_expense_table_pagination_previous_in_any_frame = lambda: previous(retry_rounds=1)
+        submitter.click_expense_table_pagination_previous_in_any_frame = lambda **kwargs: previous(
+            retry_rounds=1, **kwargs,
+        )
         return submitter
+
+    def show_cash_mileage_wizard(self, *, manual_only):
+        self.page.evaluate("""
+            manualOnly => {
+                window.savedForReview = window.submitted = false;
+                const manual = document.createElement('section');
+                for (const element of [...document.body.children]) {
+                    if (element.tagName !== 'SCRIPT') manual.append(element);
+                }
+                manual.hidden = true;
+                document.body.append(manual);
+                const screens = ['cards', 'empty', 'allocation', 'review'].map(name => {
+                    const section = document.createElement('section');
+                    section.id = name;
+                    section.hidden = name !== 'cards';
+                    document.body.append(section);
+                    return section;
+                });
+                const [cards, empty, allocation, review] = screens;
+                const open = target => {
+                    for (const section of [...screens, manual]) section.hidden = section !== target;
+                };
+                cards.innerHTML = `<h2>Credit Card Transactions</h2><div>Step 2 of 6</div>
+                    <table><tr><th></th><th>Transaction Date</th><th>Transaction Amount</th>
+                      <th>Merchant Name</th><th>Billed Amount (USD)</th></tr>
+                    <tr><td><input type="checkbox" ${manualOnly ? 'checked' : ''}></td><td>12-Jul-2026</td><td>25.00 USD</td>
+                      <td>Example Shop</td><td>25.00</td></tr></table>`;
+                empty.innerHTML = '<div>Step 3 of 6</div><h2>Credit Card Expenses</h2>';
+                allocation.innerHTML = '<div>Step 5 of 6</div><h2>Expense Allocations</h2>';
+                review.innerHTML = '<div>Step 6 of 6</div><h2>Review</h2>';
+                const button = (parent, name, handler) => {
+                    const el = document.createElement('button');
+                    el.textContent = name;
+                    el.addEventListener('click', handler);
+                    parent.append(el);
+                };
+                button(cards, 'Next', () => {
+                    if (cards.querySelector('input').checked) {
+                        empty.insertAdjacentHTML('beforeend', `<table>
+                            <tr><th>Line</th><th>Merchant Name</th><th>Date</th><th>Receipt Amount</th>
+                              <th>Expense Type</th><th>Justification</th></tr>
+                            <tr><td>1</td><td>Example Shop</td><td>12-Jul-2026</td><td>25.00 USD</td>
+                              <td><select><option>Select</option><option>Supplies</option></select></td>
+                              <td><input></td></tr></table>`);
+                        button(empty, 'Save', () => {});
+                    }
+                    open(empty);
+                });
+                button(empty, 'Next', () => open(manual));
+                button(manual, 'Next', () => open(allocation));
+                button(allocation, 'Next', () => open(review));
+                button(review, 'Save', () => { window.savedForReview = true; });
+                button(review, 'Submit', () => { window.submitted = true; });
+            }
+        """, manual_only)
+
+    def test_wizard_saves_verified_cash_and_mileage_in_the_same_report_as_the_cards(self):
+        card = SubmissionLine("card", "Example Shop", "2026-07-12", "25.00", "USD", "Supplies",
+                              description="Workshop paper")
+        cash = [replace(CASH, id=f"cash-{i}", amount=f"{i}.00") for i in range(1, 5)]
+        mileage = [replace(MILEAGE, id=f"mileage-{i}", miles=str(2 * i)) for i in range(1, 3)]
+        lines = [*cash, *mileage]
+        for manual_only in (False, True):
+            with self.subTest(manual_only=manual_only):
+                self.page.set_content(FIXTURE)
+                self.show_cash_mileage_wizard(manual_only=manual_only)
+                cards = [] if manual_only else [card]
+                payload = SubmissionPayload("Travel", "Manager", lines=cards, manual_lines=lines, manual_only=manual_only)
+                result = {}
+                self.card_submitter()._execute_wizard_steps(2, "Travel", payload, result)
+
+                self.assertEqual(result["transactions_selected"], len(cards))
+                if cards:
+                    self.assertEqual(result["card_expense_details"], {
+                        "card": {"expense_type": "Supplies", "description": "Workshop paper"},
+                    })
+                self.assertEqual(result["manual_expenses"]["entered"], [line.id for line in lines])
+                self.assertEqual(result["manual_expenses"]["warnings"], [])
+                self.assertEqual(result["manual_expenses"]["oracle_amounts"], {
+                    "cash-1": "1.00", "cash-2": "2.00", "cash-3": "3.00", "cash-4": "4.00",
+                    "mileage-1": "1.00", "mileage-2": "2.00",
+                })
+                self.assertTrue(self.page.evaluate("window.savedForReview"))
+                self.assertFalse(self.page.evaluate("window.submitted"))
 
     def test_card_details_follow_exact_transactions_not_merchant_or_row_order(self):
         self.page.set_content(CARD_FIXTURE)
@@ -775,6 +909,85 @@ class ManualEntryBrowserTests(unittest.TestCase):
             submitter._apply_step3_card_details(frame, rows[0], line)
         self.assertEqual(self.page.locator("select").first.input_value(), "Select")
 
+    def test_receipt_missing_step_does_not_advance_after_an_unverified_checkbox(self):
+        self.page.set_content("""
+            <div>Step 3 of 6</div>
+            <div id="view"></div>
+            <template id="expenses">
+                <h2>Business Expenses</h2>
+                <table><tr><th>Line</th><th>Merchant Name</th><th>Date</th><th>Receipt Amount</th>
+                    <th>Expense Type</th><th>Details</th></tr>
+                <tr><td>1</td><td>Example Cafe</td><td>12-Jul-2026</td><td>10.00 USD</td><td>Meals</td>
+                    <td><button onclick="openDetails(1)">Details</button></td></tr>
+                <tr><td>2</td><td>Example Cafe</td><td>13-Jul-2026</td><td>12.00 USD</td><td>Meals</td>
+                    <td><button onclick="openDetails(2)">Details</button></td></tr>
+                </table>
+            </template>
+            <template id="detail">
+                <label><input type="checkbox" id="missing" onchange="if (line === 2) this.checked = false">
+                    Original Receipt Missing
+                </label>
+                <button onclick="actions.push('returned ' + line); show(expenses)">Return</button>
+            </template>
+            <script>
+                let line;
+                window.actions = [];
+                function show(template) { view.replaceChildren(template.content.cloneNode(true)); }
+                function openDetails(n) { line = n; actions.push('opened ' + n); show(detail); }
+                show(expenses);
+            </script>
+        """)
+        lines = [
+            SubmissionLine("one", "Example Cafe", "2026-07-12", "10.00", "USD", "Meals", receipt_missing=True),
+            SubmissionLine("two", "Example Cafe", "2026-07-13", "12.00", "USD", "Meals", receipt_missing=True),
+        ]
+        submitter = self.card_submitter()
+        submitter._wait_for_step3_business_expenses = Mock()
+        submitter._apply_expense_types_step3 = Mock(return_value=({2: lines[1], 1: lines[0]}, {}))
+        submitter._step3_advance_with_error_recovery = Mock()
+        result = {}
+
+        with self.assertRaisesRegex(RuntimeError, "Original Receipt Missing for line 2"):
+            submitter._execute_wizard_steps(3, "Draft", SubmissionPayload("Draft", "Manager", lines), result)
+
+        self.assertEqual(self.page.evaluate("window.actions"), ["opened 1", "returned 1", "opened 2"])
+        self.assertFalse(self.page.locator("#missing").is_checked())
+        self.assertNotIn("receipt_missing_marked", result)
+        submitter._step3_advance_with_error_recovery.assert_not_called()
+
+    def test_step3_stops_on_oracles_java_error_and_only_accepts_step4_as_success(self):
+        for scenario, expected_actions in (
+            ("before", []), ("save", ["save"]), ("next", ["save", "next"]),
+            ("other page", ["save", "next"]), ("success", ["save", "next"]),
+        ):
+            with self.subTest(scenario=scenario):
+                self.page.set_content(f"""
+                    <div id="step">Step 3 of 6</div>
+                    <div id="error" {'hidden' if scenario != 'before' else ''}>
+                        <h2>Error</h2><div>java.lang.ArrayIndexOutOfBoundsException</div>
+                    </div>
+                    <button onclick="act('save')">Save</button>
+                    <button onclick="act('next')">Next</button>
+                    <script>
+                        window.actions = [];
+                        function act(action) {{
+                            actions.push(action);
+                            if (action === '{scenario}') error.hidden = false;
+                            else if (action === 'next') {{
+                                step.textContent = '{'Rows 1 - 4 of 6' if scenario == 'other page' else 'Step 4 of 6'}';
+                            }}
+                        }}
+                    </script>
+                """)
+                submitter = self.card_submitter()
+                if scenario == "success":
+                    submitter._step3_advance_with_error_recovery({}, {})
+                else:
+                    error = "Could not advance" if scenario == "other page" else "ArrayIndexOutOfBoundsException"
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        submitter._step3_advance_with_error_recovery({}, {})
+                self.assertEqual(self.page.evaluate("window.actions"), expected_actions)
+
     def test_card_scan_distinguishes_unreadable_duplicate_and_repeated_pages(self):
         for html, message in (
             (CARD_FIXTURE.replace("Original Amount", "Reimbursable Amount"), "any .* rows on page 1"),
@@ -841,8 +1054,8 @@ class SubmissionServiceTests(unittest.TestCase):
             kind="mileage", transaction_date=MILEAGE.date, description=MILEAGE.description,
             miles=MILEAGE.miles, report_id=self.group.id,
         )
-        self.store.save(
-            kind="cash", transaction_date=CASH.date, description="Other report",
+        self.unavailable_cash = self.store.save(
+            kind="cash", transaction_date=CASH.date, description="Unavailable report",
             merchant="Other", expense_type="Parking", amount="1", report_id="other",
         )
         self.submitter = Mock()
@@ -853,13 +1066,72 @@ class SubmissionServiceTests(unittest.TestCase):
         self.factory.start()
         self.addCleanup(self.factory.stop)
 
-    def test_default_does_not_read_drafts_and_card_payload_is_unchanged(self):
+    def test_regular_report_includes_its_cash_and_mileage_with_the_card_charges(self):
+        self.service.run_submission(self.group.id)
+
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertFalse(payload.manual_only)
+        self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
+        self.assertEqual(
+            [(row.id, row.kind, row.date, row.description, row.merchant, row.expense_type, row.amount, row.miles)
+             for row in payload.manual_lines],
+            [
+                (self.cash.id, "cash", CASH.date, CASH.description, CASH.merchant, CASH.expense_type, CASH.amount, ""),
+                (self.mileage.id, "mileage", MILEAGE.date, MILEAGE.description, "", "", self.mileage.amount, MILEAGE.miles),
+            ],
+        )
+
+    def test_explicit_card_only_does_not_read_drafts(self):
         with patch.object(ManualExpenseStore, "list", side_effect=AssertionError("Must not read drafts")):
-            self.service.run_submission(self.group.id)
+            self.service.run_submission(self.group.id, include_cash=False, include_mileage=False)
         payload = self.submitter.submit.call_args.args[1]
         self.assertEqual(payload.manual_lines, [])
         self.assertEqual([r.line_id for r in payload.lines], ["p0:r1"])
         self.assertEqual(ReportSubmitter._step2_line_locator(payload.lines[0]), (2, 4))
+
+    def test_unavailable_report_drafts_can_be_prepared_without_any_card_lines(self):
+        self.service.delete_expense_report_group(self.group.id)
+        save_expense_lines_cache(self.root, [])
+        self.service.history.create({
+            "submitted_at": "2026-07-14",
+            "expenses": [{"kind": "cash", "id": self.cash.id}],
+            "receipts": [],
+        })
+        self.assertEqual(
+            {draft.id for draft in self.service.list_submission_manual_drafts("__uncategorized__")},
+            {self.mileage.id, self.unavailable_cash.id},
+        )
+        self.service.run_submission("__uncategorized__")
+        payload = self.submitter.submit.call_args.args[1]
+        self.assertTrue(payload.manual_only)
+        self.assertEqual(payload.lines, [])
+        self.assertCountEqual([draft.id for draft in payload.manual_lines], [self.mileage.id, self.unavailable_cash.id])
+        self.assertIn(self.mileage, self.store.list())
+        with self.assertRaisesRegex(RuntimeError, "Choose at least one"):
+            self.service.run_submission("__uncategorized__", include_cash=False, include_mileage=False)
+
+    def test_confirmed_manual_only_report_archives_only_manual_entries_on_request(self):
+        def finish(_url, payload, **_kwargs):
+            payload.oracle_report_number = "IE104"
+            return {
+                "submitted": True, "oracle_report_number": "IE104",
+                "manual_expenses": {"entered": [self.cash.id], "warnings": [], "oracle_amounts": {}},
+            }
+
+        self.submitter.submit.side_effect = finish
+        self.service.run_submission(self.group.id, include_cash=True, include_mileage=False, manual_only=True)
+        self.assertEqual(self.service.confirmed_oracle_report_number(self.group.id), "IE104")
+        self.assertEqual(self.service.history.list(), [])
+
+        saved = self.service.mark_report_submitted(self.group.id)
+
+        self.assertEqual(saved["line_count"], 0)
+        self.assertEqual([row["id"] for row in self.service.history.get(saved["history_id"])["expenses"]], [self.cash.id])
+        self.assertEqual(self.service.get_report_readiness("__uncategorized__").total_lines, 1)
+        active = {row.line_id for row in self.service.get_transactions(include_manual=True)}
+        self.assertIn(self.mileage.matching_id, active)
+        self.assertNotIn(self.cash.matching_id, active)
+        self.assertIn(self.cash, self.store.list())
 
     def test_missing_receipt_approval_survives_preparation_without_an_attachment(self):
         self.assertEqual(self.service.approve_matches(["p0:r1"]), 1)
@@ -892,8 +1164,8 @@ class SubmissionServiceTests(unittest.TestCase):
         )
 
         for scope, total, card_ids, cash_ids in (
-            ("__uncategorized__", 2, ["unassigned"], [unassigned_cash.id]),
-            ("", 3, ["p0:r1", "unassigned"], [self.cash.id, unassigned_cash.id]),
+            ("__uncategorized__", 2, ["unassigned"], [unassigned_cash.id, self.unavailable_cash.id]),
+            ("", 3, ["p0:r1", "unassigned"], [self.cash.id, unassigned_cash.id, self.unavailable_cash.id]),
         ):
             with self.subTest(scope=scope):
                 readiness = self.service.get_report_readiness(scope)
@@ -901,9 +1173,9 @@ class SubmissionServiceTests(unittest.TestCase):
                 self.assertEqual(readiness.needs_fix_line_ids, ["not-ready"])
                 prepared = self.service.prepare_report_for_submission(scope)
                 self.assertEqual((prepared["ready_total"], prepared["skipped_missing_receipt"]), (len(card_ids), 1))
-                self.service.run_submission(scope)
+                self.service.run_submission(scope, include_cash=False, include_mileage=False)
                 self.assertEqual(self.submitter.submit.call_args.args[1].manual_lines, [])
-                self.service.run_submission(scope, include_cash=True)
+                self.service.run_submission(scope, include_cash=True, include_mileage=False)
                 payload = self.submitter.submit.call_args.args[1]
                 self.assertEqual([line.line_id for line in payload.lines], card_ids)
                 self.assertCountEqual([row.id for row in payload.manual_lines], cash_ids)
@@ -1135,7 +1407,7 @@ class SubmissionServiceTests(unittest.TestCase):
         self.assertEqual(line.description, "Airport garage")
         self.assertTrue(line.description_overridden)
 
-    def test_opt_in_is_independent_and_report_scoped(self):
+    def test_manual_expense_types_can_be_excluded_independently(self):
         for cash, mileage, expected in (
             (True, False, [self.cash.id]), (False, True, [self.mileage.id]),
             (True, True, [self.cash.id, self.mileage.id]),
@@ -1160,13 +1432,20 @@ class SubmissionServiceTests(unittest.TestCase):
         payload = self.submitter.submit.call_args.args[1]
         self.assertEqual(next(row for row in payload.manual_lines if row.id == foreign.id).exchange_rate, "1.25")
 
-    def test_corrupt_optional_store_warns_but_card_flow_runs(self):
+    def test_unreadable_manual_drafts_stop_the_default_submission(self):
         self.store.path.write_text("invalid json")
-        messages = []
-        result = self.service.run_submission(self.group.id, include_cash=True, on_status=messages.append)
-        self.assertEqual(len(result["manual_expenses"]["warnings"]), 1)
-        self.assertIn("omitted", messages[0])
-        self.assertEqual(self.submitter.submit.call_args.args[1].manual_lines, [])
+        with self.assertRaisesRegex(RuntimeError, "Could not load cash and mileage drafts"):
+            self.service.run_submission(self.group.id)
+        self.submitter.submit.assert_not_called()
+
+    def test_resume_preserves_the_original_manual_expense_selection(self):
+        self.submitter.submit.side_effect = RuntimeError("Interrupted")
+        with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+            self.service.run_submission(self.group.id, include_cash=False, include_mileage=True)
+        self.submitter.submit.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(RuntimeError, "changing the cash/mileage selection"):
+            self.service.run_submission(self.group.id)
+        self.submitter.submit.assert_not_called()
 
 
 class WizardIsolationTests(unittest.TestCase):
@@ -1220,39 +1499,59 @@ class WizardIsolationTests(unittest.TestCase):
         self.assertEqual(submitter.wait_for_wizard_next_enabled_and_click.call_count, 2)
         submitter._attach_receipts_step6.assert_called_once_with([])
 
-    def test_validation_failure_removes_new_optional_line_and_continues_attachments(self):
+    def test_manual_only_draft_verifies_empty_card_selection_and_enters_both_types(self):
         submitter = self.submitter()
-        submitter.wait_for_wizard_next_enabled_and_click.side_effect = [False, True, True]
-        submitter._detect_wizard_step.side_effect = [4, 4, 5]
-        entry = Mock()
-        entry.created = [CASH]
-        entry.enter.return_value = {"entered": [CASH.id], "warnings": [], "oracle_amounts": {CASH.id: "12.50"}}
-        summary = {}
-        with patch("browser.submitter.OracleManualEntry", return_value=entry):
-            submitter._execute_wizard_steps(
-                4, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), summary,
-            )
-        entry.remove.assert_called_once_with(CASH)
-        self.assertEqual(summary["manual_expenses"]["entered"], [])
-        self.assertEqual(len(summary["manual_expenses"]["warnings"]), 1)
-        submitter._attach_receipts_step6.assert_called_once()
+        submitter.wait_for_step2_credit_card_transactions = Mock()
+        submitter._wizard_any_frame_on_step = Mock(return_value=False)
+        submitter._scrape_wizard_step = Mock(side_effect=[2, 2, 3, 4])
+        submitter._select_step2 = Mock()
+        submitter._step3_visible_lines = Mock(return_value=(None, []))
+        submitter._step3_table_can_advance = Mock(return_value=False)
+        submitter._step3_full_body_text = Mock(return_value="")
+        submitter._apply_expense_types_step3 = Mock()
+        submitter._detect_wizard_step = Mock(return_value=6)
+        payload = SubmissionPayload("Travel", "Manager", manual_lines=[CASH, MILEAGE], manual_only=True)
+        result = {}
+        with patch("browser.submitter.OracleManualEntry") as entry:
+            entry.return_value.enter.return_value = {"entered": [CASH.id, MILEAGE.id], "warnings": []}
+            submitter._execute_wizard_steps(2, "Travel", payload, result)
+            entry.return_value.enter.assert_called_once_with([CASH, MILEAGE])
 
-    def test_clicking_next_without_advancing_triggers_optional_cleanup(self):
+        submitter._select_step2.assert_called_once_with(payload, result)
+        submitter._apply_expense_types_step3.assert_not_called()
+        self.assertEqual(result["manual_expenses"]["entered"], [CASH.id, MILEAGE.id])
+
+    def test_wizard_does_not_advance_if_any_selected_manual_entry_is_missing(self):
         submitter = self.submitter()
-        submitter._detect_wizard_step.side_effect = [4, 4, 5]
-        submitter._oracle_validation_errors.side_effect = [["Please enter an Exchange Rate."], [], []]
         entry = Mock()
-        entry.created = [CASH]
+        entry.enter.return_value = {
+            "entered": [CASH.id], "warnings": ["Oracle could not calculate this trip."],
+            "oracle_amounts": {CASH.id: "12.50"},
+        }
+        payload = SubmissionPayload("Travel", "Manager", manual_lines=[CASH, MILEAGE])
+        with patch("browser.submitter.OracleManualEntry", return_value=entry):
+            with self.assertRaisesRegex(RuntimeError, "Oracle could not calculate this trip"):
+                submitter._execute_wizard_steps(4, "Travel", payload, {})
+        entry.remove.assert_not_called()
+        submitter.wait_for_wizard_next_enabled_and_click.assert_not_called()
+        submitter._attach_receipts_step6.assert_not_called()
+        submitter.click_save_button_wizard_in_any_frame.assert_not_called()
+
+    def test_oracle_blocking_next_keeps_verified_manual_entries_in_the_report(self):
+        submitter = self.submitter()
+        submitter._oracle_validation_errors.return_value = ["Please review the exchange rate."]
+        entry = Mock()
         entry.enter.return_value = {"entered": [CASH.id], "warnings": [], "oracle_amounts": {CASH.id: "12.50"}}
         summary = {}
         with patch("browser.submitter.OracleManualEntry", return_value=entry):
-            submitter._execute_wizard_steps(
-                4, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), summary,
-            )
-        entry.remove.assert_called_once_with(CASH)
-        self.assertEqual(summary["manual_expenses"]["entered"], [])
-        self.assertIn("Please enter an Exchange Rate", summary["manual_expenses"]["warnings"][0])
-        submitter._attach_receipts_step6.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "Please review the exchange rate"):
+                submitter._execute_wizard_steps(
+                    4, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), summary,
+                )
+        entry.remove.assert_not_called()
+        self.assertEqual(summary["manual_expenses"]["entered"], [CASH.id])
+        submitter.wait_for_wizard_next_enabled_and_click.assert_called_once()
+        submitter._attach_receipts_step6.assert_not_called()
 
     def test_accepted_step4_keeps_optional_lines(self):
         submitter = self.submitter()
@@ -1268,19 +1567,6 @@ class WizardIsolationTests(unittest.TestCase):
         entry.remove.assert_not_called()
         self.assertEqual(summary["manual_expenses"]["entered"], [CASH.id])
         submitter._attach_receipts_step6.assert_called_once()
-
-    def test_rejected_step4_after_cleanup_does_not_claim_success(self):
-        submitter = self.submitter()
-        submitter._detect_wizard_step.return_value = 4
-        entry = Mock()
-        entry.created = [CASH]
-        entry.enter.return_value = {"entered": [CASH.id], "warnings": [], "oracle_amounts": {CASH.id: "12.50"}}
-        with patch("browser.submitter.OracleManualEntry", return_value=entry):
-            with self.assertRaisesRegex(RuntimeError, "still rejected Step 4"):
-                submitter._execute_wizard_steps(
-                    4, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), {},
-                )
-        submitter._attach_receipts_step6.assert_not_called()
 
     def test_oracle_can_skip_empty_allocations_without_duplicate_navigation(self):
         submitter = self.submitter()
@@ -1298,21 +1584,21 @@ class WizardIsolationTests(unittest.TestCase):
     def test_review_policy_errors_are_surfaced_in_result(self):
         submitter = self.submitter()
         submitter._oracle_validation_errors.side_effect = [["Employer policy rejected this report."], []]
-        summary = {}
+        summary = {"manual_expenses": {"entered": [CASH.id], "warnings": [], "oracle_amounts": {CASH.id: CASH.amount}}}
         submitter._execute_wizard_steps(
             6, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[CASH]), summary,
         )
         self.assertTrue(any("Employer policy" in w for w in summary["manual_expenses"]["warnings"]))
 
-    def test_resume_past_step4_warns_without_adding_duplicates(self):
+    def test_resume_past_step4_requires_verifying_the_selected_manual_expenses(self):
         submitter = self.submitter()
-        summary = {}
         with patch("browser.submitter.OracleManualEntry") as entry:
-            submitter._execute_wizard_steps(
-                5, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[MILEAGE]), summary,
-            )
+            with self.assertRaisesRegex(RuntimeError, "Return to Cash and Other Expenses"):
+                submitter._execute_wizard_steps(
+                    5, "Travel", SubmissionPayload("Travel", "Manager", manual_lines=[MILEAGE]), {},
+                )
         entry.assert_not_called()
-        self.assertIn("not verified", summary["manual_expenses"]["warnings"][0])
+        submitter.wait_for_wizard_next_enabled_and_click.assert_not_called()
 
     def test_uncertain_cleanup_is_not_automatically_retried(self):
         submitter = self.submitter()

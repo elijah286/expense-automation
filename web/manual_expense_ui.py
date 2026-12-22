@@ -147,9 +147,8 @@ def manual_expense_screen(
     with ui.element("div").classes("page-container"):
         ui.label(f"{title} transactions").classes("section-title")
         ui.label(
-            "Optional manual drafts. These are saved locally and can be assigned to a report. "
-            "Choose whether to include cash and mileage when submitting that report. "
-            "They are excluded by default."
+            "Drafts are saved locally. Assign them to a report to include them when you choose Submit Report. "
+            "You can leave them out on the Submit page."
         ).classes("section-subtitle")
         with ui.row().classes("items-center w-full justify-between mb-4"):
             scope = ui.select(
@@ -167,6 +166,7 @@ def manual_expense_screen(
                     row for row in store.list() if row.kind == kind
                     and (scope.value == "__all__" or row.report_id == scope.value)
                 ]
+                submitted_ids = svc.submitted_manual_ids() if entries else set()
             except (ValueError, OSError) as exc:
                 ui.label(str(exc)).classes("text-red-600")
                 return
@@ -188,7 +188,7 @@ def manual_expense_screen(
                                 )
                             ui.label(
                                 f"Report: {groups.get(entry.report_id, 'Unavailable report' if entry.report_id else 'Unassigned')}"
-                                " | Local draft - not submitted"
+                                + (" | Recorded as submitted" if entry.id in submitted_ids else " | Local draft - not submitted")
                             ).classes("text-xs text-slate-500")
                         with ui.row():
                             ui.button("Edit", icon="edit", on_click=lambda _, row=entry: edit(row)).props(
@@ -210,23 +210,33 @@ def report_manual_drafts(
     except (ValueError, OSError) as exc:
         ui.label(f"Manual drafts unavailable: {exc}").classes("text-red-600 mb-4")
         return None
-    if entries:
-        with ui.card().classes("w-full mb-4"):
-            ui.label(f"{len(entries)} manual draft(s) - optional Oracle entry").classes(
-                "font-semibold text-amber-700"
-            )
+    with ui.card().classes("w-full mb-4"):
+        if entries:
+            active = {group.id for group in svc.get_expense_report_groups()}
+            ui.label(f"{len(entries)} cash and mileage draft(s)").classes("font-semibold")
             ui.label(
-                "Submitting below lets you opt into cash and/or mileage entry at Step 4. "
-                "Both are excluded by default. Local drafts are retained; review the Oracle report "
-                "and automation warnings before clicking Submit in Oracle."
+                "Submit Report includes these drafts in the same Oracle report as your card charges. "
+                "Uncheck an expense type below to leave it out."
             ).classes("text-sm")
             for entry in entries:
+                unavailable = bool(entry.report_id and entry.report_id not in active)
                 ui.label(
                     f"{entry.kind.title()} | {entry.date} | {entry.description} | "
-                    f"{entry.currency} {entry.amount}"
+                    f"{entry.currency} {entry.amount}" + (" | Previous report unavailable" if unavailable else "")
                 ).classes("text-sm")
-            with ui.row():
-                query = f"?report={report_id}" if report_id and report_id != UNCATEGORIZED_REPORT_ID else ""
-                ui.link("Review cash", f"/cash{query}")
-                ui.link("Review mileage", f"/mileage{query}")
+            if any(row.report_id and row.report_id not in active for row in entries):
+                ui.label(
+                    "Drafts from unavailable reports are shown as unassigned. "
+                    "Verify they were not already claimed in Oracle before including them."
+                ).classes("text-xs text-amber-700")
+        else:
+            ui.label("Cash and mileage").classes("font-semibold")
+            ui.label(
+                "No unsubmitted cash or mileage drafts in this selection. "
+                "Add an expense in Cash or Mileage, or choose All (no filter) to see other drafts."
+            ).classes("text-sm")
+        with ui.row():
+            query = f"?report={report_id}" if report_id and report_id != UNCATEGORIZED_REPORT_ID else ""
+            ui.link("Review cash", f"/cash{query}")
+            ui.link("Review mileage", f"/mileage{query}")
     return entries

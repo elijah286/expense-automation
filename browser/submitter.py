@@ -99,6 +99,7 @@ class SubmissionPayload:
     new_report_name: str = ""
     find_existing_report: bool = True
     choose_draft: OracleDraftChooser | None = None
+    manual_only: bool = False
 
 
 def _card_amount(value: str, currency: str) -> tuple[Decimal, str] | None:
@@ -262,7 +263,7 @@ class ReportSubmitter(TransactionScraper):
 
     def _open_matching_report(
         self, purpose: str, number: str, *, check_submitted: bool, excluded_editable: tuple[str, ...] = (),
-        choose_draft: OracleDraftChooser | None = None,
+        choose_draft: OracleDraftChooser | None = None, submitted_only: bool = False,
     ) -> tuple[str, str]:
         """Find a matching report or offer editable drafts without opening one until selected."""
         page = self.browser_page
@@ -296,7 +297,10 @@ class ReportSubmitter(TransactionScraper):
                 return "absent", ""
             page.wait_for_timeout(300)
 
-        for kind in ("editable", "submitted") if check_submitted and not choose_draft else ("editable",):
+        kinds = ("editable", "submitted") if check_submitted and not choose_draft else ("editable",)
+        if submitted_only:
+            kinds = ("submitted",)
+        for kind in kinds:
             frame, data = find_table(kind)
             if frame is None:
                 continue
@@ -311,7 +315,8 @@ class ReportSubmitter(TransactionScraper):
             clipped = False
             drafts: dict[str, OracleDraftOption] = {}
             for _ in range(10):
-                found = read(frame, kind, "list" if choose_draft else ("open" if number else "find"))
+                action = "list" if choose_draft else ("open" if number and kind == "editable" else "find")
+                found = read(frame, kind, action)
                 if found is None:
                     raise RuntimeError("Oracle's expense report list disappeared. Retry from Expenses Home.")
                 data = found
@@ -368,6 +373,30 @@ class ReportSubmitter(TransactionScraper):
                 raise RuntimeError("Oracle's expense report list changed before the draft could be reopened.")
         return "absent", ""
 
+    def _confirmed_submission_number(self, expected_number: str) -> str:
+        page = self.browser_page
+        if page is None or page.is_closed():
+            return ""
+        numbers = set()
+        for frame in page.frames:
+            if not frame.get_by_role("heading", name="Confirmation", exact=True).count():
+                continue
+            text = frame.locator("body").inner_text(timeout=1200)
+            numbers.update(number.upper() for number in re.findall(
+                r"^[ \t]*Expense report number[ \t]+([A-Z0-9][A-Z0-9-]{0,39})"
+                r"(?:[ \t]+for[ \t]+[^\n]+?)?[ \t]+(?:has been|was(?: previously)?)[ \t]+submitted\b",
+                text, re.IGNORECASE | re.MULTILINE,
+            ))
+        if numbers:
+            if len(numbers) == 1 and (not expected_number or expected_number.upper() in numbers):
+                return numbers.pop()
+            return ""
+        if expected_number and self._body_contains_text("Track Submitted Expense Reports"):
+            state, number = self._open_matching_report("", expected_number, check_submitted=True, submitted_only=True)
+            if state == "submitted":
+                return number
+        return ""
+
     def _return_to_expenses_home(self) -> bool:
         if not self._detect_wizard_step():
             return True
@@ -419,7 +448,7 @@ class ReportSubmitter(TransactionScraper):
     # Re-read the same table in the same frame immediately before clicking.
     # Never use a cached row number to identify a charge, or click a header.
     _SYNC_CARD_SELECTION_JS = """
-({expected, wanted, keepSelected}) => {
+({expected, wanted, keepSelected, requireUnselected}) => {
     const read = """ + TransactionScraper._STEP2_CREDIT_TABLE_SNAPSHOT_JS + """;
     const live = read();
     if (!live.ok || live.empty || live.unreadableRows || live.rows.length !== wanted.length ||
@@ -438,6 +467,9 @@ class ReportSubmitter(TransactionScraper):
         }
         return box;
     });
+    if (requireUnselected && boxes.some(box => box.checked)) {
+        throw Error("This Oracle draft contains card charges. Use a separate cash/mileage-only draft.");
+    }
     const target = wanted.map((want, i) => want || (keepSelected && boxes[i].checked));
     let cleared = 0;
     for (const [i, box] of boxes.entries()) {
@@ -464,7 +496,7 @@ class ReportSubmitter(TransactionScraper):
             for row in snapshot
         ]
         counts = Counter(live_keys)
-        if not payload.lines:
+        if not payload.lines and not payload.manual_only:
             raise RuntimeError("No card transactions were requested.")
         requested = [(_line_key(line), line) for line in payload.lines]
         groups = defaultdict(list)
@@ -520,6 +552,7 @@ class ReportSubmitter(TransactionScraper):
                 "expected": {"rows": page["rows"], "pageRange": page.get("pageRange")},
                 "wanted": [key in wanted for key in live_keys[start:end]],
                 "keepSelected": bool(summary.get("is_update") or summary.get("resumed_from_step")),
+                "requireUnselected": payload.manual_only and bool(summary.get("is_update") or summary.get("resumed_from_step")),
             })
 
         self.set_status("Step 2: applying the verified card selection…")
@@ -538,55 +571,6 @@ class ReportSubmitter(TransactionScraper):
     # Step 3 — expense type assignment
     # ------------------------------------------------------------------
 
-    _EXTRACT_STEP3_ROWS_JS = """
-() => {
-  const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
-  const normalize = (value) => clean(value).toLowerCase();
-  const rowData = [];
-  const tables = Array.from(document.querySelectorAll('table'));
-  tables.forEach((table, tableIndex) => {
-    const headerRow = table.querySelector('tr');
-    if (!headerRow) return;
-    const headerCells = Array.from(headerRow.querySelectorAll('th, td'));
-    const headerTexts = headerCells.map(cell => normalize(cell.textContent || ''));
-    const merchantIdx = headerTexts.findIndex(txt => txt.includes('merchant'));
-    const expenseIdx = headerTexts.findIndex(txt => txt.includes('expense type'));
-    const justificationIdx = headerTexts.findIndex(txt => txt.includes('justification'));
-    if (merchantIdx < 0 || expenseIdx < 0 || justificationIdx < 0) return;
-    const bodyRows = Array.from(table.querySelectorAll('tr')).slice(1);
-    bodyRows.forEach((tr, rowIndex) => {
-      try { tr.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
-      const cells = Array.from(tr.querySelectorAll('td'));
-      if (!cells.length) return;
-      const expenseCell = cells[expenseIdx];
-      const merchantCell = cells[merchantIdx];
-      const justificationCell = cells[justificationIdx];
-      if (!expenseCell || !merchantCell || !justificationCell) return;
-      const select = expenseCell.querySelector('select');
-      const justInput = justificationCell.querySelector('input, textarea');
-      if (!select || !justInput) return;
-      const merchant = clean(merchantCell.innerText || merchantCell.textContent || '');
-      const options = Array.from(select.options)
-        .map(opt => clean(opt.textContent || ''))
-        .filter(txt => txt && !/^select/i.test(txt));
-            const selectedLabel = clean(
-                select.selectedIndex >= 0
-                    ? (select.options[select.selectedIndex]?.textContent || '')
-                    : ''
-            );
-            if (!merchant) return;
-      rowData.push({
-        row_key: `${tableIndex}:${rowIndex}`,
-        merchant_name: merchant,
-        options,
-                selected_label: /^select/i.test(selectedLabel) ? '' : selectedLabel,
-      });
-    });
-  });
-  return rowData;
-}
-"""
-
     # Read the same values while scanning and immediately before editing.
     # Oracle headings can contain <br> and hidden sort controls, and the
     # Date cell contains an input alongside a calendar icon.
@@ -597,19 +581,25 @@ class ReportSubmitter(TransactionScraper):
     const field = cell?.querySelector('input:not([type]), input[type="text"], input[type="date"]');
     return clean(field ? field.value : cell?.innerText);
   };
+  const verifiedRow = row => {
+    const table = document.querySelectorAll('table')[row.tableIndex];
+    const tr = table?.rows[row.rowIndex + 1];
+    if (!tr || !tr.getClientRects().length) return null;
+    const text = column => clean(tr.cells[column]?.innerText);
+    if (Number(text(row.lineColumn)) !== row.lineNo || text(row.merchantColumn) !== row.merchant ||
+        text(row.amountColumn) !== row.amount || dateValue(tr.cells[row.dateColumn]) !== row.date ||
+        text(row.currencyColumn) !== row.currency) return null;
+    return tr;
+  };
 """
 
     _APPLY_EXPENSE_TYPE_JS = r"""
 ([row, label, description, descriptionOverridden]) => {
 """ + _STEP3_CELL_READERS_JS + r"""
-  const table = document.querySelectorAll('table')[row.tableIndex];
-  if (!table || !table.rows[0]) return null;
-  const headers = Array.from(table.rows[0].cells, heading);
-  const cells = table.rows[row.rowIndex + 1]?.cells;
-  const text = (idx) => clean(cells?.[idx]?.innerText);
-  if (Number(text(row.lineColumn)) !== row.lineNo || text(row.merchantColumn) !== row.merchant ||
-      text(row.amountColumn) !== row.amount || dateValue(cells?.[row.dateColumn]) !== row.date ||
-      text(row.currencyColumn) !== row.currency) return null;
+  const tr = verifiedRow(row);
+  if (!tr) return null;
+  const headers = Array.from(tr.closest('table').rows[0].cells, heading);
+  const cells = tr.cells;
 
   const ei = headers.findIndex(t => t.includes('expense type'));
   const ji = headers.findIndex(t => t.includes('justification'));
@@ -670,18 +660,6 @@ class ReportSubmitter(TransactionScraper):
 """)
         except Exception:
             pass
-
-    def _extract_step3_rows(self) -> tuple[Frame | None, list[dict]]:
-        if not self.browser_page:
-            return None, []
-        for frame in self.browser_page.frames:
-            try:
-                rows = frame.evaluate(self._EXTRACT_STEP3_ROWS_JS)
-                if rows:
-                    return frame, rows
-            except Exception:
-                continue
-        return None, []
 
     def _step3_table_can_advance(self) -> bool:
         """Check if the Step 3 Business Expenses table has a clickable
@@ -882,12 +860,11 @@ class ReportSubmitter(TransactionScraper):
       if (parent) cb = parent.querySelector('input[type="checkbox"]');
     }
     if (cb) {
-      if (!cb.checked) {
+      if (!cb.checked && !cb.disabled) {
         cb.focus();
         cb.click();
-        cb.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      return true;
+      return cb.isConnected && cb.checked;
     }
   }
   const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
@@ -896,12 +873,11 @@ class ReportSubmitter(TransactionScraper):
       (cb.closest('td') || cb.parentElement || {}).textContent || ''
     );
     if (nearby.includes('receipt missing')) {
-      if (!cb.checked) {
+      if (!cb.checked && !cb.disabled) {
         cb.focus();
         cb.click();
-        cb.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      return true;
+      return cb.isConnected && cb.checked;
     }
   }
   return false;
@@ -968,7 +944,7 @@ class ReportSubmitter(TransactionScraper):
         if not self.browser_page:
             return 0
 
-        target_line_nos = [line_no for line_no, line in assignments.items() if line.receipt_missing]
+        target_line_nos = sorted(line_no for line_no, line in assignments.items() if line.receipt_missing)
         if not target_line_nos:
             return 0
 
@@ -986,30 +962,26 @@ class ReportSubmitter(TransactionScraper):
         marked = 0
         try:
             for line_no in target_line_nos:
-                frame, row_key = self._step3_navigate_to_line_number(line_no)
-                if not frame or not row_key:
-                    self.set_status(
-                        f"Step 3: could not find line {line_no} — skipping."
+                self._check_step3_internal_error()
+                frame, row = self._step3_navigate_to_line_number(line_no)
+                if not frame or not row or not _is_step3_transaction(row, assignments[line_no]):
+                    raise RuntimeError(
+                        f"Oracle line {line_no} could not be located to mark its receipt missing. "
+                        "Return to Credit Card Expenses in Oracle and try again."
                     )
-                    continue
 
-                try:
-                    clicked = frame.evaluate(
-                        self._STEP3_CLICK_DETAILS_JS, row_key
+                if not frame.evaluate(self._STEP3_CLICK_DETAILS_JS, row):
+                    raise RuntimeError(
+                        f"Details for Oracle line {line_no} could not be opened. "
+                        "Check the line in Credit Card Expenses and try again."
                     )
-                except Exception:
-                    clicked = False
-                if not clicked:
-                    self.set_status(
-                        f"Step 3: could not click Details for line {line_no}."
-                    )
-                    continue
                 self._wait_for_oracle_page_stable(timeout_s=15.0)
 
                 import time as _t
                 deadline = _t.monotonic() + 15
                 detail_ready = False
                 while _t.monotonic() < deadline:
+                    self._check_step3_internal_error()
                     for fr in self.browser_page.frames:
                         try:
                             blob = fr.evaluate(
@@ -1025,25 +997,24 @@ class ReportSubmitter(TransactionScraper):
                     self.browser_page.wait_for_timeout(300)
 
                 if not detail_ready:
-                    self.set_status(
-                        f"Step 3: detail form did not load for line {line_no}."
+                    raise RuntimeError(
+                        f"Oracle did not open the receipt details for line {line_no}. "
+                        "Return to Credit Card Expenses in Oracle and try again."
                     )
-                    self._step3_return_to_table()
-                    continue
 
-                if self._step3_check_receipt_missing_on_detail():
-                    marked += 1
-                    self.set_status(
-                        f"Step 3: checked receipt missing for line {line_no} "
-                        f"({marked}/{len(target_line_nos)})"
-                    )
-                else:
-                    self.set_status(
-                        f"Step 3: could not find receipt missing checkbox for line {line_no}."
+                if not self._step3_check_receipt_missing_on_detail():
+                    raise RuntimeError(
+                        f"Oracle did not confirm Original Receipt Missing for line {line_no}. "
+                        "Check that box in Details, choose Return, then try again."
                     )
 
                 self.browser_page.wait_for_timeout(500)
                 self._step3_return_to_table()
+                marked += 1
+                self.set_status(
+                    f"Step 3: checked receipt missing for line {line_no} "
+                    f"({marked}/{len(target_line_nos)})"
+                )
         finally:
             try:
                 self.browser_page.remove_listener("dialog", on_dialog)
@@ -1063,26 +1034,20 @@ class ReportSubmitter(TransactionScraper):
             return
         import time as _t
 
-        self._step3_click_return()
+        if not self._step3_click_return():
+            raise RuntimeError("Could not return from Oracle line Details. Choose Return in Oracle, then try again.")
         self.browser_page.wait_for_timeout(1000)
+        self._check_step3_internal_error()
         self._step3_dismiss_dialog_after_return()
         self._wait_for_oracle_page_stable()
 
         deadline = _t.monotonic() + timeout_s
         while _t.monotonic() < deadline:
-            body = self._step3_full_body_text().lower()
-            if "business expenses" in body and "merchant" in body:
-                on_detail = any(
-                    kw in body
-                    for kw in ("details for line", "start date", "daily rate")
-                )
-                if not on_detail:
-                    return
-            self.set_status("Step 3: waiting to return to table…")
-            self._step3_click_return()
-            self.browser_page.wait_for_timeout(1000)
-            self._step3_dismiss_dialog_after_return()
-            self._wait_for_oracle_page_stable()
+            self._check_step3_internal_error()
+            if self._step3_visible_lines()[1]:
+                return
+            self.browser_page.wait_for_timeout(300)
+        raise RuntimeError("Oracle did not return to Credit Card Expenses. Open that step in Oracle and try again.")
 
     # ------------------------------------------------------------------
     # Step 3 — banner error detection and auto-fix
@@ -1107,6 +1072,18 @@ class ReportSubmitter(TransactionScraper):
             except Exception:
                 continue
         return "\n".join(parts)
+
+    def _check_step3_internal_error(self) -> None:
+        exception = re.search(
+            r"(?m)^[ \t]*((?:java|javax|oracle)\.[\w.$]+(?:Exception|Error))(?=[: \t]*$|:)",
+            self._step3_full_body_text(),
+        )
+        if exception:
+            raise RuntimeError(
+                "Oracle reported an internal error in Credit Card Expenses. "
+                "Return to Step 2 in Oracle, then open Credit Card Expenses again without changing the selection.\n"
+                f"Oracle error: {exception.group(1)}"
+            )
 
     def _step3_banner_is_currency_error(self, chunk: str) -> bool:
         c = (chunk or "").lower()
@@ -1151,41 +1128,6 @@ class ReportSubmitter(TransactionScraper):
     def _step3_has_banner_errors(self) -> bool:
         return bool(self._scrape_step3_banner_errors())
 
-    _STEP3_ROW_KEY_FOR_LINE_JS = """
-(lineNo) => {
-  const want = Number(lineNo);
-  if (!want || want < 1) return null;
-  const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  function lineColumnIndex(headerTexts) {
-    let idx = headerTexts.findIndex((txt) => {
-      if (txt === 'line' || txt === 'line #' || txt === 'ln') return true;
-      if (txt.includes('airline') || txt.includes('deadline')) return false;
-      return /^line\\b/.test(txt);
-    });
-    return idx;
-  }
-  const tables = Array.from(document.querySelectorAll('table'));
-  for (let tableIndex = 0; tableIndex < tables.length; tableIndex++) {
-    const table = tables[tableIndex];
-    const headerRow = table.querySelector('tr');
-    if (!headerRow) continue;
-    const headerCells = Array.from(headerRow.querySelectorAll('th, td'));
-    const headerTexts = headerCells.map(c => normalize(c.textContent || ''));
-    const li = lineColumnIndex(headerTexts);
-    if (li < 0) continue;
-    if (!headerTexts.some(t => t.includes('expense type'))) continue;
-    const bodyRows = Array.from(table.querySelectorAll('tr')).slice(1);
-    for (let rowIndex = 0; rowIndex < bodyRows.length; rowIndex++) {
-      const cells = Array.from(bodyRows[rowIndex].querySelectorAll('td'));
-      if (li >= cells.length) continue;
-      const raw = (cells[li].innerText || cells[li].textContent || '').replace(/\\s/g, '');
-      if (Number(raw) === want) return `${tableIndex}:${rowIndex}`;
-    }
-  }
-  return null;
-}
-"""
-
     def _step3_go_to_first_table_page(self) -> None:
         """Navigate the Step 3 Business Expenses table back to page 1.
 
@@ -1196,37 +1138,41 @@ class ReportSubmitter(TransactionScraper):
         if not self.browser_page:
             return
         for _ in range(80):
+            self._check_step3_internal_error()
             if not self.click_expense_table_pagination_previous_in_any_frame():
                 break
             self._wait_for_oracle_page_stable(settle_ms=500)
 
     def _step3_navigate_to_line_number(
         self, line_no: int
-    ) -> tuple[Frame | None, str | None]:
+    ) -> tuple[Frame | None, dict | None]:
         """Page through the Step 3 table until the row for *line_no* is
-        visible, and return ``(frame, row_key)``.
+        visible, and return the frame and the current row snapshot.
 
-        Always rewinds to the first page before searching forward, so
-        this works regardless of which page the table is currently on.
+        Use the current page if possible. Otherwise rewind to search all pages.
         """
         if not self.browser_page or line_no < 1:
             return None, None
 
+        def find_visible() -> tuple[Frame | None, dict | None]:
+            self._check_step3_internal_error()
+            frame, rows = self._step3_visible_lines()
+            matches = [row for row in rows if row["lineNo"] == line_no]
+            if frame and len(matches) == 1:
+                return frame, matches[0]
+            return None, None
+
+        frame, row = find_visible()
+        if frame and row:
+            return frame, row
         self._step3_go_to_first_table_page()
         self._wait_for_oracle_page_stable(settle_ms=500)
 
         max_pages = 60
         for _ in range(max_pages):
-            frame, rows = self._extract_step3_rows()
-            if not frame:
-                return None, None
-            try:
-                rk = frame.evaluate(self._STEP3_ROW_KEY_FOR_LINE_JS, line_no)
-            except Exception:
-                rk = None
-            if rk:
-                return frame, str(rk)
-
+            frame, row = find_visible()
+            if frame and row:
+                return frame, row
             if not self._step3_table_can_advance():
                 break
 
@@ -1237,38 +1183,28 @@ class ReportSubmitter(TransactionScraper):
         return None, None
 
     _STEP3_CLICK_DETAILS_JS = """
-(rowKey) => {
-  const parts = String(rowKey).split(':');
-  const tableIndex = parseInt(parts[0], 10);
-  const rowIndex = parseInt(parts[1], 10);
-  if (Number.isNaN(tableIndex) || Number.isNaN(rowIndex)) return false;
-  const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+(row) => {
+""" + _STEP3_CELL_READERS_JS + """
+  const tr = verifiedRow(row);
+  if (!tr) return false;
   const isVisible = (el) => {
     if (!el) return false;
     const st = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
     return st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0;
   };
-  const tables = Array.from(document.querySelectorAll('table'));
-  const table = tables[tableIndex];
-  if (!table) return false;
-  const headerRow = table.querySelector('tr');
-  if (!headerRow) return false;
-  const headerCells = Array.from(headerRow.querySelectorAll('th, td'));
-  const headerTexts = headerCells.map(cell => normalize(cell.textContent || ''));
+  const headerTexts = Array.from(tr.closest('table').rows[0].cells, heading);
   const detailsIdx = headerTexts.findIndex(
     txt => txt === 'details' || (txt.includes('detail') && !txt.includes('expense'))
   );
   if (detailsIdx < 0) return false;
-  const bodyRows = Array.from(table.querySelectorAll('tr')).slice(1);
-  if (rowIndex >= bodyRows.length) return false;
-  const tr = bodyRows[rowIndex];
+  if (!isVisible(tr)) return false;
   try { tr.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch(e) {}
-  const cell = tr.querySelectorAll('td')[detailsIdx];
+  const cell = tr.cells[detailsIdx];
   if (!cell) return false;
-  const clickables = cell.querySelectorAll('a, button, img, [role="button"], input[type="image"]');
+  const clickables = cell.querySelectorAll('a, button, img[onclick], [role="button"], input[type="image"]');
   for (const el of clickables) {
-    if (isVisible(el)) { el.click(); return true; }
+    if (isVisible(el) && !el.closest(':disabled, [aria-disabled="true"]')) { el.click(); return true; }
   }
   return false;
 }
@@ -1379,11 +1315,7 @@ class ReportSubmitter(TransactionScraper):
                 except Exception:
                     continue
             self.browser_page.wait_for_timeout(250)
-        try:
-            self.browser_page.keyboard.press("Enter")
-            return True
-        except Exception:
-            return False
+        return False
 
     def _step3_dismiss_dialog_after_return(self, timeout_s: float = 10.0) -> None:
         """After clicking Return on the detail form, Oracle may show an
@@ -1423,9 +1355,7 @@ class ReportSubmitter(TransactionScraper):
                 return
             self.browser_page.wait_for_timeout(300)
 
-    def _step3_fix_currency_line_via_details(
-        self, frame: Frame, row_key: str
-    ) -> bool:
+    def _step3_fix_currency_line_via_details(self, frame: Frame, row: dict) -> bool:
         """Open Details for a row, shift the date -1 day, click Return,
         and accept any confirmation dialog."""
         if not self.browser_page:
@@ -1440,7 +1370,7 @@ class ReportSubmitter(TransactionScraper):
         self.browser_page.on("dialog", on_dialog)
         try:
             return self._step3_fix_currency_line_via_details_inner(
-                frame, row_key
+                frame, row
             )
         finally:
             try:
@@ -1448,12 +1378,10 @@ class ReportSubmitter(TransactionScraper):
             except Exception:
                 pass
 
-    def _step3_fix_currency_line_via_details_inner(
-        self, frame: Frame, row_key: str
-    ) -> bool:
+    def _step3_fix_currency_line_via_details_inner(self, frame: Frame, row: dict) -> bool:
         assert self.browser_page is not None
         try:
-            clicked = frame.evaluate(self._STEP3_CLICK_DETAILS_JS, row_key)
+            clicked = frame.evaluate(self._STEP3_CLICK_DETAILS_JS, row)
         except Exception:
             return False
         if not clicked:
@@ -1515,6 +1443,7 @@ class ReportSubmitter(TransactionScraper):
         max_rounds = 40
 
         for _ in range(max_rounds):
+            self._check_step3_internal_error()
             errs = self._scrape_step3_banner_errors()
             if not errs:
                 return fixed_total
@@ -1522,24 +1451,17 @@ class ReportSubmitter(TransactionScraper):
             line_no, kind = errs[0]
             self.set_status(f"Step 3: fixing error on line {line_no} ({kind})…")
 
-            frame, row_key = self._step3_navigate_to_line_number(line_no)
-            if not frame or not row_key:
-                self.set_status(
-                    f"Step 3: could not find row for line {line_no} — skipping."
+            frame, row = self._step3_navigate_to_line_number(line_no)
+            if not frame or not row:
+                raise RuntimeError(
+                    f"Could not locate Oracle line {line_no} to resolve its validation error. "
+                    "Check that line in Credit Card Expenses before retrying."
                 )
-                fail_streak += 1
-                if fail_streak >= 4:
-                    break
-                self.click_save_button_wizard_in_any_frame(
-                    body_must_contain=None, wizard_step=3
-                )
-                self._wait_for_oracle_page_stable()
-                continue
 
             fixed = False
             if kind == "currency":
                 fixed = self._step3_fix_currency_line_via_details(
-                    frame, row_key
+                    frame, row
                 )
             else:
                 line = assignments.get(line_no)
@@ -1561,9 +1483,8 @@ class ReportSubmitter(TransactionScraper):
                     )
                     break
 
-            self.click_save_button_wizard_in_any_frame(
-                body_must_contain=None, wizard_step=3
-            )
+            if not self.click_save_button_wizard_in_any_frame(wizard_step=3, allow_unscoped=False):
+                raise RuntimeError("Could not save the correction in Credit Card Expenses.")
             self._wait_for_oracle_page_stable()
 
         return fixed_total
@@ -1581,30 +1502,36 @@ class ReportSubmitter(TransactionScraper):
 
         max_rounds = 15
         for round_idx in range(max_rounds):
-            self.set_status("Step 3: saving and advancing…")
-            self.click_save_button_wizard_in_any_frame(
-                body_must_contain=None, wizard_step=3
-            )
+            self._check_step3_internal_error()
+            if self._scrape_wizard_step() != 3:
+                raise RuntimeError("Return to Credit Card Expenses in Oracle before trying again.")
+            self.set_status("Step 3: saving Credit Card Expenses…")
+            if not self.click_save_button_wizard_in_any_frame(wizard_step=3, allow_unscoped=False):
+                raise RuntimeError("Could not click Save on Credit Card Expenses.")
             self._wait_for_oracle_page_stable()
+            self._check_step3_internal_error()
+            if self._scrape_wizard_step() != 3:
+                raise RuntimeError(
+                    "Oracle left Credit Card Expenses after Save. "
+                    "Reopen the saved draft in Oracle and return to Credit Card Expenses."
+                )
 
+            self.set_status("Step 3: opening Cash and Other Expenses…")
             if self.wait_for_wizard_next_enabled_and_click(
                 self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=3,
             ):
                 self._wait_for_oracle_page_stable()
-                if not self._wizard_any_frame_on_step(3):
-                    return
-                self._wait_for_oracle_page_stable()
+                self._check_step3_internal_error()
 
-            if not self._wizard_any_frame_on_step(3):
+            if self._scrape_wizard_step() == 4:
                 return
 
             errs = self._scrape_step3_banner_errors()
             if not errs:
-                if round_idx == 0:
-                    raise RuntimeError(
-                        "Could not advance from Step 3 to Step 4."
-                    )
-                return
+                errors = self._oracle_validation_errors()
+                if errors:
+                    raise RuntimeError("; ".join(errors))
+                raise RuntimeError("Could not advance from Step 3 to Step 4.")
 
             kinds = set(k for _, k in errs)
             self.set_status(
@@ -2238,15 +2165,12 @@ class ReportSubmitter(TransactionScraper):
         caller can retry from the detected step.
         """
         assert self.browser_page is not None
-        if start_from_step > 4 and payload.manual_lines and "manual_expenses" not in summary:
-            warning = (
-                "Resumed beyond Step 4; optional cash/mileage entries were not verified. "
-                "Review Cash and Other Expenses in Oracle before submitting."
+        manual_ids = {line.id for line in payload.manual_lines}
+        if start_from_step > 4 and not manual_ids.issubset(summary.get("manual_expenses", {}).get("entered", [])):
+            raise RuntimeError(
+                "The cash and mileage expenses have not been verified. "
+                "Return to Cash and Other Expenses in Oracle, then try again."
             )
-            summary["manual_expenses"] = {
-                "entered": [], "warnings": [warning], "oracle_amounts": {},
-            }
-            self.set_status(warning)
 
         # --- Step 1: General Information ---
         if start_from_step <= 1:
@@ -2268,16 +2192,24 @@ class ReportSubmitter(TransactionScraper):
                 self.browser_page.wait_for_timeout(800)
 
                 self._set_oracle_approver(payload.approver)
-            self._oracle_checkpoint("General Information: save and continue", self._save_and_advance_step1)
+            self._oracle_checkpoint(
+                "General Information: save and continue",
+                lambda: self._save_and_advance_step1(allow_manual_only=True)
+                if payload.manual_only else self._save_and_advance_step1(),
+            )
 
         # --- Step 2: Select credit card transactions ---
-        if start_from_step <= 2:
+        verified_no_cards = False
+        if start_from_step <= 2 and (not payload.manual_only or self._scrape_wizard_step() not in (3, 4)):
             self.set_status("Waiting for Credit Card Transactions (Step 2)…")
             self._select_step2(payload, summary)
+            verified_no_cards = payload.manual_only
             self.browser_page.wait_for_timeout(400)
 
             def advance_to_business_expenses() -> None:
                 if self._wizard_any_frame_on_step(3):
+                    return
+                if payload.manual_only and self._scrape_wizard_step() == 4:
                     return
                 self.set_status("Clicking Next to Step 3…")
                 if not self.wait_for_wizard_next_enabled_and_click(
@@ -2287,22 +2219,48 @@ class ReportSubmitter(TransactionScraper):
                 if self._on_recovery:
                     self._wait_for_oracle_page_stable()
                     self._check_oracle_validation()
-                    self._wait_for_step3_business_expenses(timeout_ms=20_000)
+                    if not payload.manual_only:
+                        self._wait_for_step3_business_expenses(timeout_ms=20_000)
 
             self._oracle_checkpoint("Credit Card Transactions: continue", advance_to_business_expenses)
 
         # --- Step 3: Expense types ---
-        if start_from_step <= 3:
+        if start_from_step <= 3 and payload.manual_only:
+            def open_manual_expenses() -> None:
+                self._wait_for_oracle_page_stable()
+                step = self._scrape_wizard_step()
+                if step == 4:
+                    return
+                if step != 3:
+                    raise RuntimeError("Oracle did not open Credit Card Expenses or Cash and Other Expenses.")
+                self._check_step3_internal_error()
+                if not verified_no_cards:
+                    raise RuntimeError("Return to Step 2 in Oracle and resume so the empty card selection can be verified.")
+                if self._step3_visible_lines()[1] or self._step3_table_can_advance():
+                    raise RuntimeError("Oracle still shows card charges on this draft. No cash or mileage was entered.")
+                if not self.wait_for_wizard_next_enabled_and_click(self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=3):
+                    raise RuntimeError("Could not move from Credit Card Expenses to Cash and Other Expenses.")
+                self._wait_for_oracle_page_stable()
+                self._check_oracle_validation()
+                if self._scrape_wizard_step() != 4:
+                    raise RuntimeError("Oracle did not open Cash and Other Expenses.")
+
+            self._oracle_checkpoint("Open Cash and Other Expenses", open_manual_expenses)
+        elif start_from_step <= 3:
             self.set_status("Waiting for Business Expenses (Step 3)…")
             self._wait_for_step3_business_expenses()
             self._wait_for_oracle_page_stable()
+            self._check_step3_internal_error()
 
             assignments, applied = self._apply_expense_types_step3(payload.lines)
             summary["expense_types_set"] = len(applied)
             summary["card_expense_details"] = applied
             self.set_status(f"Step 3: assigned {len(applied)} expense type(s).")
 
-            n_missing = self._step3_mark_receipt_missing_lines(assignments)
+            n_missing = self._oracle_checkpoint(
+                "Credit Card Expenses: mark missing receipts",
+                lambda: self._step3_mark_receipt_missing_lines(assignments),
+            )
             summary["receipt_missing_marked"] = n_missing
             if n_missing:
                 self.set_status(
@@ -2311,7 +2269,7 @@ class ReportSubmitter(TransactionScraper):
 
             # Advance 3 → 4 with validation error recovery
             def advance_to_cash_expenses() -> None:
-                if self._wizard_any_frame_on_step(4):
+                if self._scrape_wizard_step() == 4:
                     return
                 self._step3_advance_with_error_recovery(assignments, applied)
                 self._wait_for_oracle_page_stable()
@@ -2321,54 +2279,46 @@ class ReportSubmitter(TransactionScraper):
         # --- Step 4 → 5 transition ---
         if start_from_step <= 4:
             self._wait_for_oracle_page_stable()
-            manual_entry = None
             if payload.manual_lines:
+                self.set_status("Entering and verifying cash and mileage for this Oracle report…")
                 manual_entry = OracleManualEntry(
                     self.browser_page,
                     settle=self._wait_for_oracle_page_stable,
-                    save=lambda: self.click_save_button_wizard_in_any_frame(wizard_step=4),
+                    save=lambda: self.click_save_button_wizard_in_any_frame(wizard_step=4, allow_unscoped=False),
                     status=self.set_status,
                 )
-                summary["manual_expenses"] = manual_entry.enter(payload.manual_lines)
+                manual_result = manual_entry.enter(payload.manual_lines)
+                summary["manual_expenses"] = manual_result
+                missing = manual_ids.difference(manual_result["entered"])
+                if missing:
+                    details = "\n".join(manual_result["warnings"])
+                    raise RuntimeError(
+                        f"Oracle could not verify {len(missing)} cash or mileage expense(s). "
+                        "Review Cash and Other Expenses before retrying."
+                        + (f"\n{details}" if details else "")
+                    )
+                cash_count = sum(line.kind == "cash" for line in payload.manual_lines)
+                self.set_status(
+                    f"Oracle verified {cash_count} cash and {len(payload.manual_lines) - cash_count} mileage expense(s)."
+                )
             self.set_status("Clicking Next through Step 5…")
             advanced = self.wait_for_wizard_next_enabled_and_click(
                 self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=4,
             )
-            if manual_entry:
-                self._wait_for_oracle_page_stable()
-                actual_step = self._detect_wizard_step()
-                advanced = actual_step in (5, 6)
-                if actual_step == 6:
-                    start_from_step = 6
-            if not advanced:
-                if not manual_entry or not manual_entry.created or self._detect_wizard_step() != 4:
-                    raise RuntimeError("Could not advance from Step 4 to Step 5.")
-                reason = "; ".join(self._oracle_validation_errors()) or "Oracle did not advance to the next step"
-                for line in list(manual_entry.created):
-                    try:
-                        manual_entry.remove(line)
-                    except Exception as exc:
-                        raise ManualCleanupError(
-                            "Oracle rejected Step 4 and optional expense cleanup failed. "
-                            "Review the open report before continuing."
-                        ) from exc
-                    summary["manual_expenses"]["entered"].remove(line.id)
-                    summary["manual_expenses"]["oracle_amounts"].pop(line.id, None)
-                    warning = (
-                        f"Optional {line.kind} expense {line.id} removed after Oracle rejected Step 4: {reason}"
-                    )
-                    summary["manual_expenses"]["warnings"].append(warning)
-                    self.set_status(warning)
-                if not self.wait_for_wizard_next_enabled_and_click(
-                    self._STEP_ADVANCE_TIMEOUT_MS, wizard_step=4,
-                ):
-                    raise RuntimeError("Could not advance Step 4 after removing optional expenses.")
+            if payload.manual_lines:
                 self._wait_for_oracle_page_stable()
                 actual_step = self._detect_wizard_step()
                 if actual_step not in (5, 6):
-                    raise RuntimeError("Oracle still rejected Step 4 after optional expense cleanup.")
+                    reason = "; ".join(self._oracle_validation_errors())
+                    raise RuntimeError(
+                        "Oracle did not advance past Cash and Other Expenses. "
+                        "Review the saved entries and any errors in Oracle before retrying."
+                        + (f"\n{reason}" if reason else "")
+                    )
                 if actual_step == 6:
                     start_from_step = 6
+            elif not advanced:
+                raise RuntimeError("Could not advance from Step 4 to Step 5.")
             self._wait_for_oracle_page_stable()
 
         # --- Step 5 → 6 transition ---
@@ -2404,18 +2354,33 @@ class ReportSubmitter(TransactionScraper):
                     manual_result["warnings"].append(warning)
                 self.set_status(f"REVIEW REQUIRED: {warning}")
 
-        def save_draft() -> None:
-            self.set_status("Saving the Oracle draft…")
-            if not self.click_save_button_wizard_in_any_frame(wizard_step=6, allow_unscoped=False):
-                raise RuntimeError("Could not click Save on Oracle's final report step. The app never clicks Submit.")
-            self._wait_for_oracle_page_stable()
-            self._check_oracle_validation()
+        def finish_report() -> None:
+            def confirm_submission() -> bool:
+                number = self._confirmed_submission_number(payload.oracle_report_number)
+                if not number:
+                    return False
+                summary.update(submitted=True, oracle_report_number=number)
+                payload.oracle_report_number = number
+                self.set_status(f"Oracle confirmed that expense report {number} was submitted.")
+                return True
 
-        self._oracle_checkpoint("Save Oracle draft", save_draft)
-        summary["saved"] = True
-        self.set_status(
-            "Oracle draft saved. Review it in Chromium and submit it there when ready."
-        )
+            if confirm_submission():
+                return
+            self.set_status("Saving the Oracle draft…")
+            saved = self.click_save_button_wizard_in_any_frame(wizard_step=6, allow_unscoped=False)
+            self._wait_for_oracle_page_stable()
+            if confirm_submission():
+                return
+            if not saved:
+                raise RuntimeError(
+                    "Could not click Save on Oracle's final report step. "
+                    "Check Review or Track Submitted Expense Reports in Oracle, then try again."
+                )
+            self._check_oracle_validation()
+            summary["saved"] = True
+            self.set_status("Oracle draft saved. Review it in Chromium and submit it there when ready.")
+
+        self._oracle_checkpoint("Finish Oracle report", finish_report)
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -2445,6 +2410,8 @@ class ReportSubmitter(TransactionScraper):
 
         Returns a summary dict with counts of actions taken.
         """
+        if payload.manual_only and (payload.lines or not payload.manual_lines):
+            raise RuntimeError("A cash/mileage-only draft needs manual expenses and no card charges.")
         succeeded = False
         cancelled = False
         draft_not_verified = False
@@ -2565,6 +2532,11 @@ class ReportSubmitter(TransactionScraper):
                             "No report was changed. Check Update Expense Reports on Oracle Expenses Home."
                         )
                     if state == "submitted":
+                        if payload.manual_lines:
+                            raise OracleDraftNotVerified(
+                                f"Oracle shows {target} was already submitted. "
+                                "Check its cash and mileage entries before preparing a separate draft."
+                            )
                         self.set_status(f"Report {target} was already submitted. Preparing a new draft with available charges.")
                         purpose = payload.report_name = payload.new_report_name or purpose
                         payload.oracle_report_number = ""

@@ -8293,13 +8293,20 @@ def page_submit(request: Request):
         r = svc.get_report_readiness(selected_report_id)
         created = report.created_at[:10] if report else ""
         pending_sub = svc.get_pending_submission(selected_report_id)
-        if report is None and not r.total_lines and not pending_sub:
+        manual_drafts = report_manual_drafts(svc, selected_report_id)
+        has_manual_drafts = bool(manual_drafts)
+        if report is None and not r.total_lines and not has_manual_drafts and not pending_sub:
             if selected_report_id == UNCATEGORIZED_REPORT_ID:
-                _empty_state("send", "No uncategorized transactions", "Choose All (no filter) to see assigned transactions.")
+                _empty_state("send", "No uncategorized expenses", "Choose All (no filter) to see assigned expenses.")
             else:
-                _empty_state("send", "No card transactions to submit", "Open Transactions to import card charges from Oracle.")
+                _empty_state("send", "No expenses to submit", "Import card charges or add a draft in Cash or Mileage.")
             return
-        report_manual_drafts(svc, selected_report_id)
+
+        if named_report and (confirmed_number := svc.confirmed_oracle_report_number(selected_report_id)):
+            ui.label(
+                f"Oracle confirmed that {confirmed_number} was submitted. "
+                "Choose Mark Report as Submitted to save it in app History."
+            ).classes("text-sm font-semibold text-emerald-700 mb-4")
 
         # ---- Incomplete submission banner ----
         if pending_sub:
@@ -8318,8 +8325,8 @@ def page_submit(request: Request):
                         ui.label(
                             "Click Resume Submission to continue. If the browser window was closed, "
                             "the app will look for the draft on Oracle Expenses Home."
-                            if r.total_lines else
-                            "This selection no longer contains any transactions. Discard the incomplete submission."
+                            if r.total_lines or has_manual_drafts else
+                            "This selection no longer contains any expenses. Discard the incomplete submission."
                         ).classes("text-xs text-amber-700")
 
         with ui.card().classes("w-full mb-5").style(
@@ -8472,8 +8479,20 @@ def page_submit(request: Request):
                                     with ui.element("td"):
                                         ui.label(item.issue).classes("font-medium text-red-600")
 
+            cash_option = mileage_option = None
+            previous_manual_ids = (pending_sub or {}).get("line_selection", {}).get("manual_line_ids")
+            for kind in ("cash", "mileage"):
+                entries = [draft for draft in (manual_drafts or []) if draft.kind == kind]
+                if entries or manual_drafts is None:
+                    include = previous_manual_ids is None or any(draft.id in previous_manual_ids for draft in entries)
+                    option = ui.checkbox(f"Include {kind} expenses", value=include).props("dense")
+                    if kind == "cash":
+                        cash_option = option
+                    else:
+                        mileage_option = option
+
             oracle_number = oracle_name = new_draft = None
-            if r.total_lines > 0 and (r.submittable or pending_sub):
+            if has_manual_drafts or (r.total_lines > 0 and (r.submittable or pending_sub)):
                 if not named_report:
                     oracle_name = ui.input("Oracle report name", placeholder="Client visits").props(
                         "outlined dense",
@@ -8503,11 +8522,13 @@ def page_submit(request: Request):
             # ---- Action buttons ----
             with ui.row().classes("items-center gap-2 mt-4"):
                 if pending_sub:
-                    if r.total_lines > 0:
+                    manual_retry = bool(pending_sub.get("manual_only"))
+                    can_resume = has_manual_drafts if manual_retry else r.total_lines > 0
+                    if can_resume:
                         ui.button(
                             "Resume Submission",
                             icon="replay",
-                            on_click=lambda: _do_submit(selected_report_id, report_name),
+                            on_click=lambda: _do_submit(selected_report_id, report_name, manual_only=manual_retry),
                         ).props("color=warning no-caps unelevated size=sm").classes("action-btn")
 
                     def _do_discard_submission():
@@ -8519,12 +8540,18 @@ def page_submit(request: Request):
                         icon="delete_outline",
                         on_click=_do_discard_submission,
                     ).props("color=negative flat no-caps size=sm").classes("text-xs")
-                elif r.submittable and r.total_lines > 0:
-                    ui.button(
-                        "Submit Report" if r.ready else f"Submit {r.submittable_lines} Ready",
-                        icon="send",
-                        on_click=lambda: _do_submit(selected_report_id, report_name),
-                    ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
+                else:
+                    if r.submittable and r.total_lines > 0:
+                        ui.button(
+                            "Submit Report" if r.ready else f"Submit {r.submittable_lines} Ready",
+                            icon="send",
+                            on_click=lambda: _do_submit(selected_report_id, report_name),
+                        ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
+                    elif has_manual_drafts:
+                        ui.button(
+                            "Submit Report" if not r.total_lines else "Submit cash/mileage only", icon="send",
+                            on_click=lambda: _do_submit(selected_report_id, report_name, manual_only=True),
+                        ).props("color=positive no-caps unelevated size=sm").classes("action-btn")
                 if r.needs_fix and not pending_sub:
                     def _mark_all_receipt_missing():
                         lids = r.no_receipt_line_ids
@@ -8579,97 +8606,61 @@ def page_submit(request: Request):
                         "Only you can submit it in Oracle."
                     ).classes("text-xs text-slate-500")
 
-        async def _do_submit(
-            report_id: str, report_name: str, *, manual_acknowledged: bool = False,
-            include_cash: bool = False, include_mileage: bool = False,
-            oracle_report_number: str = "", oracle_report_name: str = "",
-            start_new_draft: bool = False,
-        ):
-            if not manual_acknowledged:
-                oracle_report_number = (oracle_number.value or "").strip() if oracle_number is not None else ""
-                oracle_report_name = (oracle_name.value or "").strip() if oracle_name is not None else ""
-                start_new_draft = new_draft is not None and new_draft.value
-                if start_new_draft and oracle_report_number:
-                    ui.notify("Choose either an Oracle report number or Start a new Oracle draft.", type="negative")
-                    return
-                try:
-                    has_manual = bool(svc.list_submission_manual_drafts(report_id))
-                except (ValueError, OSError) as exc:
-                    ui.notify(f"Manual drafts could not be checked: {exc}", type="negative")
-                    has_manual = True
-                if has_manual:
-                    with ui.dialog() as dlg, ui.card().style("max-width:500px"):
-                        ui.label("Include cash or mileage?").classes("text-lg font-semibold")
-                        ui.label(
-                            "Optional: add cash or mileage drafts from this selection at Oracle Step 4. "
-                            "Unchecked types are not added. Oracle calculates mileage reimbursement. "
-                            "Failed optional entries are removed where cleanup can be verified; "
-                            "credit-card processing continues. Always review the open Oracle report."
-                        )
-                        cash_option = ui.checkbox("Include cash expenses", value=False)
-                        mileage_option = ui.checkbox("Include mileage expenses", value=False)
-
-                        async def _credit_cards_only():
-                            dlg.close()
-                            await _do_submit(
-                                report_id, report_name, manual_acknowledged=True,
-                                oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
-                                start_new_draft=start_new_draft,
-                            )
-
-                        async def _include_selected():
-                            dlg.close()
-                            await _do_submit(
-                                report_id, report_name, manual_acknowledged=True,
-                                include_cash=cash_option.value, include_mileage=mileage_option.value,
-                                oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
-                                start_new_draft=start_new_draft,
-                            )
-
-                        with ui.row().classes("justify-end w-full"):
-                            ui.button("Cancel", on_click=dlg.close).props("flat no-caps")
-                            ui.button("Submit credit-card items only", on_click=_credit_cards_only).props(
-                                "unelevated no-caps"
-                            )
-                            ui.button("Include selected expenses", on_click=_include_selected).props(
-                                "unelevated no-caps"
-                            )
-                    dlg.open()
-                    return
-            if not await _confirm_oracle_vpn("save the expense report as a draft in Oracle"):
+        async def _do_submit(report_id: str, report_name: str, *, manual_only: bool = False):
+            oracle_report_number = (oracle_number.value or "").strip() if oracle_number is not None else ""
+            oracle_report_name = (oracle_name.value or "").strip() if oracle_name is not None else ""
+            start_new_draft = new_draft is not None and new_draft.value
+            include_cash = cash_option is not None and cash_option.value
+            include_mileage = mileage_option is not None and mileage_option.value
+            if start_new_draft and oracle_report_number:
+                ui.notify("Choose either an Oracle report number or Start a new Oracle draft.", type="negative")
                 return
-            result = svc.prepare_report_for_submission(report_id)
-            if "error" in result:
-                ui.notify(result["error"], type="negative")
+            if manual_only and oracle_report_number:
+                ui.notify("Clear the Oracle report number to prepare a cash/mileage-only draft.", type="negative")
                 return
-            approved_n = int(result.get("approved", 0) or 0)
-            missing_n = int(result.get("receipt_missing_marked", 0) or 0)
-            skipped_n = int(result.get("skipped_missing_receipt", 0) or 0) + int(result.get("skipped_pending_payments", 0))
-            ready_n = int(result.get("ready_total", approved_n + missing_n) or 0)
-            total_n = int(result.get("total", ready_n) or 0)
 
-            detail_bits = [f"{approved_n} receipt(s) approved"]
-            if missing_n:
-                detail_bits.append(f"{missing_n} marked receipt missing")
-            if skipped_n:
-                detail_bits.append(f"{skipped_n} left out")
-            ui.notify(
-                f"{report_name}: {ready_n}/{total_n} transactions ready "
-                f"({', '.join(detail_bits)}). "
-                "Opening Oracle…",
-                type="positive", position="right",
-                timeout=4000,
-            )
+            cash_count = sum(draft.kind == "cash" for draft in (manual_drafts or [])) if include_cash else 0
+            mileage_count = sum(draft.kind == "mileage" for draft in (manual_drafts or [])) if include_mileage else 0
+            if manual_only and not (cash_count or mileage_count):
+                ui.notify("Choose at least one available cash or mileage draft.", type="negative")
+                return
+            details = ""
+            if cash_count or mileage_count:
+                card_note = "No card charges will be included." if manual_only else "Included with the ready card charges."
+                details = f"Cash drafts: {cash_count}. Mileage drafts: {mileage_count}. {card_note}"
+            if not await _confirm_oracle_vpn("save the expense report as a draft in Oracle", details=details):
+                return
+            if not manual_only:
+                result = svc.prepare_report_for_submission(report_id)
+                if "error" in result:
+                    ui.notify(result["error"], type="negative")
+                    return
+                approved_n = int(result.get("approved", 0) or 0)
+                missing_n = int(result.get("receipt_missing_marked", 0) or 0)
+                skipped_n = int(result.get("skipped_missing_receipt", 0) or 0) + int(result.get("skipped_pending_payments", 0))
+                ready_n = int(result.get("ready_total", approved_n + missing_n) or 0)
+                total_n = int(result.get("total", ready_n) or 0)
+
+                detail_bits = [f"{approved_n} receipt(s) approved"]
+                if missing_n:
+                    detail_bits.append(f"{missing_n} marked receipt missing")
+                if skipped_n:
+                    detail_bits.append(f"{skipped_n} left out")
+                ui.notify(
+                    f"{report_name}: {ready_n}/{total_n} card transactions ready "
+                    f"({', '.join(detail_bits)}). Opening Oracle…",
+                    type="positive", position="right", timeout=4000,
+                )
             _trigger_submission_automation(
                 report_id, report_name, include_cash=include_cash, include_mileage=include_mileage,
                 oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
-                start_new_draft=start_new_draft,
+                start_new_draft=start_new_draft, manual_only=manual_only,
             )
 
         def _trigger_submission_automation(
-            report_id: str, report_name: str, *, include_cash: bool = False,
-            include_mileage: bool = False, oracle_report_number: str = "", oracle_report_name: str = "",
-            start_new_draft: bool = False,
+            report_id: str, report_name: str, *, include_cash: bool,
+            include_mileage: bool, oracle_report_number: str = "", oracle_report_name: str = "",
+            start_new_draft: bool = False, manual_only: bool = False,
         ):
             activity_log.emit("step", f"Preparing Oracle report: {report_name}")
 
@@ -8684,7 +8675,7 @@ def page_submit(request: Request):
                     choose_draft=choose_draft,
                     include_cash=include_cash, include_mileage=include_mileage,
                     oracle_report_number=oracle_report_number, oracle_report_name=oracle_report_name,
-                    start_new_draft=start_new_draft,
+                    start_new_draft=start_new_draft, manual_only=manual_only,
                 )
                 manual = result.get("manual_expenses", {})
                 for warning in manual.get("warnings", []):
@@ -8692,7 +8683,7 @@ def page_submit(request: Request):
                 return result
 
             def _submission_done(result):
-                if excluded := result.get("excluded_card_line_ids"):
+                if (excluded := result.get("excluded_card_line_ids")) and not manual_only:
                     ui.notify(
                         f"{len(excluded)} card transaction(s) could not be applied. Review the selection in Oracle.",
                         type="warning", timeout=15000,
@@ -8701,8 +8692,26 @@ def page_submit(request: Request):
                 if warnings:
                     ui.notify(
                         f"Review required: {len(warnings)} cash/mileage warning(s). "
-                        "See the activity log and review Oracle before submitting. Local drafts are retained.",
+                        "See Activity and review the entries in Oracle. Local drafts are retained.",
                         type="warning", timeout=15000,
+                    )
+                if result.get("submitted") is True:
+                    number = result.get("oracle_report_number", "")
+                    if report_id and named_report:
+                        _open_mark_submitted_dialog(
+                            report_id, report_name, r.total_lines, oracle_report_number=number,
+                        )
+                    else:
+                        ui.notify(
+                            f"Oracle confirmed submission of {number}. To save it in app History, "
+                            "select its expenses in a named report and choose Mark Report as Submitted.",
+                            type="positive", timeout=15000,
+                        )
+                elif result.get("saved") is True:
+                    ui.notify(
+                        "Draft saved. After you submit it in Oracle, choose Mark Report as Submitted "
+                        "for the named report in the app.",
+                        type="positive", timeout=15000,
                     )
 
             worker = _run_background(
@@ -8716,7 +8725,9 @@ def page_submit(request: Request):
             if worker and start_new_draft and new_draft is not None:
                 new_draft.set_value(False)
 
-        def _open_mark_submitted_dialog(report_id: str, report_name: str, n_lines: int):
+        def _open_mark_submitted_dialog(
+            report_id: str, report_name: str, n_lines: int, *, oracle_report_number: str = "",
+        ):
             excluded = svc.excluded_report_line_count(report_id)
             keep_docs = {"value": bool(excluded)}
             with ui.dialog() as dlg, ui.card().style(
@@ -8724,6 +8735,10 @@ def page_submit(request: Request):
             ):
                 ui.label("Mark Report as Submitted").classes("text-lg font-bold text-slate-800 mb-2")
                 with ui.column().classes("gap-2 mb-6"):
+                    if oracle_report_number:
+                        ui.label(f"Oracle confirmed that {oracle_report_number} was submitted.").classes(
+                            "text-sm font-semibold text-emerald-700"
+                        )
                     ui.label(
                         f'Mark "{report_name}" as submitted?'
                     ).classes("text-sm text-slate-700")

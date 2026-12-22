@@ -794,12 +794,12 @@ class ExpenseService:
 
     def _matching_lines(self) -> list[dict[str, Any]]:
         lines, _ = load_expense_lines_cache(self.app_dir)
-        lines.extend(map(_manual_match_line, self.manual_expenses.list()))
+        lines.extend(map(_manual_match_line, self.list_submission_manual_drafts("")))
         return lines
 
     def _transaction_line(self, lines: list[dict[str, Any]], line_id: str) -> dict[str, Any] | None:
         if line_id.startswith(MANUAL_MATCH_PREFIX):
-            for draft in self.manual_expenses.list():
+            for draft in self.list_submission_manual_drafts(""):
                 if draft.matching_id == line_id:
                     return _manual_match_line(draft)
             return None
@@ -807,7 +807,7 @@ class ExpenseService:
 
     def get_transactions(self, *, include_manual: bool = False) -> list[TransactionRow]:
         lines, _ = load_expense_lines_cache(self.app_dir)
-        drafts = {entry.matching_id: entry for entry in self.manual_expenses.list()} if include_manual else {}
+        drafts = {entry.matching_id: entry for entry in self.list_submission_manual_drafts("")} if include_manual else {}
         lines.extend(map(_manual_match_line, drafts.values()))
         inactive = inactive_receipt_filter(self.app_dir)
         settings = self._load_settings_raw()
@@ -985,7 +985,7 @@ class ExpenseService:
         draft_keys = {lid for lid in matches.keys() | approved.keys() if lid.startswith(MANUAL_MATCH_PREFIX)}
         if draft_keys:
             try:
-                current = {draft.matching_id for draft in self.manual_expenses.list()} if include_manual else set()
+                current = {draft.matching_id for draft in self.list_submission_manual_drafts("")} if include_manual else set()
             except (OSError, ValueError) as exc:
                 # Keep reservations if the draft store cannot be verified.
                 logging.getLogger(__name__).warning("Could not verify manual receipt links: %s", exc)
@@ -1810,13 +1810,29 @@ class ExpenseService:
         return "Expense Report", ids
 
     def list_submission_manual_drafts(self, report_id: str) -> list[ManualExpense]:
-        if report_id == UNCATEGORIZED_REPORT_ID:
-            ids = {""}
-        elif report_id:
-            ids = {report_id}
-        else:
-            ids = {"", *load_expense_report_groups(self.app_dir)}
-        return [row for row in self.manual_expenses.list() if row.report_id in ids]
+        active = load_expense_report_groups(self.app_dir)
+        drafts = [
+            row for row in self.manual_expenses.list()
+            if not report_id
+            or (report_id == UNCATEGORIZED_REPORT_ID and row.report_id not in active)
+            or (report_id in active and row.report_id == report_id)
+        ]
+        if not drafts:
+            return []
+        submitted_ids = self.submitted_manual_ids()
+        return [row for row in drafts if row.id not in submitted_ids]
+
+    def submitted_manual_ids(self) -> set[str]:
+        """Identify exact manual drafts already submitted or recorded in History."""
+        submitted_ids = {
+            entry["id"] for snapshot in self.history.list() for entry in snapshot.get("expenses", [])
+            if entry.get("kind") in ("cash", "mileage")
+        }
+        state = self._load_submission_state() or {}
+        result = state.get("result") or {}
+        if state.get("completed") and result.get("submitted") is True:
+            submitted_ids.update(result.get("manual_expenses", {}).get("entered", []))
+        return submitted_ids
 
     def get_report_readiness(self, report_id: str) -> ReportReadiness:
         """Preview the same card lines that submission will prepare, without approving them."""
@@ -1912,7 +1928,12 @@ class ExpenseService:
             if excluded:
                 included = [lid for lid in report["line_ids"] if lid not in excluded]
                 if not included:
-                    return {"error": "No charges from this Oracle draft remain in the report.", "report_id": report_id}
+                    state = self._submission_state_for_report(report_id) or {}
+                    entered = state.get("result", {}).get("manual_expenses", {}).get("entered", [])
+                    if not state.get("completed") or not entered or not any(
+                        row.id in entered and row.report_id == report_id for row in self.manual_expenses.list()
+                    ):
+                        return {"error": "No charges from this Oracle draft remain in the report.", "report_id": report_id}
                 # The skipped charges may share receipts with the prepared ones.
                 keep_documents = True
                 report = {**report, "line_ids": included}
@@ -3766,6 +3787,14 @@ class ExpenseService:
         state = self._submission_state_for_report(report_id)
         return state if state and not state.get("completed") else None
 
+    def confirmed_oracle_report_number(self, report_id: str) -> str:
+        state = self._submission_state_for_report(report_id) or {}
+        result = state.get("result", {})
+        if state.get("completed") and result.get("submitted") is True:
+            number = result.get("oracle_report_number")
+            return number if isinstance(number, str) else ""
+        return ""
+
     def discard_pending_submission(self, report_id: str) -> None:
         """Clear the pending submission state for *report_id*."""
         pending = self.get_pending_submission(report_id)
@@ -3801,13 +3830,14 @@ class ExpenseService:
         on_recovery: OracleRecovery | None = None,
         confirm_partial: Callable[[CardSelectionReview], bool] | None = None,
         choose_draft: OracleDraftChooser | None = None,
-        include_cash: bool = False,
-        include_mileage: bool = False,
+        include_cash: bool = True,
+        include_mileage: bool = True,
         oracle_report_number: str = "",
         oracle_report_name: str = "",
         start_new_draft: bool = False,
+        manual_only: bool = False,
     ) -> dict[str, Any]:
-        """Prepare the selected transactions in Oracle for the user to submit.
+        """Prepare the selected card charges and eligible cash/mileage in one Oracle draft.
 
         If a previous submission attempt for the same report left a browser
         window open, this method will attempt to reconnect and resume the
@@ -3834,15 +3864,15 @@ class ExpenseService:
             raise RuntimeError("Enter the exact Oracle report number using only letters, numbers, and hyphens.")
         if start_new_draft and oracle_report_number:
             raise RuntimeError("Choose either an Oracle report number or Start a new Oracle draft.")
-
         lines_cache, _ = load_expense_lines_cache(self.app_dir)
         scope = self._submission_scope(report_id, lines_cache)
         if scope is None:
             raise RuntimeError("Report not found.")
 
         scope_name, line_ids = scope
-        if not line_ids:
-            raise RuntimeError("Report has no transactions to submit.")
+        manual_only = manual_only or not line_ids
+        if manual_only and oracle_report_number:
+            raise RuntimeError("Clear the Oracle report number to prepare a cash/mileage-only draft.")
 
         lines_by_id = {
             str(line.get("line_id") or "").strip(): line for line in lines_cache
@@ -3855,7 +3885,7 @@ class ExpenseService:
         submission_lines: list[SubmissionLine] = []
         assisted_receipts: dict[str, str] = {}
         missing_type = 0
-        for lid in sorted(line_ids):
+        for lid in sorted(set() if manual_only else line_ids):
             line = lines_by_id.get(lid, {})
             merchant = str(line.get("merchant_name", "")).strip()
             if not merchant:
@@ -3896,33 +3926,34 @@ class ExpenseService:
 
         if missing_type:
             raise RuntimeError(f"{missing_type} transaction(s) have no expense type. Rerun matching before submitting.")
-        if not submission_lines:
+        if not submission_lines and not manual_only:
             raise RuntimeError("Report has no transactions ready to submit.")
 
         manual_lines: list[ManualSubmissionLine] = []
-        manual_warnings: list[str] = []
         if include_cash or include_mileage:
             try:
                 entries = self.list_submission_manual_drafts(report_id)
             except (ValueError, OSError) as exc:
-                warning = f"Optional cash/mileage drafts could not be loaded and were omitted: {exc}"
-                manual_warnings.append(warning)
-                if on_status:
-                    on_status(warning)
-            else:
-                manual_lines = [
-                    ManualSubmissionLine(
-                        id=row.id, kind=row.kind, date=row.date,
-                        description=row.description, amount=row.amount, currency=row.currency,
-                        merchant=row.merchant, expense_type=row.expense_type, miles=row.miles,
-                        exchange_rate=row.exchange_rate,
-                    )
-                    for row in entries
-                    if (include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage")
-                ]
+                raise RuntimeError(f"Could not load cash and mileage drafts. No Oracle draft was changed. {exc}") from exc
+            manual_lines = [
+                ManualSubmissionLine(
+                    id=row.id, kind=row.kind, date=row.date,
+                    description=row.description, amount=row.amount, currency=row.currency,
+                    merchant=row.merchant, expense_type=row.expense_type, miles=row.miles,
+                    exchange_rate=row.exchange_rate,
+                )
+                for row in entries
+                if (include_cash and row.kind == "cash") or (include_mileage and row.kind == "mileage")
+            ]
+        if manual_only and not manual_lines:
+            raise RuntimeError("Choose at least one available cash or mileage draft.")
 
         previous = self._submission_state_for_report(report_id)
         pending = previous if previous and not previous.get("completed") else None
+        if previous and bool(previous.get("manual_only")) != manual_only:
+            if pending:
+                raise RuntimeError("Use Discard & Start Fresh before changing which expense kinds to submit.")
+            previous = None
         if start_new_draft:
             if pending:
                 raise RuntimeError("Use Discard & Start Fresh before starting a new Oracle draft.")
@@ -3937,7 +3968,18 @@ class ExpenseService:
         )
 
         named_report = report_id not in ("", UNCATEGORIZED_REPORT_ID)
-        state: dict[str, Any] = {"report_id": report_id}
+        line_selection = {
+            "card_line_ids": [line.line_id for line in submission_lines],
+            "manual_line_ids": sorted(line.id for line in manual_lines),
+        }
+        state: dict[str, Any] = {"report_id": report_id, "line_selection": line_selection}
+        pending_manual_ids = (pending or {}).get("line_selection", {}).get("manual_line_ids")
+        if pending_manual_ids is not None and pending_manual_ids != line_selection["manual_line_ids"]:
+            raise RuntimeError("Use Discard & Start Fresh before changing the cash/mileage selection.")
+        if manual_only:
+            state["manual_only"] = True
+            if previous and not pending and previous.get("line_selection") != line_selection:
+                raise RuntimeError("Review the previous cash/mileage draft, then choose Start a new Oracle draft.")
         new_report_name = shorten_oracle_purpose(
             f"{oracle_report_name.strip() or scope_name} - {date.today().isoformat()}"
         )
@@ -3954,15 +3996,14 @@ class ExpenseService:
                 find_existing_report = True
                 require_existing_report = require_existing_report or pending is None
         else:
-            line_selection = {
-                "card_line_ids": [line.line_id for line in submission_lines],
-                "manual_line_ids": sorted(line.id for line in manual_lines),
-            }
             previous_selection = previous.get("line_selection", {}) if previous else {}
             saved_ids = set(previous_selection.get("card_line_ids", [])) - set(
                 previous_result.get("excluded_card_line_ids", [])
             )
-            includes_saved_draft = bool(saved_ids) and saved_ids.issubset(line_selection["card_line_ids"])
+            includes_saved_draft = (
+                previous_selection == line_selection if manual_only
+                else bool(saved_ids) and saved_ids.issubset(line_selection["card_line_ids"])
+            )
             if previous and same_target and (pending or includes_saved_draft):
                 if not isinstance(previous_name, str) or not previous_name.strip() or (
                     pending and previous_selection != line_selection
@@ -3976,13 +4017,12 @@ class ExpenseService:
                 target_number = oracle_report_number or previous_number
                 require_existing_report = bool(target_number) or pending is None
                 find_existing_report = True
-            state["line_selection"] = line_selection
 
         # A failed run can reconnect after Step 2. Reopening a saved draft
         # starts earlier and rechecks availability for the whole selection.
         excluded = set(pending.get("excluded_card_line_ids", [])) if pending else set()
         draft_lines = [line for line in submission_lines if line.line_id not in excluded]
-        if not draft_lines or not excluded.issubset(line_ids):
+        if (not draft_lines and not manual_only) or not excluded.issubset(line_ids):
             raise RuntimeError("Could not verify the previous card selection. Use Discard & Start Fresh.")
         payload = SubmissionPayload(
             report_name=report_name, approver=approver, lines=draft_lines, manual_lines=manual_lines,
@@ -3992,6 +4032,7 @@ class ExpenseService:
             new_report_name=new_report_name,
             find_existing_report=find_existing_report,
             choose_draft=None if oracle_report_number or (pending and target_number) else choose_draft,
+            manual_only=manual_only,
         )
 
         def draft_identity() -> dict[str, str]:
@@ -4001,6 +4042,8 @@ class ExpenseService:
             return identity
 
         def excluded_ids() -> list[str]:
+            if manual_only:
+                return sorted(line_ids)
             kept = {line.line_id for line in payload.lines}
             return [line.line_id for line in submission_lines if line.line_id not in kept]
 
@@ -4019,11 +4062,15 @@ class ExpenseService:
                 payload,
                 resume_cdp_url=resume_cdp_url,
             )
-            omitted = excluded_ids()
+            if result.get("submitted") is True and named_report:
+                omitted = sorted(line_ids - {line.line_id for line in payload.lines})
+            else:
+                omitted = excluded_ids()
+            if manual_only:
+                result["manual_only"] = True
             if omitted:
                 result["excluded_card_line_ids"] = omitted
             result.setdefault("manual_expenses", {"entered": [], "warnings": [], "oracle_amounts": {}})
-            result["manual_expenses"]["warnings"].extend(manual_warnings)
             self._save_submission_state({
                 **state,
                 **draft_identity(),
@@ -4037,9 +4084,13 @@ class ExpenseService:
                 with self._state_lock:
                     groups = load_expense_report_groups(self.app_dir)
                     group = groups.get(report_id)
-                    if group is not None and group.get("excluded_card_line_ids", []) != omitted:
-                        group["excluded_card_line_ids"] = omitted
-                        save_expense_report_groups(self.app_dir, groups)
+                    if group is not None:
+                        not_prepared = omitted
+                        if manual_only or result.get("submitted") is True:
+                            not_prepared = sorted(set(group["line_ids"]) - {line.line_id for line in payload.lines})
+                        if group.get("excluded_card_line_ids", []) != not_prepared:
+                            group["excluded_card_line_ids"] = not_prepared
+                            save_expense_report_groups(self.app_dir, groups)
                 try:
                     self._record_report_autofill(report_id, assisted_receipts, set(result.get("card_expense_details", {})))
                 except OSError as exc:

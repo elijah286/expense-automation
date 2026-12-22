@@ -394,13 +394,13 @@ Once you've entered your credentials, the Dashboard unlocks and the workflow is:
    If a total is marked only with `$`, the local scan keeps that symbol. A printed seller address or country can confirm a single local currency that uses `$`, such as USD, CAD, or AUD. A stated currency code takes precedence. If the symbol cannot be resolved, **Documents** shows the amount with `$` but leaves its currency unconfirmed for matching.
    Local matching can break an otherwise equal tie using a printed seller city plus region or country when Oracle includes those merchant fields. It can also corroborate explicitly supplied Oracle merchant coordinates with a photo taken near the merchant on the printed purchase day. Location never replaces merchant, date, or charge evidence. GPS is read only for local ties and is not saved to receipt scans or passed to a model. Review location-assisted matches before accepting them.
    If Auto-Match reports an overlap with **History**, check Oracle before matching or submitting those charges again. The notice compares merchant, date, currency and amount; it does not reuse archived receipts or mark charges submitted.
-4. **Prepare the report in Oracle** — choose **All (no filter)** for all card transactions, **Uncategorized** for unassigned ones, or a named report to limit the selection. You don't need a local report. The app saves the draft without changing local assignments. It never clicks **Submit**; review and submit the report yourself in Oracle.
+4. **Prepare the report in Oracle** — choose **All (no filter)** for all card transactions, **Uncategorized** for unassigned ones, or a named report to limit the selection. You don't need a local report. The app saves the draft without changing local assignments. It never clicks **Submit**; review and submit the report yourself in Oracle. If Oracle confirms submission while the app is finishing the report, the app recognizes it instead of trying to save again. For a named report, choose **Mark as Submitted** when prompted to preserve it in app History.
    New drafts use `Report name - YYYY-MM-DD` as their Oracle Purpose. The app caps new Purposes at 30 characters (or less if Oracle's field has a smaller limit), shortening the title while keeping the date. For **All (no filter)** or **Uncategorized**, set **Oracle report name** on **Submit**; a named local report uses its saved name without changing it in the app. Resuming a draft keeps its existing Purpose. To rename an older draft, edit its Purpose in Oracle before submitting it.
    Running **All (no filter)** or **Uncategorized** again reopens the last draft when the selection still includes its card charges, even if you've added new ones. If Oracle confirms that the report was submitted, the app starts a new draft for available charges. When the report list shows a shortened Purpose, the app checks the full Purpose in the wizard and skips an unrelated draft without saving it.
    If the app cannot verify a unique match, **Choose an Oracle draft** lists the editable drafts Oracle shows on **Expenses Home**, including Purpose, status, date, and total when available. Choose the draft you recognize and click **Reopen selected draft**. No report is changed while you decide. If you already know the number, enter it under **Reopen a specific Oracle draft** on **Submit**, including when resuming an incomplete run. To leave old drafts untouched and prepare a separate one, choose **Start a new Oracle draft**. For an incomplete run, first use **Discard & Start Fresh** to clear the local resume state.
    Submit uses the receipts, types and descriptions shown in Matching. Previously scanned suggestions with a medium or high score, exact charge, compatible currency and purchase date within three days count as matches when the payment is available and uncontested. You can change the receipt in Matching before submitting. The attention list distinguishes conflicting amounts and shared payments from missing receipts. A partial submission includes only the ready lines.
    At Step 2 the app checks every page of the live Oracle card list. If some requested charges are unavailable, the app lists them in Activity and continues automatically with the matches. It leaves new, unrequested charges unchecked. An incomplete scan, ambiguous duplicates or zero matches still need attention. When you mark a partial named report as submitted, skipped charges stay in Uncategorized and receipt documents remain available.
-   In Oracle's Business Expenses step, the app verifies the original transaction on each page before entering its expense type and justification. If the description is blank, the expense type supplies the justification.
+   In Oracle's Business Expenses step, the app verifies the original transaction on each page before entering its expense type and justification or marking a receipt missing. If the description is blank, the expense type supplies the justification. The app pauses if it cannot verify a requested missing-receipt flag or Oracle returns an internal error. If that happens, check the line's **Details** or reopen Credit Card Expenses before retrying; do not create a second draft for the same charges.
 
 **Scrape Transactions** opens a temporary wizard with the purpose **Scrape**.
 The app reads the card pages without selecting charges or clicking Save, then
@@ -566,11 +566,14 @@ inaccurate, its indicator clears; click a column heading to sort again.
   available, the linked receipt. Review and save a suggestion to update the
   draft's business purpose; matching never replaces it automatically. Draft
   receipt links are local and are not uploaded by the Oracle cash/mileage workflow.
-- The Submit screen lets you independently opt into **cash** and **mileage** drafts
-  in the selected scope alongside ready card transactions. **Uncategorized** includes
-  only unassigned drafts; **All (no filter)** includes those and drafts assigned to
-  active reports. Both expense kinds default to off; **Submit credit-card items only**
-  does not add manual drafts.
+- **Submit Report** includes eligible cash and mileage drafts in the same Oracle
+  report as the card charges. Both are selected by default; uncheck an expense type
+  on **Submit** to leave it out. A report with just cash and mileage also uses
+  **Submit Report**. **Uncategorized** shows unassigned drafts and drafts
+  whose previous report is unavailable; **All (no filter)** also shows drafts
+  assigned to active reports. Verify that drafts from unavailable reports were not previously
+  claimed. The app excludes submitted manual entries from Matching and new submissions.
+  Their retained records are labeled **Recorded as submitted** in Cash and Mileage.
   Selected drafts are added to Step 4's Receipt-Based Expenses / Mileage Expenses
   tables, saved, and read back for verification. Cash uses an exact Oracle expense
   type and receipt currency; merchant/payee is saved in Details' Merchant Name
@@ -583,11 +586,11 @@ inaccurate, its indicator clears; click a column heading to sort again.
   entry on retries. Existing identified rows are verified, not overwritten.
   If you edit a draft already entered in Oracle, reconcile the existing Oracle row
   before retrying; automation will not silently overwrite it.
-- Optional-entry errors are logged and returned in the submission result, which is
-  retained in the local submission state. Newly entered failing rows are removed
-  and cleanup is verified so credit-card processing can continue. If cleanup cannot
-  be verified, automation pauses with the browser open rather than risking a partial
-  or incorrect claim. Final submission always remains a user action in Oracle.
+- If Oracle cannot verify a selected cash or mileage entry, automation pauses rather
+  than preparing a report without it. The app removes a partial row only when it can
+  verify the cleanup. If Oracle blocks Next at Step 4, successfully saved rows stay
+  in the draft. When resuming past Step 4 without verification, return to **Cash and
+  Other Expenses** in Oracle and try again. Only the user clicks Submit in Oracle.
   Drafts remain saved even when their report is removed or marked submitted; use
   their Cash/Mileage screen to reassign or delete them.
 - Cash save/read-back (including Merchant Name), mileage calculation/save, and
